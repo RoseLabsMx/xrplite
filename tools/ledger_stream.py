@@ -1,5 +1,6 @@
 """Bounded, read-only Mainnet ledger notifications for the tip probe."""
 
+from contextlib import nullcontext
 import json
 import re
 import socket
@@ -75,8 +76,9 @@ def message(obj):
             raise ValueError("unexpected stream event")
 
 
-def messages():
-    # Direct TLS and the Sans-I/O client leave redirects and compression disabled.
+def messages(endpoint=None, *, timed=False):
+    # Direct connections only. The default public reference always uses TLS.
+    # The paired probe supplies an explicitly authorized private HTTP/WS host.
     import websockets
     from websockets.client import ClientProtocol
     from websockets.frames import Opcode
@@ -85,12 +87,13 @@ def messages():
     from websockets.uri import parse_uri
 
     require(websockets.__version__ == "17.4")
-    uri = parse_uri("wss://s1.ripple.com/")
+    uri = parse_uri("wss://s1.ripple.com/" if endpoint is None else f"ws://{endpoint[0]}:{endpoint[1]}/")
     ws = ClientProtocol(uri, max_size=MESSAGE)
     ws.send_request(ws.connect())
     with (
-        socket.create_connection((uri.host, 443), timeout=5) as tcp,
-        ssl.create_default_context().wrap_socket(tcp, server_hostname=uri.host) as sock,
+        socket.create_connection((uri.host, uri.port), timeout=5) as tcp,
+        (ssl.create_default_context().wrap_socket(tcp, server_hostname=uri.host)
+         if uri.secure else nullcontext(tcp)) as sock,
     ):
 
         def flush():
@@ -108,6 +111,7 @@ def messages():
             require(delay > 0)
             sock.settimeout(delay)
             data = sock.recv(min(4096, remaining))
+            received = time.monotonic()
             require(data)
             remaining -= len(data)
             ws.receive_data(data)
@@ -130,7 +134,7 @@ def messages():
                     require(frames <= 64 and len(parts) + len(event.data) <= MESSAGE)
                     parts.extend(event.data)
                     if event.fin:
-                        yield bytes(parts)
+                        yield (received, bytes(parts)) if timed else bytes(parts)
                         parts.clear()
                         frames = 0
                         deadline = time.monotonic() + 20

@@ -6,10 +6,12 @@ from contextlib import closing
 import http.client
 import ipaddress
 import json
+from queue import Full, Queue
 import re
+from threading import Event, Thread
 import time
 
-from ledger_stream import decode, require
+from ledger_stream import decode, message, messages, require
 from tip_report import EPOCH, stats
 
 COUNTERS = ("history_committed_total", "history_failed_batches_total",
@@ -170,7 +172,97 @@ def report(pairs, measures=(), max_age=30):
                    for i, name in enumerate(("lite", "reference"))})
 
 
-def observe(lite, reference, seconds):
+def listen(endpoint, stop, sink):
+    delay = 5
+    while not stop.is_set():
+        try:
+            with closing(messages(endpoint, timed=True)) as stream:
+                ack = True
+                for at, raw in stream:
+                    if stop.is_set():
+                        return
+                    obj = decode(raw)
+                    tag = message(obj)[0]
+                    require(tag == (b"A" if ack else b"C"))
+                    if ack:
+                        obj = obj["result"]
+                    seq, digest = identity(obj["ledger_index"], obj["ledger_hash"])
+                    close = obj["ledger_time"]
+                    require(type(close) is int and 0 <= close < 2**32)
+                    sink.put_nowait((at, "snapshot" if ack else "close", seq, digest, close))
+                    if not ack:
+                        delay = 5
+                    ack = False
+        except ERRORS:
+            pass
+        except Full:
+            return
+        if not stop.is_set():
+            try:
+                sink.put_nowait((time.monotonic(), "error", None, None, None))
+            except Full:
+                return
+            stop.wait(delay)
+            delay = min(delay*2, 60)
+
+
+def streams_report(streams, pairs):
+    seen, closes = {}, {}
+    arrivals, health = [], []
+    for _, a, b in pairs:
+        for row in (a, b):
+            if "seq" in row:
+                n = row["seq"]
+                seen[n] = row["hash"]
+                if "close" in row:
+                    closes[n] = row["close"]
+    for events in streams:
+        first, counts = {}, Counter()
+        cursor = None
+        for at, kind, n, digest, close in events:
+            if kind == "error":
+                counts["errors"] += 1
+                continue
+            if seen.setdefault(n, digest) != digest or closes.setdefault(n, close) != close:
+                raise ValueError("conflicting stream identity")
+            if cursor is not None and n < cursor:
+                raise ValueError("stream sequence regression")
+            if kind == "snapshot":
+                counts["snapshots"] += 1
+            elif n == cursor:
+                counts["duplicates"] += 1
+            else:
+                first[n] = at
+            if cursor is not None:
+                counts["skipped"] += max(0, n-cursor-1)
+            cursor = n
+        arrivals.append(first)
+        health.append(dict(counts))
+    a, b = arrivals
+    delays = [a[n]-b[n] for n in b if n in a]
+    return dict(lite=health[0], reference=health[1], delay_s=stats(delays),
+                reference_closes=len(b), unmatched_reference=len(b)-len(delays),
+                unmatched_lite=len(a)-len(delays))
+
+
+def observe(lite, reference, seconds, sockets=()):
+    stop = Event()
+    queues = [Queue(maxsize=8192) for _ in sockets]
+    for endpoint, sink in zip(sockets, queues):
+        Thread(target=listen, args=(endpoint, stop, sink), daemon=True).start()
+    try:
+        pairs, measures = polls(lite, reference, seconds)
+    finally:
+        stop.set()
+    result = report(pairs, measures)
+    if sockets:
+        require(not any(q.full() for q in queues))
+        events = [[q.get_nowait() for _ in range(q.qsize())] for q in queues]
+        result["streams"] = streams_report(events, pairs)
+    return result
+
+
+def polls(lite, reference, seconds):
     a, b = Node(lite, True), Node(reference, False)
     pairs, measures = [], []
     start = time.monotonic()
@@ -193,7 +285,7 @@ def observe(lite, reference, seconds):
                     measures.append(request(lite))
                 except ERRORS:
                     pass
-    return report(pairs, measures)
+    return pairs, measures
 
 
 def main():
@@ -203,17 +295,20 @@ def main():
     p.add_argument("--lite", type=int, required=True)
     p.add_argument("--reference", type=int, required=True)
     p.add_argument("--seconds", type=int, default=120)
+    p.add_argument("--ws", nargs=2, type=int, metavar=("LITE", "REFERENCE"))
     args = p.parse_args()
     try:
         host = ipaddress.IPv4Address(args.host)
+        ports = [args.lite, args.reference, *(args.ws or [])]
         require((host.is_loopback or any(host in ipaddress.ip_network(net)
                 for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
-                and 60 <= args.seconds <= 3600 and args.lite != args.reference
-                and all(1 <= port <= 65535 for port in (args.lite, args.reference)))
+                and 60 <= args.seconds <= 3600 and len(set(ports)) == len(ports)
+                and all(1 <= port <= 65535 for port in ports))
     except ValueError:
-        p.error("expected a private IPv4 host, two distinct ports and 60–3600 seconds")
+        p.error("expected a private IPv4 host, distinct ports and 60–3600 seconds")
+    sockets = [(str(host), port) for port in args.ws or []]
     print(json.dumps(observe((str(host), args.lite), (str(host), args.reference),
-                             args.seconds), indent=2))
+                             args.seconds, sockets), indent=2))
 
 
 if __name__ == "__main__":

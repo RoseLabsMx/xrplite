@@ -58,3 +58,44 @@ class Paired(unittest.TestCase):
             self.assertEqual(node.poll()["close"], 168)
             self.assertFalse(node.poll())
             self.assertEqual(get.call_count, 4)
+
+
+class Streams(unittest.TestCase):
+    @staticmethod
+    def event(at, n, kind="close"):
+        return (at, kind, n, f"{n:064X}", n*4)
+
+    def test_snapshot_reconnect_and_skips(self):
+        from paired_tip import streams_report
+        e = self.event
+        a = [e(0, 9, "snapshot"), e(1, 10), e(2, 10), (3, "error", None, None, None),
+             e(5, 11, "snapshot"), e(9, 13)]
+        b = [e(.1, 9, "snapshot"), e(1.2, 10), e(4, 11), e(7, 12), e(8, 13)]
+        result = streams_report((a, b), [])
+        self.assertEqual(result["lite"], dict(snapshots=2, duplicates=1, errors=1, skipped=1))
+        self.assertEqual(result["unmatched_reference"], 2)
+        self.assertEqual(result["delay_s"]["min"], -.2)
+        self.assertEqual(result["delay_s"]["p99"], 1)
+
+    def test_stream_mismatch(self):
+        from paired_tip import streams_report
+        e = self.event
+        for bad in [[e(1, 11), e(2, 10)], [(1, "close", 10, "B"*64, 40)],
+                    [(1, "close", 10, f"{10:064X}", 41)]]:
+            with self.assertRaises(ValueError):
+                streams_report((bad, []), [(EPOCH+43, row(10, 0), {})])
+
+    def test_subscription(self):
+        from paired_tip import Event, Queue, listen
+        stop, sink = Event(), Queue()
+        def feed():
+            yield 0, (b'{"id":1,"type":"response","status":"success","result":'
+                      b'{"ledger_index":10,"ledger_time":40,"ledger_hash":"' + b'A'*64 + b'"}}')
+            yield 1, (b'{"type":"ledgerClosed","ledger_index":11,"ledger_time":44,'
+                      b'"ledger_hash":"' + b'B'*64 + b'"}')
+            stop.set()
+        with patch("paired_tip.messages", return_value=feed()) as stream:
+            listen(("127.0.0.1", 6006), stop, sink)
+            stream.assert_called_once_with(("127.0.0.1", 6006), timed=True)
+        self.assertEqual(sink.get_nowait()[:3], (0, "snapshot", 10))
+        self.assertEqual(sink.get_nowait()[:3], (1, "close", 11))
