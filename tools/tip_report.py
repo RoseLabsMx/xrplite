@@ -17,7 +17,8 @@ def stats(values):
     if not data:
         return None
     return dict(n=len(data), min=round(data[0], 3), median=round(median(data), 3),
-                p95=round(data[math.ceil(.95 * len(data))-1], 3), max=round(data[-1], 3))
+                p95=round(data[math.ceil(.95 * len(data))-1], 3),
+                p99=round(data[math.ceil(.99 * len(data))-1], 3), max=round(data[-1], 3))
 
 
 def summarize(events, max_age=30):

@@ -78,3 +78,13 @@ python3 -B tools/monitor_node.py --port 5005 --seconds 3600 > "$trial/monitor.js
 ```
 
 The report uses first-to-last sample deltas. It requires continuous healthy tracking. Investigate missing samples, counter resets, joins, repairs or pauses separately. An omitted or null measurement is unknown. Check sampled memory below 6 GiB, CPU around one to two cores, median live age below 10 seconds (preferably seven), and recovery within 60 seconds (preferably 15) using the recovery threshold counters and final stalled time. Investigate long episodes with timestamped INFO retry lines. Thirty-second polling alone cannot resolve short recoveries. Compare read and write bytes separately at equivalent durability, retention, workload and host contention. Record colocated reference load separately. Check the rate, peer failures, overlay bytes and live waits together. Stop the trial on degradation. Local measurements cannot prove spare remote capacity or absence of congestion. A short run cannot qualify production.
+
+## Paired Mainnet measurements (M26.6)
+
+Use an authorized colocated XRPLite and independent xrpld. Run the observer on a host with a synchronized clock. The default target is loopback. Set `--host` to an authorized private IPv4 address for remote monitoring. The probe connects directly over plaintext HTTP, does not follow redirects and never falls back to public infrastructure.
+
+```sh
+python -B tools/paired_tip.py --online --lite 5105 --reference 51234 --seconds 120
+```
+
+Each side gets one concurrent `server_info` poll per second and a header lookup on a changed validated identity. XRPLite metrics are sampled at the endpoints and every 15 seconds. Use 60–3600 seconds. Output contains aggregates only. Compare the reported ages with ages derived from validated header close times at a common UTC instant. Negative first-seen delay means XRPLite was observed earlier. HTTP first sightings have one-second sampling uncertainty. They exclude initial snapshots and retain delayed arrivals. Sequence and age comparisons exclude pairs with start or receipt skew above 100 ms and require fresh, ready nodes. Inspect unavailable counts, unmatched reference tips and capture boundaries before interpreting percentiles. A missing history summary means insufficient metrics. Counter resets, conflicting identities and clock steps invalidate the comparison. This diagnostic cannot replace full qualification.
