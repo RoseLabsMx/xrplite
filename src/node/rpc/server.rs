@@ -62,6 +62,12 @@ fn metrics(state: &Shared) -> Result<String> {
         writeln!(out, "xrplite_recent_peers {}", c.peers.recent())?;
         writeln!(out, "xrplite_peer_subnets {}", c.peers.diversity())?;
         writeln!(out, "xrplite_observer_quarantined {}", u8::from(c.blocked))?;
+        let at = now()?;
+        writeln!(out, "xrplite_clock_resets_total {}", c.clock_resets)?;
+        writeln!(out, "xrplite_lists_ready {}", u8::from(c.healthy(at)))?;
+        if let Some(age) = c.last_refresh.and_then(|t| at.checked_sub(t)) {
+            writeln!(out, "xrplite_list_refresh_age_seconds {age}")?;
+        }
     }
     if let Some(st) = &s.native {
         writeln!(out, "xrplite_backfilled_total {}", st.filled)?;

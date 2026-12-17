@@ -54,6 +54,8 @@ Each line in a request block is a separate request. The examples with ledger 44 
 | `syncing` | Awaiting first complete body, joining a gap, or lacking a current tip under local freshness checks. |
 | `tracking` | Complete through the supported tip with a close age of 0 through `max_age` seconds inclusive, default 30. Includes `validated_ledger` with `seq`, `hash` and `age` in seconds. |
 
+In `waiting_for_lists`, both health methods include [`list_wait_reason`](operations.md#diagnosing-a-list-wait), `list_refresh_age` (seconds since the last recorded complete refresh, or null if unknown or in the future) and `list_max_age` (seconds). A recent refresh alone cannot clear a clock fault.
+
 Optional `missing_ledgers` identifies a staged join gap. `backfill_target` is the next wanted predecessor and `advertised_sources` counts recent peer claims covering it. Neither peer claims nor missing claims establish availability.
 
 A range such as `"42-49"` is inclusive. `ledger_closed` returns `ledger_index`, `ledger_hash` and `ledger_time` in Ripple seconds. A recent close alone cannot prove network freshness. A local `validated:true` means the complete body matched and the header has direct local quorum support or verified ancestry from a supported descendant. XRPLite does not independently execute transactions. See [what the evidence establishes](trust-model.md#authorization).
@@ -144,6 +146,8 @@ Use a classic address with the usual ledger selector. `account_info` supports `a
 ## Optional local metrics
 
 Set `prometheus=true` in `[node]` to enable `GET /metrics` on local HTTP listeners. The same loopback Host, Origin rejection and client limits apply. Use `xrplite_bodies_through`, `xrplite_first_retained`, `xrplite_pending_repairs`, `xrplite_join_pending` and `xrplite_available_bytes` to monitor progress. The gauges `xrplite_recent_peers` and `xrplite_peer_subnets` show recent activity. The counters `xrplite_peer_failures_total` and `xrplite_backfilled_total` count peer failures and successful historical commits since startup. Watch `xrplite_guard_available_bytes` for the guard volume and `xrplite_history_paused` for disk pauses. A priority gap join can continue when optional history has paused. Peer hints have no authority. Inspect `server_info` for a fresh validated tip.
+
+`xrplite_lists_ready` reports current list eligibility independently of peer diversity and tip freshness. `xrplite_clock_resets_total` counts failed clock checks since startup. `xrplite_list_refresh_age_seconds` is omitted if no nonnegative age is available.
 
 The node also exposes these process-local overlay metrics. They carry no endpoint labels.
 

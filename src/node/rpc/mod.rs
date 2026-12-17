@@ -416,11 +416,15 @@ fn dispatch(
                     info["missing_ledgers"] = format!("{}-{}", st.through + 1, n - 1).into();
                 }
             }
+            let at = now()?;
             info["server_state"] = if c.blocked {
                 "halted"
             } else if c.peers.diversity() < 2 {
                 "connecting"
-            } else if !c.healthy(now()?) {
+            } else if let Some(reason) = c.list_wait_reason(at) {
+                info["list_wait_reason"] = reason.into();
+                info["list_refresh_age"] = c.last_refresh.and_then(|t| at.checked_sub(t)).into();
+                info["list_max_age"] = c.freshness.into();
                 "waiting_for_lists"
             } else {
                 "syncing"
@@ -430,7 +434,9 @@ fn dispatch(
         if let Ok((st, r)) = available(s) {
             let n = *r.end();
             info["complete_ledgers"] = format!("{}-{n}", r.start()).into();
-            if fresh(st, n, age).is_ok() {
+            // The collector can change between the two snapshots. Never
+            // attach a validated tip to a response reporting a trust wait.
+            if info["server_state"] == "syncing" && fresh(st, n, age).is_ok() {
                 let h = st.header(n)?;
                 info["server_state"] = "tracking".into();
                 info["validated_ledger"] = json!({"seq":n,"hash":h.hash().to_string(),"age":now()?.saturating_sub(h.close_time())});
@@ -713,6 +719,45 @@ fn fixture_state(dir: Option<&support::Paths>, age: u32) -> Shared {
         max_age: age,
     }))
 }
+#[test]
+fn list_wait_preserves_history_and_withholds_latest() {
+    let dir = support::Paths::new();
+    let state = fixture_state(Some(&dir), u32::MAX);
+    let mut s = lock(&state).unwrap();
+    let authority = s.authority.clone().unwrap();
+    let at = now().unwrap();
+    let info = |s: &mut State| {
+        dispatch(s, "server_info", Params::default(), None).unwrap()["info"].clone()
+    };
+    let before = info(&mut s);
+    assert_eq!(before["server_state"], "tracking");
+    {
+        let mut c = authority.lock().unwrap();
+        c.freshness = 60;
+        c.last_refresh = Some(at - 61);
+    }
+    let reply = info(&mut s);
+    assert_eq!(reply["server_state"], "waiting_for_lists");
+    assert_eq!(reply["list_wait_reason"], "refresh_stale");
+    assert_eq!(reply["list_refresh_age"], 61);
+    assert_eq!(reply["list_max_age"], 60);
+    assert_eq!(reply["complete_ledgers"], before["complete_ledgers"]);
+    assert!(reply.get("validated_ledger").is_none());
+    assert!(dispatch(&mut s, "ledger_closed", Params::default(), None).is_err());
+    let p = Params {
+        ledger_index: Some(json!(44)),
+        ..Params::default()
+    };
+    assert!(dispatch(&mut s, "ledger", p, None).is_ok());
+    authority.lock().unwrap().refreshed_at(at).unwrap();
+    s.max_age = 1;
+    assert_eq!(info(&mut s)["server_state"], "syncing");
+    s.max_age = u32::MAX;
+    let ready = info(&mut s);
+    assert_eq!(ready["validated_ledger"], before["validated_ledger"]);
+    assert!(ready.get("list_wait_reason").is_none());
+}
+
 #[test]
 fn historical() {
     let dir = support::Paths::new();

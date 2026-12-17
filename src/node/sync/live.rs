@@ -25,6 +25,8 @@ pub struct Collector {
     pub freshness: u32,
     pub last_refresh: Option<u32>,
     clock: Option<(Instant, u32)>,
+    pub clock_resets: u64,
+    clock_issue: Option<&'static str>,
     pub last_event: u32,
     pub blocked: bool,
     excluded: std::collections::BTreeSet<PublicKey>,
@@ -47,6 +49,8 @@ impl Collector {
             freshness: 900,
             last_refresh: None,
             clock: None,
+            clock_resets: 0,
+            clock_issue: None,
             last_event: 0,
             blocked: false,
             excluded: Default::default(),
@@ -150,41 +154,82 @@ impl Collector {
         self.record(5, at, &[])?;
         self.last_refresh = Some(at);
         self.refreshed = true;
+        self.clock_issue = None;
         Ok(())
     }
-    pub fn healthy(&self, at: u32) -> bool {
-        !self.blocked
-            && self.refreshed
-            && self
-                .last_refresh
-                .and_then(|t| at.checked_sub(t))
-                .is_some_and(|d| d <= self.freshness)
-            && self
-                .history
-                .current_signers(at.saturating_add(2), self.threshold)
-                .is_ok()
-    }
-    pub fn tick(&mut self, at: u32) -> Result<bool> {
-        let t = Instant::now();
-        if self.clock.is_some_and(|(prev, wall)| {
-            let elapsed = t.duration_since(prev).as_secs();
-            elapsed > 20
-                || wall
-                    .checked_add(elapsed as u32)
-                    .is_none_or(|expected| expected.abs_diff(at) > 2)
-        }) || at < self.last_event
-        {
-            self.refreshed = false;
-            self.clock = None;
-            self.record(6, at.max(self.last_event), &[])?;
+    pub fn finish_refresh(&mut self, started_with: u64, at: u32) -> Result<bool> {
+        // Both publishers must have been checked after the last clock fault.
+        if self.clock_resets != started_with {
             return Ok(false);
         }
-        if self
+        self.refreshed_at(at)?;
+        Ok(true)
+    }
+    pub fn list_wait_reason(&self, at: u32) -> Option<&'static str> {
+        if self.blocked {
+            return Some("quarantined");
+        }
+        if !self.refreshed {
+            return Some(self.clock_issue.unwrap_or("refresh_required"));
+        }
+        let Some(age) = self.last_refresh.and_then(|t| at.checked_sub(t)) else {
+            return Some("refresh_time_invalid");
+        };
+        if age > self.freshness {
+            return Some("refresh_stale");
+        }
+        self.history
+            .current_signers(at.saturating_add(2), self.threshold)
+            .err()
+            .map(|_| "roster_unavailable")
+    }
+    pub fn healthy(&self, at: u32) -> bool {
+        self.list_wait_reason(at).is_none()
+    }
+    // Observe local time independently of acquisition. A successful sample can
+    // never restore trust. Only a complete publisher refresh may do that.
+    pub(super) fn observe_clock(&mut self, at: u32, t: Instant) -> Result<()> {
+        let issue = if at < self.last_event {
+            Some("clock_regression")
+        } else if let Some((prev, wall)) = self.clock {
+            let elapsed = t.duration_since(prev).as_secs();
+            if elapsed > 20 {
+                Some("clock_gap")
+            } else if wall
+                .checked_add(elapsed as u32)
+                .is_none_or(|expected| expected.abs_diff(at) > 2)
+            {
+                Some("clock_drift")
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(reason) = issue {
+            self.refreshed = false;
+            self.clock = None;
+            self.clock_resets = self.clock_resets.saturating_add(1);
+            self.record(6, at.max(self.last_event), &[])?;
+            if self.clock_issue.replace(reason) != Some(reason) {
+                self.log.event(
+                    log::Level::Warn,
+                    "ValidatorList",
+                    format_args!(
+                        "Clock check failed ({reason}). A complete publisher refresh is required"
+                    ),
+                );
+            }
+        } else if self
             .clock
             .is_none_or(|(prev, _)| t.duration_since(prev).as_secs() >= 10)
         {
             self.clock = Some((t, at));
         }
+        Ok(())
+    }
+    pub fn tick(&mut self, at: u32) -> Result<bool> {
+        self.observe_clock(at, Instant::now())?;
         Ok(self.healthy(at) && self.peers.diversity() >= 2)
     }
     pub fn manifest(&mut self, m: &Manifest, at: u32) {
@@ -363,6 +408,51 @@ impl Collector {
         (n >= required).then_some((n, required))
     }
 }
+#[test]
+fn slow_acquisition_and_real_clock_faults() {
+    let dir = support::Paths::new();
+    let (_st, mut c) = chain::rpc_fixture(&dir);
+    let start = Instant::now();
+    let at = c.last_refresh.unwrap();
+    let sample = |c: &mut Collector, seconds: u32| {
+        c.observe_clock(at + seconds, start + Duration::from_secs(seconds.into()))
+            .unwrap();
+    };
+    // Writer alone: two long calls, a prompt alternate and a normal retry.
+    // The second call starts before the ten-second baseline advances.
+    for t in [0, 2, 7, 22] {
+        sample(&mut c, t);
+    }
+    assert_eq!(c.list_wait_reason(at + 22), Some("clock_gap"));
+    assert_eq!(c.clock_resets, 1);
+    assert!(!c.finish_refresh(0, at + 22).unwrap());
+    sample(&mut c, 23);
+    assert!(!c.healthy(at + 23));
+    assert_eq!(c.last_refresh, Some(at));
+    assert!(c.finish_refresh(1, at + 23).unwrap());
+    // Same writer schedule, interleaved with the independent clock samples.
+    for t in [0, 2, 5, 7, 10, 15, 20, 22] {
+        sample(&mut c, 23 + t);
+    }
+    assert_eq!(c.clock_resets, 1);
+    assert!(c.healthy(at + 45));
+    // A true pause, drift and rollback must each suspend decisions.
+    sample(&mut c, 63);
+    assert!(c.healthy(at + 63)); // Exactly 20 seconds remains within the bound.
+    sample(&mut c, 86);
+    assert_eq!(c.list_wait_reason(at + 86), Some("clock_gap"));
+    assert!(c.finish_refresh(2, at + 86).unwrap());
+    sample(&mut c, 87);
+    c.observe_clock(at + 95, start + Duration::from_secs(88))
+        .unwrap();
+    assert_eq!(c.list_wait_reason(at + 95), Some("clock_drift"));
+    assert!(c.finish_refresh(3, at + 95).unwrap());
+    sample(&mut c, 94);
+    assert_eq!(c.list_wait_reason(at + 94), Some("clock_regression"));
+    assert_eq!(c.last_event, at + 95);
+    assert_eq!(c.clock_resets, 4);
+}
+
 #[test]
 fn live_support_expires_and_deduplicates() {
     use crate::support::*;

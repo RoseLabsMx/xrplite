@@ -658,7 +658,23 @@ pub fn autonomous(s: Shared, mut r: Routes, stop: Arc<AtomicBool>, limit: usize)
             write_stop.store(true, Ordering::Release);
             result
         });
+        // The writer can be inside a peer call or backoff for multiple
+        // clock intervals. This coordinator does neither network nor store I/O
+        // on a normal sample. Keep the same clock checks at every admission.
+        let mut next_clock = Instant::now();
+        let mut clock_result = Ok(());
         while !stop.load(Ordering::Acquire) {
+            if Instant::now() >= next_clock {
+                clock_result = (|| -> Result<()> {
+                    let mut c = live.lock().map_err(|_| "collector")?;
+                    c.observe_clock(now()?, Instant::now())
+                })();
+                if clock_result.is_err() {
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+                next_clock = Instant::now() + Duration::from_secs(5);
+            }
             if workers.is_empty()
                 && handles.len() + 1 + lanes < limit
                 && let Ok(c) = live.lock()
@@ -709,6 +725,7 @@ pub fn autonomous(s: Shared, mut r: Routes, stop: Arc<AtomicBool>, limit: usize)
         if let Some(h) = history {
             h.join().map_err(|_| "backfill thread")??;
         }
-        primary.join().map_err(|_| "writer thread")?
+        primary.join().map_err(|_| "writer thread")??;
+        clock_result
     })
 }

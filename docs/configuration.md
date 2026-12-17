@@ -29,7 +29,7 @@ Paths must not contain parent traversal or symlink components. Keep the node, gu
 | `prometheus` | false | Enable `GET /metrics` on HTTP listeners |
 | `account_proofs` | false | Enable verified AccountRoot requests when a peer supplies proofs |
 | `max_age` | 30 | Latest-tip age limit, 1–120 seconds, inclusive |
-| `refresh_seconds` | 300 | Publisher refresh, 60–3600 seconds, at most `list_max_age` |
+| `refresh_seconds` | 300 | Regular publisher refresh, 60–3600 seconds, at most `list_max_age`. A [clock fault](operations.md#diagnosing-a-list-wait) can trigger an earlier check |
 | `list_max_age` | 900 | Maximum refresh age, 60–3600 seconds |
 | `retain_days` | 15 | History time floor, 1–3650 days |
 | `bootstrap_rounds` | 2 | Consecutive supported rounds for anchoring, 2–10 |

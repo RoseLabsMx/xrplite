@@ -23,6 +23,16 @@ pub struct Cache {
     latest: Vec<Option<(u32, [u8; 32])>>,
     at: u32,
 }
+fn recheck_due(complete: bool, elapsed: u32, started: u64, current: u64) -> bool {
+    complete && elapsed >= 60 && started != current
+}
+#[test]
+fn expedite_only_after_clock_reset() {
+    assert!(!recheck_due(true, 59, 1, 2));
+    assert!(recheck_due(true, 60, 1, 2));
+    assert!(!recheck_due(false, 120, 1, 2));
+    assert!(!recheck_due(true, 240, 2, 2));
+}
 impl Sites {
     pub fn new(
         network: u32,
@@ -161,19 +171,10 @@ impl Sites {
         while !stop.load(Ordering::Relaxed) {
             let lock = || live.lock().map_err(|_| "live evidence lock");
 
-            let wait = match self.refresh(&mut cache, log, &live) {
-                Ok(true) => {
-                    let mut c = lock()?;
-                    c.refreshed_at(now()?)?;
-                    retry = 15;
-                    self.refresh
-                }
-                Ok(false) => {
-                    let delay = retry;
-                    retry = (retry * 2).min(self.refresh);
-                    log.event(Level::Warn,"ValidatorList",format_args!("Incomplete refresh. Retrying in {delay} seconds without extending trust"));
-                    delay
-                }
+            let generation = lock()?.clock_resets;
+            let complete = match self.refresh(&mut cache, log, &live) {
+                Ok(true) => lock()?.finish_refresh(generation, now()?)?,
+                Ok(false) => false,
                 Err(e) => {
                     lock()?.quarantine();
                     log.event(
@@ -187,7 +188,34 @@ impl Sites {
                     return Ok(());
                 }
             };
-            for _ in 0..wait {
+            let wait = if complete {
+                retry = 15;
+                self.refresh
+            } else {
+                let delay = retry;
+                retry = (retry * 2).min(self.refresh);
+                log.event(
+                    Level::Warn,
+                    "ValidatorList",
+                    format_args!(
+                        "Incomplete refresh. Retrying in {delay} seconds without extending trust"
+                    ),
+                );
+                delay
+            };
+            for elapsed in 0..wait {
+                // Shorten only the normal successful-refresh interval. Leave
+                // the publisher outage retry schedule alone.
+                if elapsed.is_multiple_of(5)
+                    && recheck_due(complete, elapsed, generation, lock()?.clock_resets)
+                {
+                    log.event(
+                        Level::Info,
+                        "ValidatorList",
+                        format_args!("Rechecking both publishers after a clock fault"),
+                    );
+                    break;
+                }
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }

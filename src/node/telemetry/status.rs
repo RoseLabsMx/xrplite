@@ -32,13 +32,14 @@ fn sample(
         .ok_or("authority")?
         .lock()
         .map_err(|_| "collector")?;
+    let reason = c.list_wait_reason(at);
     let status = if c.blocked || st.failed {
         "halted"
     } else if !st.repair.is_empty() {
         "repairing storage"
     } else if c.peers.diversity() < 2 {
         "waiting for more peer networks"
-    } else if !c.healthy(at) {
+    } else if reason.is_some() {
         "waiting for fresh validator lists"
     } else if st.pending.is_some() {
         "closing a gap"
@@ -65,6 +66,10 @@ fn sample(
             at.saturating_sub(t)
         ))
     );
+    let net = match reason {
+        Some(issue) => format!("{net}. List check {issue}"),
+        None => net,
+    };
     let stats = c.traffic.clone();
     drop(c);
     let tip = st.through;
