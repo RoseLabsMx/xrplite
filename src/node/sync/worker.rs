@@ -307,6 +307,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
     let live = r.live.clone();
     let collect = || live.lock().map_err(|_| "collector");
     let traffic = collect()?.traffic.clone();
+    let wake = collect()?.subscribe_writer();
     let mut skip_peer = None;
     let mut parent_cache = None;
     let mut last_history = Instant::now();
@@ -319,6 +320,9 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             let mut state = lock(s)?;
             let st = state.chain()?;
             let mut c = collect()?;
+            // Under this lock, any pending wake precedes the selection below.
+            // Later arrivals stay queued even if the writer has yet to wait.
+            let _ = wake.try_recv();
             let at = now()?;
             require(!c.blocked && !st.failed, "trust halted")?;
             if last_scrub.elapsed() >= Duration::from_secs(10) {
@@ -613,7 +617,8 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             history::wait(counts, wait * 100, true, stop, || false);
         } else {
             let start = Instant::now();
-            std::thread::sleep(Duration::from_millis(100));
+            // Only shorten idle waits. Never bypass cooldown or retry timers.
+            let _ = wake.recv_timeout(Duration::from_millis(100));
             if priority {
                 counts
                     .priority_ms

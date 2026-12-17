@@ -25,3 +25,5 @@ Peer headers, proofs and transaction sets ─→ verification
 The collector continues to observe votes during network acquisition. The writer rechecks support under the current policy before committing. The server reads only complete ranges. Telemetry never supplies evidence. The [storage guide](storage.md) describes recovery and the [verification guide](verification.md) describes scheduling.
 
 Offline quorum comparisons can use separately supplied checkpoints and dated history. Their results cannot be imported as autonomous service state.
+
+On the first preliminary support announcement for a round, the collector signals the single writer through a capacity-one nonblocking channel. Only the idle maintenance wait (up to 100 ms) is interruptible by this hint. The writer drains pending signals under the collector lock before selecting work. It re-evaluates all existing trust, priority, expiry and acquisition rules. No signal shortens a retry or carries authority.

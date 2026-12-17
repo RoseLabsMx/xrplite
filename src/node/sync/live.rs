@@ -17,6 +17,7 @@ struct Round {
 pub struct Collector {
     pub history: History,
     rounds: BTreeMap<u32, Round>,
+    writer: Option<std::sync::mpsc::SyncSender<()>>,
     pub peers: peer::Book,
     pub traffic: Arc<wire::Traffic>,
     pub journal: Option<journal::Journal>,
@@ -41,6 +42,7 @@ impl Collector {
         Self {
             history,
             rounds: BTreeMap::new(),
+            writer: None,
             peers: Default::default(),
             traffic: Default::default(),
             journal: None,
@@ -247,6 +249,13 @@ impl Collector {
             _ => self.quarantine(),
         }
     }
+    // One pending hint at most. Never wait for the writer while holding
+    // the collector lock. Receipt carries no ledger or trust information.
+    pub fn subscribe_writer(&mut self) -> std::sync::mpsc::Receiver<()> {
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        self.writer = Some(send);
+        recv
+    }
     pub fn announced(&self, seq: u32, hash: LedgerHash) -> Option<Instant> {
         let (supported, at) = self.rounds.get(&seq)?.announced?;
         (supported == hash).then_some(at)
@@ -299,6 +308,7 @@ impl Collector {
         if r.announced.is_none()
             && let Some((count, required)) = self.support(seq, hash, seen)
         {
+            let observed = Instant::now();
             self.log.event(
                 log::Level::Debug,
                 "Validations",
@@ -307,7 +317,10 @@ impl Collector {
                 ),
             );
             if let Some(round) = self.rounds.get_mut(&seq) {
-                round.announced = Some((hash, Instant::now()));
+                round.announced = Some((hash, observed));
+                if let Some(writer) = &self.writer {
+                    let _ = writer.try_send(());
+                }
             }
         }
     }
@@ -490,9 +503,17 @@ fn live_support_expires_and_deduplicates() {
     let hash = vote().ledger_hash();
     assert!(c.support(42, hash, 992).is_none());
     c.refreshed = true;
+    let wake = c.subscribe_writer();
+    assert!(wake.try_recv().is_err());
     c.vote(vote(), 992);
+    // Notification before the idle wait is preserved, duplicates coalesce.
     let observed = c.announced(42, hash).unwrap();
     c.vote(vote(), 993);
+    assert_eq!(wake.try_recv(), Ok(()));
+    for _ in 0..64 {
+        c.vote(vote(), 993);
+    }
+    assert!(wake.try_recv().is_err());
     assert_eq!(c.announced(42, hash), Some(observed));
     assert_eq!(c.announced(43, hash), None);
     assert_eq!(c.support(42, hash, 993), Some((1, 1)));
