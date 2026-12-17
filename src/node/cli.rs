@@ -1,3 +1,4 @@
+pub(crate) mod bundle;
 mod signatures;
 use std::env;
 use std::fs::File;
@@ -9,6 +10,7 @@ const NODE_USAGE: &str = "Usage: xrplite run|check|compact [--config] FILE
        xrplite version
        xrplite --help";
 const DIAGNOSTICS: &str = "Diagnostics (untrusted observations)
+  xrplite check-bundle CHILD_HEADER BUNDLE
   xrplite compare URL SEQUENCE
   xrplite probe NETWORK IP:PORT
   xrplite fetch NETWORK IP:PORT SEQUENCE

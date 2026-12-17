@@ -47,6 +47,9 @@ fn network(s: &str) -> Result<u32> {
 }
 fn run(args: &[String]) -> Result<()> {
     match args {
+        [op, child, bundle] if op == "check-bundle" => {
+            return cli::bundle::check(Path::new(child), Path::new(bundle));
+        }
         [op, file] if matches!(op.as_str(), "check" | "run" | "compact") => {
             return config::node(op, Path::new(file));
         }
@@ -146,6 +149,7 @@ fn main() -> std::process::ExitCode {
             | "probe"
             | "fetch"
             | "account-compare"
+            | "check-bundle"
             | "compare"
     ) {
         return cli::offline();
