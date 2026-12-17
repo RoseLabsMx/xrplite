@@ -17,7 +17,7 @@ services:
       - node:/var/lib/xrplite
       - ./xrplite.cfg:/etc/xrplite/xrplite.cfg:ro
     ports:
-      5105:5005
-      6106:6006
+      - 5105:5005
+      - 6106:6006
 volumes:
   node: {}
