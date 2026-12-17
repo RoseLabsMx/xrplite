@@ -2,13 +2,11 @@ services:
   xrplite:
     build:
       context: ..
-    network_mode: host
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     cpus: 2
-    mem_limit: 5g
-    pids_limit: 128
+    mem_limit: 8g
     logging:
       driver: local
       options:
@@ -18,5 +16,8 @@ services:
     volumes:
       - node:/var/lib/xrplite
       - ./xrplite.cfg:/etc/xrplite/xrplite.cfg:ro
+    ports:
+      5105:5005
+      6106:6006
 volumes:
   node: {}
