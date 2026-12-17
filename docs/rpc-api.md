@@ -185,6 +185,8 @@ For each of `history` (optional ancestors), `join` (required gap), `live` (inclu
 | `xrplite_process_read_bytes_total`, `xrplite_process_write_bytes_total` | Linux process storage I/O from /proc/self/io. These are kernel accounting counters. Device traffic, writeback and canceled writes can differ. |
 | `xrplite_cgroup_memory_limit_bytes`, `xrplite_cgroup_cpu_limit_millicores` | Tightest numeric memory.max and cpu.max among up to 16 visible levels at the standard cgroup v2 mount. Hidden ancestors, v1 and cpuset limits are outside this measurement. |
 
+The process's own [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) also supplies `xrplite_cgroup_memory_current_bytes`, `xrplite_cgroup_memory_peak_bytes` and `xrplite_cgroup_inactive_file_bytes`. Compare these with process RSS. The values include other tasks in that cgroup and its descendants. Inactive file pages are a diagnostic, with no guaranteed amount reclaimable. Inspect changes in `xrplite_cgroup_memory_high_total`, `xrplite_cgroup_oom_kill_total` and `xrplite_cgroup_cpu_throttled_us_total` for pressure. These counters follow cgroup lifetime and may span restarts. A limit on an ancestor can also affect other tasks outside this group.
+
 Unavailable values are omitted. Process and capacity sampling runs outside the store lock. None of these metrics includes peer addresses or identities.
 
 ### Live publication timing

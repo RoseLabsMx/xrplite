@@ -8,6 +8,12 @@ pub struct Usage {
     read: Option<u64>,
     written: Option<u64>,
     memory_limit: Option<u64>,
+    current: Option<u64>,
+    peak: Option<u64>,
+    inactive_file: Option<u64>,
+    high: Option<u64>,
+    oom_kill: Option<u64>,
+    throttled: Option<u64>,
     cpu_limit: Option<u64>,
 }
 impl Usage {
@@ -18,6 +24,12 @@ impl Usage {
             ("process_read_bytes_total", self.read),
             ("process_write_bytes_total", self.written),
             ("cgroup_memory_limit_bytes", self.memory_limit),
+            ("cgroup_memory_current_bytes", self.current),
+            ("cgroup_memory_peak_bytes", self.peak),
+            ("cgroup_inactive_file_bytes", self.inactive_file),
+            ("cgroup_memory_high_total", self.high),
+            ("cgroup_oom_kill_total", self.oom_kill),
+            ("cgroup_cpu_throttled_us_total", self.throttled),
             ("cgroup_cpu_limit_millicores", self.cpu_limit),
         ] {
             if let Some(n) = value {
@@ -135,6 +147,17 @@ mod linux {
             return;
         }
         let dir = root.join(path);
+        // Charge and pressure belong to this group, not to all siblings
+        // under a possibly more restrictive ancestor.
+        usage.current = read(dir.join("memory.current")).and_then(|s| s.trim().parse().ok());
+        usage.peak = read(dir.join("memory.peak")).and_then(|s| s.trim().parse().ok());
+        usage.inactive_file =
+            read(dir.join("memory.stat")).and_then(|s| field(&s, "inactive_file "));
+        if let Some(s) = read(dir.join("memory.events")) {
+            usage.high = field(&s, "high ");
+            usage.oom_kill = field(&s, "oom_kill ");
+        }
+        usage.throttled = read(dir.join("cpu.stat")).and_then(|s| field(&s, "throttled_usec "));
         // Include stricter ancestor limits in the visible cgroup v2 hierarchy.
         for base in dir.ancestors().take(16) {
             if let Some(n) =
@@ -212,6 +235,16 @@ mod linux {
         fs::write(root.join("a/memory.max"), "max").unwrap();
         fs::write(root.join("cpu.max"), "200000 100000").unwrap();
         fs::write(root.join("a/cpu.max"), "50000 100000").unwrap();
+        fs::write(root.join("memory.current"), "999").unwrap();
+        fs::write(root.join("a/memory.current"), "750\n").unwrap();
+        fs::write(root.join("a/memory.peak"), "888").unwrap();
+        fs::write(root.join("a/memory.stat"), "anon 43\ninactive_file 312\n").unwrap();
+        fs::write(root.join("a/memory.events"), "oom 6\nhigh 3\noom_kill 1\n").unwrap();
+        fs::write(
+            root.join("a/cpu.stat"),
+            "nr_throttled 4\nthrottled_usec 55\n",
+        )
+        .unwrap();
         let mut previous = None;
         let u = sample(proc, root, &mut previous, 100);
         assert_eq!(
@@ -219,6 +252,17 @@ mod linux {
             (Some(125952), Some(17), Some(32))
         );
         assert_eq!((u.memory_limit, u.cpu_limit), (Some(1000), Some(500)));
+        assert_eq!(
+            (u.current, u.peak, u.inactive_file),
+            (Some(750), Some(888), Some(312))
+        );
+        assert_eq!(
+            (u.high, u.oom_kill, u.throttled),
+            (Some(3), Some(1), Some(55))
+        );
+        let mut out = String::new();
+        u.render(&mut out);
+        assert!(out.contains("xrplite_cgroup_cpu_throttled_us_total 55\n"));
         assert!(u.cpu_millicores.is_none());
         let (at, n) = previous.unwrap();
         assert_eq!(n, 175);
@@ -232,5 +276,9 @@ mod linux {
         let u = sample(proc, root, &mut previous, 100);
         assert_eq!((u.read, u.memory_limit, u.cpu_limit), (None, None, None));
         assert!(u.rss.is_some());
+        assert_eq!(
+            (u.current, u.peak, u.high, u.oom_kill, u.throttled),
+            (None, None, None, None, None)
+        );
     }
 }
