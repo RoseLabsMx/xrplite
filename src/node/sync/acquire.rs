@@ -58,8 +58,11 @@ fn request(
     if kind != 0 {
         number(&mut query, 8, if kind == 1 { 3 } else { 0 })
     }
-    session.send(31, &query)?;
-    reply(seq, kind, hash, |until| session.next_before(until))
+    let result = session
+        .send(31, &query)
+        .and_then(|_| reply(seq, kind, hash, |until| session.next_before(until)));
+    session.request_result(result.is_ok());
+    result
 }
 fn reply(
     seq: u32,

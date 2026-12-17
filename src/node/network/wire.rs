@@ -4,6 +4,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
+use telemetry::acquisition::{Acquisition, Work};
 use xrplite::evidence::{Manifest, Validation};
 pub fn var(out: &mut Vec<u8>, mut n: u32) {
     while n >= 128 {
@@ -237,6 +238,8 @@ pub fn transport<T>(r: Result<T>) -> Result<T> {
 
 #[derive(Default)]
 pub struct Traffic {
+    pub acquisition: Acquisition,
+    pub periodic: std::sync::Mutex<String>,
     pub sessions: AtomicUsize,
     pub received: AtomicU64,
     pub sent: AtomicU64,
@@ -254,13 +257,38 @@ impl Drop for Connection {
         self.0.sessions.fetch_sub(1, Relaxed);
     }
 }
+// Never grant catch-up credits after a stall. A live request never takes
+// the history mutex, but still observes the per-session interval.
+fn pace_request(
+    session: &mut Instant,
+    shared: Option<&mut Option<Instant>>,
+    now: impl Fn() -> Instant,
+    sleep: impl Fn(Duration),
+) {
+    let due = shared
+        .as_deref()
+        .copied()
+        .flatten()
+        .unwrap_or(*session)
+        .max(*session);
+    let mut at = now();
+    while at < due {
+        sleep(due - at);
+        at = now();
+    }
+    if let Some(next) = shared {
+        *next = Some(at + Duration::from_millis(85));
+    }
+    *session = at + Duration::from_millis(125);
+}
+
 pub struct Session {
     connection: Option<Connection>,
     pub state_nodes: std::collections::BTreeMap<[u8; 32], Vec<u8>>,
     pub stream: peer::Stream,
     pub deadline: Instant,
     next_request: Instant,
-    pub history: bool,
+    pub work: Option<Work>,
     left: usize,
     pub stats: Stats,
 }
@@ -273,10 +301,15 @@ impl Session {
             connection: None,
             deadline,
             next_request: Instant::now(),
-            history: false,
+            work: None,
             state_nodes: Default::default(),
             left: 96 * 1024 * 1024,
             stats: Stats::default(),
+        }
+    }
+    pub fn request_result(&self, ok: bool) {
+        if let (Some(work), Some(conn)) = (self.work, &self.connection) {
+            conn.0.acquisition.get(work).request(ok);
         }
     }
     pub fn monitor(&mut self, traffic: Arc<Traffic>) {
@@ -294,16 +327,23 @@ impl Session {
     }
     pub fn send(&mut self, t: u16, data: &[u8]) -> Result<()> {
         if t == 31 {
-            std::thread::sleep(self.next_request.saturating_duration_since(Instant::now()));
-            if self.history {
+            if self.work.is_some_and(Work::historical) {
                 static NEXT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
                 let mut next = NEXT.lock().map_err(|_| "history budget")?;
-                if let Some(t) = *next {
-                    std::thread::sleep(t.saturating_duration_since(Instant::now()));
-                }
-                *next = Some(Instant::now() + Duration::from_millis(85));
+                pace_request(
+                    &mut self.next_request,
+                    Some(&mut next),
+                    Instant::now,
+                    std::thread::sleep,
+                );
+            } else {
+                pace_request(
+                    &mut self.next_request,
+                    None,
+                    Instant::now,
+                    std::thread::sleep,
+                );
             }
-            self.next_request = Instant::now() + Duration::from_millis(125);
         }
         let mut buf = Vec::new();
         buf.extend_from_slice(&u32::try_from(data.len())?.to_be_bytes());
@@ -412,4 +452,39 @@ mod tests {
             (1, 1, 0)
         );
     }
+}
+
+#[test]
+fn shared_history_budget_includes_joins_and_never_bursts() {
+    use std::cell::Cell;
+    let start = Instant::now();
+    let at = Cell::new(start);
+    let mut shared = None;
+    let mut lanes = [start; 3];
+    for (i, work, expected) in [
+        (0, Work::History, 0),
+        (1, Work::Join, 85),
+        (1, Work::History, 210),
+        (2, Work::Live, 210),
+        (2, Work::Repair, 335),
+        (0, Work::History, 335),
+    ] {
+        pace_request(
+            &mut lanes[i],
+            work.historical().then_some(&mut shared),
+            || at.get(),
+            |wait| at.set(at.get() + wait),
+        );
+        assert_eq!(at.get() - start, Duration::from_millis(expected));
+    }
+    at.set(start + Duration::from_secs(20));
+    for lane in &mut lanes {
+        pace_request(
+            lane,
+            Some(&mut shared),
+            || at.get(),
+            |wait| at.set(at.get() + wait),
+        );
+    }
+    assert_eq!(at.get() - start, Duration::from_millis(20170));
 }

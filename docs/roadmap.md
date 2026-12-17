@@ -2,6 +2,7 @@
 
 XRPLite is experimental. Further work focuses on the read-only Mainnet node.
 
+* Evaluate [backfill throughput](testing.md#backfill-qualification) at 10 ledgers/s, preferably 15, conditional on peer safety. Current public overlay budgets rule out these rates for nonempty ledgers. Investigate consented bulk delivery with independent verification before considering higher throughput.
 * Measure notification and publication latency over wired and wireless networks with independent, colocated reference nodes.
 * Investigate long-lived acquisition sessions and bounded prefetch without increasing peer load or changing publication checks.
 * Qualify sustained synchronization, long retention windows, recovery under resource pressure and transaction lookup accuracy.

@@ -1,0 +1,235 @@
+//! Fixed dimensions only. These process-local counters never supply evidence.
+use crate::*;
+use std::{
+    fmt::Write,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Work {
+    History,
+    Join,
+    Live,
+    Repair,
+}
+impl Work {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::History => "history",
+            Self::Join => "join",
+            Self::Live => "live",
+            Self::Repair => "repair",
+        }
+    }
+    pub fn historical(self) -> bool {
+        matches!(self, Self::History | Self::Join)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Timeout,
+    Cooldown,
+    Hash,
+    Transactions,
+    Io,
+    Other,
+}
+impl Failure {
+    const ALL: [Self; 6] = [
+        Self::Timeout,
+        Self::Cooldown,
+        Self::Hash,
+        Self::Transactions,
+        Self::Io,
+        Self::Other,
+    ];
+    pub fn classify(e: &(dyn std::error::Error + 'static)) -> Self {
+        if e.is::<wire::Timeout>() {
+            Self::Timeout
+        } else if e.is::<xrplite::HashMismatch>() {
+            Self::Hash
+        } else if e.is::<xrplite::TransactionError>() {
+            Self::Transactions
+        } else if e.is::<io::Error>() {
+            Self::Io
+        } else if e.to_string() == "peer cooldown" {
+            Self::Cooldown
+        } else {
+            Self::Other
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Cooldown => "cooldown",
+            Self::Hash => "hash",
+            Self::Transactions => "transactions",
+            Self::Io => "io",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Counts {
+    pub committed: AtomicU64,
+    pub attempts: AtomicU64,
+    pub active: AtomicU64,
+    pub delay_ms: AtomicU64,
+    pub backoff_ms: AtomicU64,
+    pub priority_ms: AtomicU64,
+    batches: AtomicU64,
+    failed: AtomicU64,
+    latency_ms: AtomicU64,
+    peer_ok: AtomicU64,
+    peer_failed: AtomicU64,
+    failures: [AtomicU64; Failure::ALL.len()],
+}
+impl Counts {
+    pub fn request(&self, success: bool) {
+        let n = if success {
+            &self.peer_ok
+        } else {
+            &self.peer_failed
+        };
+        n.fetch_add(1, Relaxed);
+    }
+    pub fn failure(&self, reason: Failure) {
+        self.failures[reason as usize].fetch_add(1, Relaxed);
+    }
+    pub fn attempt<T>(&self, fetch: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.attempts.fetch_add(1, Relaxed);
+        self.active.fetch_add(1, Relaxed);
+        let result = fetch();
+        self.active.fetch_sub(1, Relaxed);
+        if let Err(e) = &result {
+            self.failure(Failure::classify(e.as_ref()));
+        }
+        result
+    }
+    pub fn finish(&self, elapsed: Duration, failed: bool) {
+        self.latency_ms
+            .fetch_add(elapsed.as_millis() as u64, Relaxed);
+        self.batches.fetch_add(1, Relaxed);
+        self.failed.fetch_add(u64::from(failed), Relaxed);
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{} attempts, {} failed batches, {} active, {} ms retry, {} ms backoff, {} ms live wait",
+            self.attempts.load(Relaxed),
+            self.failed.load(Relaxed),
+            self.active.load(Relaxed),
+            self.delay_ms.load(Relaxed),
+            self.backoff_ms.load(Relaxed),
+            self.priority_ms.load(Relaxed)
+        )
+    }
+}
+
+#[derive(Default)]
+pub struct Acquisition {
+    work: [Counts; 4],
+    pub cached: AtomicU64,
+    stalled: std::sync::Mutex<Option<Instant>>,
+    recoveries: AtomicU64,
+    over_15s: AtomicU64,
+    over_60s: AtomicU64,
+}
+impl Acquisition {
+    // Count complete failure episodes even when they fall between scrapes.
+    pub fn history_progress(&self, committed: bool, at: Instant) {
+        let Ok(mut stalled) = self.stalled.lock() else {
+            return;
+        };
+        if !committed {
+            stalled.get_or_insert(at);
+        } else if let Some(start) = stalled.take() {
+            let seconds = at.saturating_duration_since(start).as_secs();
+            self.recoveries.fetch_add(1, Relaxed);
+            if seconds >= 15 {
+                self.over_15s.fetch_add(1, Relaxed);
+            }
+            if seconds >= 60 {
+                self.over_60s.fetch_add(1, Relaxed);
+            }
+        }
+    }
+    pub fn get(&self, work: Work) -> &Counts {
+        &self.work[work as usize]
+    }
+    pub fn render(&self, out: &mut String) -> std::fmt::Result {
+        for work in [Work::History, Work::Join, Work::Live, Work::Repair] {
+            let c = self.get(work);
+            let key = work.name();
+            for (suffix, n) in [
+                ("committed_total", &c.committed),
+                ("attempts_total", &c.attempts),
+                ("active", &c.active),
+                ("retry_ms", &c.delay_ms),
+                ("backoff_ms_total", &c.backoff_ms),
+                ("batches_total", &c.batches),
+                ("failed_batches_total", &c.failed),
+                ("batch_ms_total", &c.latency_ms),
+                ("peer_success_total", &c.peer_ok),
+                ("peer_failure_total", &c.peer_failed),
+            ] {
+                writeln!(out, "xrplite_{key}_{suffix} {}", n.load(Relaxed))?;
+            }
+            for f in Failure::ALL {
+                writeln!(
+                    out,
+                    "xrplite_{key}_errors_total{{reason=\"{}\"}} {}",
+                    f.name(),
+                    c.failures[f as usize].load(Relaxed)
+                )?;
+            }
+        }
+        writeln!(
+            out,
+            "xrplite_history_recoveries_total {}",
+            self.recoveries.load(Relaxed)
+        )?;
+        writeln!(
+            out,
+            "xrplite_history_recoveries_ge_15s_total {}",
+            self.over_15s.load(Relaxed)
+        )?;
+        writeln!(
+            out,
+            "xrplite_history_recoveries_ge_60s_total {}",
+            self.over_60s.load(Relaxed)
+        )?;
+        if let Ok(stalled) = self.stalled.lock() {
+            writeln!(
+                out,
+                "xrplite_history_stalled_ms {}",
+                stalled.map_or(0, |s| s.elapsed().as_millis())
+            )?;
+        }
+        writeln!(
+            out,
+            "xrplite_history_live_wait_ms_total {}",
+            self.get(Work::History).priority_ms.load(Relaxed)
+        )?;
+        writeln!(
+            out,
+            "xrplite_history_reused_total {}",
+            self.cached.load(Relaxed)
+        )
+    }
+}
+
+#[test]
+fn recovery_counts_from_first_failure() {
+    let stats = Acquisition::default();
+    let t = Instant::now();
+    for seconds in [14, 15, 60] {
+        stats.history_progress(false, t);
+        stats.history_progress(false, t + Duration::from_secs(10));
+        stats.history_progress(true, t + Duration::from_secs(seconds));
+    }
+    assert_eq!(stats.recoveries.load(Relaxed), 3);
+    assert_eq!(stats.over_15s.load(Relaxed), 2);
+    assert_eq!(stats.over_60s.load(Relaxed), 1);
+}

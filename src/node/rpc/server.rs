@@ -33,8 +33,10 @@ fn metrics(state: &Shared) -> Result<String> {
     if let Some(h) = s.hint {
         writeln!(out, "xrplite_unanchored_hint {h}")?;
     }
+    let mut traffic = None;
     if let Some(live) = &s.authority {
         let c = live.lock().map_err(|_| "live evidence lock")?;
+        traffic = Some(c.traffic.clone());
         use std::sync::atomic::Ordering::Relaxed;
         writeln!(
             out,
@@ -65,13 +67,8 @@ fn metrics(state: &Shared) -> Result<String> {
         writeln!(out, "xrplite_backfilled_total {}", st.filled)?;
         writeln!(out, "xrplite_bodies_through {}", st.through)?;
         writeln!(out, "xrplite_pending_repairs {}", st.repair.len())?;
-        writeln!(
-            out,
-            "xrplite_guard_available_bytes {}",
-            journal::space(&st.policy.guard)?
-        )?;
         writeln!(out, "xrplite_history_paused {}", u8::from(!st.can_fill()))?;
-        writeln!(out, "xrplite_available_bytes {}", st.headroom()?)?;
+
         writeln!(
             out,
             "xrplite_join_pending {}",
@@ -79,6 +76,25 @@ fn metrics(state: &Shared) -> Result<String> {
         )?;
         if let Ok(Some(range)) = st.coverage() {
             writeln!(out, "xrplite_first_retained {}", range.start())?;
+        }
+    }
+    let paths = s
+        .native
+        .as_ref()
+        .map(|st| (st.policy.root.clone(), st.policy.guard.clone()));
+    drop(s);
+    if let Some((root, guard)) = paths {
+        writeln!(
+            out,
+            "xrplite_guard_available_bytes {}",
+            journal::space(&guard)?
+        )?;
+        writeln!(out, "xrplite_available_bytes {}", journal::space(&root)?)?;
+    }
+    if let Some(t) = traffic {
+        t.acquisition.render(&mut out)?;
+        if let Ok(periodic) = t.periodic.lock() {
+            out.push_str(&periodic);
         }
     }
     Ok(out)
@@ -438,4 +454,37 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         h.join().unwrap()
     }
+}
+
+#[test]
+fn bounded_acquisition_scrape() {
+    use telemetry::acquisition::Work;
+    let dir = crate::support::Paths::new();
+    let (st, c) = chain::rpc_fixture(&dir);
+    let a = &c.traffic.acquisition;
+    let history = a.get(Work::History);
+    let _ = history.attempt::<()>(|| Err("arbitrary remote text".into()));
+    history.finish(Duration::from_millis(123), true);
+    history.request(false);
+    a.get(Work::Join).request(true);
+    let state = Arc::new(std::sync::Mutex::new(worker::State {
+        metrics: true,
+        accounts: None,
+        native: Some(st),
+        authority: Some(Arc::new(std::sync::Mutex::new(c))),
+        network: 0,
+        hint: None,
+        max_age: 30,
+    }));
+    let scrape = metrics(&state).unwrap();
+    assert!(!scrape.contains("arbitrary"));
+    assert!(scrape.contains("xrplite_history_errors_total{reason=\"other\"} 1\n"));
+    assert!(scrape.contains("xrplite_history_failed_batches_total 1\n"));
+    assert!(scrape.contains("xrplite_history_batch_ms_total 123\n"));
+    assert!(scrape.contains("xrplite_history_peer_failure_total 1\n"));
+    assert!(scrape.contains("xrplite_join_peer_success_total 1\n"));
+    assert!(scrape.contains("xrplite_history_active 0\n"));
+    assert!(scrape.contains("xrplite_repair_committed_total 0\n"));
+    assert!(scrape.contains("xrplite_live_attempts_total 0\n"));
+    assert!(scrape.len() + 20 * scrape.lines().count() + 1024 < 12288);
 }

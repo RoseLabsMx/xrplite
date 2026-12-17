@@ -6,37 +6,23 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-fn process() -> Option<String> {
-    let output = std::process::Command::new("/bin/ps")
-        .env("LC_ALL", "C")
-        .args([
-            "-p",
-            &std::process::id().to_string(),
-            "-o",
-            "rss=",
-            "-o",
-            "pcpu=",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut fields = std::str::from_utf8(&output.stdout).ok()?.split_whitespace();
-    let kib = fields.next()?.parse::<u64>().ok()?;
-    let cpu = fields.next()?.parse::<f64>().ok()?;
-    Some(format!(
-        "{:.1} MiB resident, {cpu:.1}% CPU",
-        kib as f64 / 1024.
-    ))
-}
+use super::{
+    acquisition::Work,
+    progress::{Point, Window},
+    resources::{Sampler, Usage},
+};
 fn progress(count: u32, secs: u32, target: u32, days: u32) -> f64 {
     (count as f64 / target as f64)
         .min(secs as f64 / (days as f64 * 86400.))
         .min(1.)
         * 100.
 }
-fn sample(s: &worker::Shared, prev: &mut (Instant, u64)) -> Result<[String; 3]> {
+fn sample(
+    s: &worker::Shared,
+    prev: &mut (Instant, u64),
+    usage: &Usage,
+    eta: Option<u64>,
+) -> Result<[String; 3]> {
     let state = worker::lock(s)?;
     let st = state.native.as_ref().ok_or("store")?;
     let at = now()?;
@@ -79,6 +65,7 @@ fn sample(s: &worker::Shared, prev: &mut (Instant, u64)) -> Result<[String; 3]> 
             at.saturating_sub(t)
         ))
     );
+    let stats = c.traffic.clone();
     drop(c);
     let tip = st.through;
     let rate = st.filled.saturating_sub(prev.1) as f64 / prev.0.elapsed().as_secs_f64().max(0.001);
@@ -119,7 +106,10 @@ fn sample(s: &worker::Shared, prev: &mut (Instant, u64)) -> Result<[String; 3]> 
     let pressure = st.pressure;
     drop(state);
     let disk = journal::space(&root)?;
-    let usage = process().unwrap_or_else(|| "Process sample unavailable".into());
+    let usage = usage.summary();
+    let summary = stats.acquisition.get(Work::History).summary();
+    let eta = eta.map_or_else(|| "unknown".to_owned(), |s| format!("{s}s"));
+    let history = format!("{history}. Optional history {summary}. ETA {eta}");
     Ok([
         net,
         history,
@@ -135,18 +125,46 @@ fn sample(s: &worker::Shared, prev: &mut (Instant, u64)) -> Result<[String; 3]> 
     ])
 }
 pub fn watch(s: worker::Shared, stop: Arc<AtomicBool>, log: Log, seconds: u64) {
-    if log.level < Info {
-        return;
-    }
-    let mut prev = (Instant::now(), 0);
-    while !stop.load(Ordering::Relaxed) {
-        for _ in 0..seconds * 5 {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(200));
+    let Some(traffic) = worker::lock(&s).ok().and_then(|state| {
+        if log.level < Info && !state.metrics {
+            return None;
         }
-        match sample(&s, &mut prev) {
+        Some(state.authority.as_ref()?.lock().ok()?.traffic.clone())
+    }) else {
+        return;
+    };
+    let mut prev = (Instant::now(), 0);
+    let mut window = Window::default();
+    let mut sampler = Sampler::default();
+    let mut report = Instant::now() + Duration::from_secs(seconds);
+    let mut poll = Instant::now();
+    let mut usage = Usage::default();
+    let mut eta = None;
+    while !stop.load(Ordering::Relaxed) {
+        if Instant::now() >= poll {
+            let point = worker::lock(&s).ok().and_then(|state| {
+                let committed = traffic
+                    .acquisition
+                    .get(Work::History)
+                    .committed
+                    .load(Ordering::Relaxed);
+                Point::read(state.native.as_ref()?, committed)
+            });
+            let mut out = String::new();
+            eta = window.update(point, &mut out);
+            usage = sampler.sample();
+            usage.render(&mut out);
+            if let Ok(mut periodic) = traffic.periodic.lock() {
+                *periodic = out;
+            }
+            poll = Instant::now() + Duration::from_secs(5);
+        }
+        if Instant::now() < report || log.level < Info {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        report = Instant::now() + Duration::from_secs(seconds);
+        match sample(&s, &mut prev, &usage, eta) {
             Ok(lines) => {
                 for (topic, line) in ["Network", "Backfill", "Resources"].into_iter().zip(lines) {
                     log.event(Info, topic, format_args!("{line}"));

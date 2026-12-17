@@ -970,3 +970,44 @@ pub fn rpc_fixture(dir: &support::Paths) -> (Chain, Collector) {
     }
     (st, c)
 }
+
+// Isolate durable storage cost on the test filesystem without generating votes,
+// staging a synthetic anchor or making any of the repeated bodies publishable.
+#[test]
+#[ignore = "128 synced body and guard writes to a disposable store"]
+fn durable_body_cost() {
+    let d = crate::support::Paths::new();
+    let p = policy::Policy {
+        root: d.0.clone(),
+        guard: d.1.clone(),
+        count: 360000,
+        days: 15,
+        freshness: 900,
+        floor: 21,
+        rounds: 2,
+    };
+    let log = log::Log {
+        level: log::Level::Warn,
+    };
+    let (mut st, mut c) = Chain::open(p.clone(), log).unwrap();
+    let body = public_body();
+    assert!(st.can_fill());
+    let start = Instant::now();
+    for _ in 0..128 {
+        body.header.check_transactions(&body.pairs()).unwrap();
+        st.write_body(&body, &mut Vec::new()).unwrap();
+        st.sync_root().unwrap();
+        // As in interrupted_publication, sync a real clock event instead of a
+        // decision. Journal payloads here are smaller than history decisions.
+        c.record(6, now().unwrap(), &[]).unwrap();
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    eprintln!(
+        "128 durable samples in {elapsed:.3}s, {:.2} samples/s, {} transactions per body",
+        128. / elapsed,
+        body.rows.len()
+    );
+    drop((st, c));
+    let (st, _) = Chain::open(p, log).unwrap();
+    assert!(st.coverage().unwrap().is_none());
+}

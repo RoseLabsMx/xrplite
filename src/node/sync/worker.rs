@@ -9,6 +9,7 @@ use std::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
+use telemetry::acquisition::Work;
 
 pub struct State {
     pub metrics: bool,
@@ -44,6 +45,14 @@ impl Routes {
     ) -> Result<T> {
         self.attempt(seq, &mut None, op)
     }
+    fn reusable(&self, session: &wire::Session, seq: Option<u32>) -> Result<bool> {
+        let Some(n) = seq else { return Ok(true) };
+        let addr = session.stream.get_ref().0.peer_addr()?;
+        let c = self.live.lock().map_err(|_| "collector")?;
+        let at = Instant::now();
+        let rank = c.peers.history_rank(&[addr], n, at);
+        Ok(rank < 3 && rank == c.peers.history_rank(&self.peers, n, at))
+    }
     fn attempt<T>(
         &mut self,
         seq: Option<u32>,
@@ -63,7 +72,8 @@ impl Routes {
             Some(s)
                 if excluded.is_none()
                     && s.deadline.saturating_duration_since(Instant::now())
-                        > Duration::from_secs(10) =>
+                        > Duration::from_secs(10)
+                    && self.reusable(&s, seq)? =>
             {
                 s
             }
@@ -100,13 +110,22 @@ impl Routes {
         }
         result
     }
-    pub fn body(&mut self, seq: u32, expected: xrplite::LedgerHash) -> Result<acquire::Ledger> {
+    fn body(
+        &mut self,
+        seq: u32,
+        expected: xrplite::LedgerHash,
+        work: Work,
+    ) -> Result<acquire::Ledger> {
         let check = |l: acquire::Ledger| -> Result<_> {
             l.header.check_hash(expected)?;
             Ok(l)
         };
-        match self.peer_for(Some(seq), |s| check(acquire::ledger(s, seq)?)) {
+        match self.peer_for(Some(seq), |s| {
+            s.work = Some(work);
+            check(acquire::ledger(s, seq)?)
+        }) {
             Ok(l) => return Ok(l),
+            Err(e) if self.fallback.is_empty() => return Err(e),
             Err(e) => self.log.event(
                 Warn,
                 "InboundLedger",
@@ -282,125 +301,21 @@ fn live_priority_and_retry() {
     );
 }
 
-// Concurrent fetches are speculative. Only the current exact parent may commit.
-fn backfill(s: &Shared, routes: &mut [Routes], stop: &AtomicBool) -> Result<()> {
-    let live = routes.first().map(|r| r.live.clone()).ok_or("collector")?;
-    let mut delay = 1000u64;
-    let mut wins = 0;
-    while !stop.load(Ordering::Acquire) {
-        let target = {
-            let mut state = lock(s)?;
-            let st = state.chain()?;
-            let c = live.lock().map_err(|_| "collector")?;
-            let at = now()?;
-            if !st.failed
-                && st.repair.is_empty()
-                && c.healthy(at)
-                && history_allowed(st.pending.is_some(), c.waiting(st.through, at))
-                && c.peers.diversity() >= 2
-                && st.can_fill()
-            {
-                st.target()
-                    .map(|(n, h)| (n, h, if st.pending.is_some() { st.through } else { 0 }))
-            } else {
-                None
-            }
-        };
-        if let Some((n, h, floor)) = target {
-            let size = width(routes.len(), wins, n, floor);
-            let bodies = std::thread::scope(|scope| {
-                let jobs = routes
-                    .iter_mut()
-                    .take(size)
-                    .enumerate()
-                    .map(|(i, r)| {
-                        scope.spawn(move || {
-                            let seq = n - i as u32;
-                            let result = r.peer_for(Some(seq), |session| {
-                                session.history = true;
-                                let header = acquire::header(session, seq)?;
-                                if i == 0 {
-                                    header.check_hash(h)?;
-                                }
-                                acquire::body(session, header)
-                            });
-                            if result.is_err() && i == 0 {
-                                for url in &r.fallback {
-                                    if let Ok(l) = fallback::fetch(url, seq, Some(r.network))
-                                        && l.header.hash() == h
-                                    {
-                                        return Ok(l);
-                                    }
-                                }
-                            }
-                            result
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                jobs.into_iter()
-                    .map(|job| job.join().map_err(|_| "history thread"))
-                    .collect::<std::result::Result<Vec<_>, _>>()
-            })?;
-            let mut expected = h;
-            let mut failed = false;
-            for (i, result) in bodies.into_iter().enumerate() {
-                let seq = n - i as u32;
-                let body = match result {
-                    Ok(b) if b.header.hash() == expected => b,
-                    _ => {
-                        failed = true;
-                        routes[i].session = None;
-                        break;
-                    }
-                };
-                let mut state = lock(s)?;
-                let st = state.chain()?;
-                let mut c = live.lock().map_err(|_| "collector")?;
-                if st.failed
-                    || !st.repair.is_empty()
-                    || !c.tick(now()?)?
-                    || !st.can_fill()
-                    || st.target() != Some((seq, expected))
-                    || stop.load(Ordering::Relaxed)
-                {
-                    break;
-                }
-                st.fill(&mut c, &body)?;
-                expected = body.header.parent_hash();
-                wins = (wins + 1).min(8);
-            }
-            if failed {
-                wins = 0;
-                delay = (delay * 2).min(30000);
-                routes.rotate_left(1);
-                routes[0].log.event(
-                    log::Level::Debug,
-                    "InboundLedger",
-                    format_args!("History fetch incomplete. Retrying in {delay} ms with one peer"),
-                );
-            } else {
-                delay = delay.saturating_sub(100).max(750);
-            }
-        }
-        for _ in 0..delay / 50 {
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-    Ok(())
-}
+mod history;
+use history::backfill;
 fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Result<()> {
     let live = r.live.clone();
     let collect = || live.lock().map_err(|_| "collector");
+    let traffic = collect()?.traffic.clone();
     let mut skip_peer = None;
     let mut parent_cache = None;
     let mut last_history = Instant::now();
+    let mut inline = history::Inline::default();
     let mut last_scrub = Instant::now();
     let mut failures = 0u32;
     while !stop.load(Ordering::Relaxed) {
-        let (batch, history, repair, first, probe, parent, waiting) = {
+        let ready = inline.ready(Instant::now(), traffic.acquisition.get(Work::History));
+        let (batch, history, repair, first, probe, parent, waiting, join, priority) = {
             let mut state = lock(s)?;
             let st = state.chain()?;
             let mut c = collect()?;
@@ -462,6 +377,8 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 0
             };
             let history = if !background
+                && (st.pending.is_some() || ready)
+                && repair.is_none()
                 && batch.is_none()
                 && probe.is_none()
                 && history_allowed(st.pending.is_some(), waiting)
@@ -472,7 +389,17 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             } else {
                 None
             };
-            (batch, history, repair, first, probe, parent, waiting)
+            let join = st.pending.is_some();
+            let priority = !background
+                && ready
+                && repair.is_none()
+                && !join
+                && (waiting > 0 || batch.is_some() || probe.is_some())
+                && st.can_fill()
+                && st.target().is_some();
+            (
+                batch, history, repair, first, probe, parent, waiting, join, priority,
+            )
         };
         let mut used = skip_peer;
         let mut timing = anchor::Attempt::new(
@@ -481,9 +408,22 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 .map_or_else(|| probe.as_ref().map_or(0, |h| h.sequence()), |b| b[0].0),
         );
         let live_request = batch.is_some() || probe.is_some();
-        let work = (|| -> Result<bool> {
+        let kind = if live_request {
+            Work::Live
+        } else if repair.is_some() {
+            Work::Repair
+        } else if join {
+            Work::Join
+        } else {
+            Work::History
+        };
+        let counts = traffic.acquisition.get(kind);
+        let started = Instant::now();
+        let busy = live_request || repair.is_some() || history.is_some();
+        let run = || -> Result<bool> {
             if let Some(batch) = batch {
                 let bodies = r.attempt(None, &mut used, |session| {
+                    session.work = Some(Work::Live);
                     batch
                         .into_iter()
                         .enumerate()
@@ -504,6 +444,9 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 let st = state.chain()?;
                 let mut c = collect()?;
                 st.commit(&mut c, &bodies)?;
+                counts
+                    .committed
+                    .fetch_add(bodies.len() as u64, Ordering::Relaxed);
                 st.prune(&mut c)?;
                 let (through, pending) = (st.through, st.pending.is_some());
                 drop(c);
@@ -531,6 +474,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 );
             } else if let Some(parent) = probe {
                 let disabled = r.attempt(None, &mut used, |session| {
+                    session.work = Some(Work::Live);
                     timing.enter(anchor::Phase::Proofs);
                     let paths = acquire::paths(session, &parent)?;
                     Ok(xrplite::quorum::ParentProofs {
@@ -542,19 +486,32 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 parent_cache = Some((parent.hash(), disabled));
             } else if let Some((n, h)) = repair.or(history) {
                 last_history = Instant::now();
-                let body = r.body(n, h)?;
-                let mut state = lock(s)?;
-                let st = state.chain()?;
+                let body = r.body(n, h, kind)?;
                 if repair.is_some() {
-                    st.restore(&body)?;
-                } else {
-                    st.fill(&mut *collect()?, &body)?;
+                    lock(s)?.chain()?.restore(&body)?;
+                    counts.committed.fetch_add(1, Ordering::Relaxed);
+                } else if history::commit(s, &live, stop, &body, kind)? && kind == Work::History {
+                    inline.committed();
                 }
             } else {
                 return Ok(false);
             }
             Ok(true)
-        })();
+        };
+        let work = if busy {
+            let result = counts.attempt(run);
+            counts.finish(started.elapsed(), result.is_err());
+            result
+        } else {
+            Ok(false)
+        };
+        if priority {
+            traffic
+                .acquisition
+                .get(Work::History)
+                .priority_ms
+                .fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
         let wait = match work {
             Ok(true) => {
                 failures = 0;
@@ -562,6 +519,20 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 continue;
             }
             Ok(false) => 1,
+            Err(e) if kind == Work::History => {
+                r.session = None;
+                traffic.acquisition.history_progress(false, Instant::now());
+                let delay = inline.failed(Instant::now(), counts);
+                r.log.event(
+                    Info,
+                    "InboundLedger",
+                    format_args!(
+                        "History fetch incomplete ({}), retry in {delay} ms",
+                        log::reason(e.as_ref())
+                    ),
+                );
+                continue;
+            }
             Err(e) => {
                 failures = failures.saturating_add(1);
                 r.session = None;
@@ -611,11 +582,16 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 (delay.as_millis() / 100) as u64
             }
         };
-        for _ in 0..wait {
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
+        if busy {
+            history::wait(counts, wait * 100, true, stop, || false);
+        } else {
+            let start = Instant::now();
             std::thread::sleep(Duration::from_millis(100));
+            if priority {
+                counts
+                    .priority_ms
+                    .fetch_add(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
         }
     }
     Ok(())

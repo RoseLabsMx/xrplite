@@ -385,6 +385,11 @@ impl Book {
             _ => 1,
         }
     }
+    // Preserve route order on ties. A hint only ranks eligible routes.
+    pub fn history_rank(&self, seeds: &[SocketAddr], seq: u32, at: Instant) -> u8 {
+        self.select_except(seeds, 0, at, Some(seq), None)
+            .map_or(3, |i| self.rank(&seeds[i], Some(seq), at))
+    }
     pub fn providers(&self, seq: u32) -> usize {
         let now = Instant::now();
         self.ranges

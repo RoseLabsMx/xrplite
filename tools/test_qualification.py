@@ -39,6 +39,31 @@ class Campaign(unittest.TestCase):
         with self.assertRaises(ValueError):
             samples(log(list(monitor())[:-1]), 90)
 
+    def test_backfill(self):
+        from backfill_report import report
+
+        rows = list(monitor())
+        for i, row in enumerate(rows[:-1]):
+            m = row["metrics"]
+            m.update(xrplite_available_bytes=800-i, xrplite_process_read_bytes_total=i*100,
+                     xrplite_overlay_received_bytes_total=i*500,
+                     xrplite_overlay_sent_bytes_total=i*100, xrplite_live_committed_total=i)
+            for key in ("recoveries", "recoveries_ge_15s", "recoveries_ge_60s",
+                        "committed", "failed_batches", "peer_success", "peer_failure",
+                        "live_wait_ms", "backoff_ms", "batch_ms", "batches", "reused"):
+                m[f"xrplite_history_{key}_total"] = 0
+        self.assertIsNone(report(log(rows))["peer_requests_per_commit"])
+        rows[2]["metrics"].update(xrplite_history_committed_total=120,
+                                  xrplite_history_peer_success_total=300)
+        result = report(log(rows))
+        self.assertEqual(result["history_ledgers_per_second"], 2)
+        self.assertEqual(result["peer_requests_per_commit"], 2.5)
+        self.assertEqual(result["deltas"]["process_read_bytes_total"], 200)
+        self.assertIsNone(result["deltas"]["process_write_bytes_total"])
+        rows[1]["metrics"]["xrplite_history_committed_total"] = 121
+        with self.assertRaises(ValueError):
+            report(log(rows))
+
     def test_sequence(self):
         a, b = pair(2, "A", "B"), pair(3, "B", "C")
         self.assertEqual(comparisons(io.StringIO(a+b), 2)["ledgers"], 2)

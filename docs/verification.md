@@ -13,4 +13,10 @@ The writer uses one active acquisition route. On the first socket timeout it can
 
 History uses up to three speculative lanes with ordered checks and commits. Requests are spaced by at least 125 ms on a session and 85 ms across history sessions. Supported live work stops new optional history batches. Required joins and repairs take priority. HTTP and WebSocket fallback can supply matching bodies only. A fallback cannot supply trust.
 
+History ranks eligible routes by recent range hints. It reuses a signed session with more than ten seconds left if its peer is eligible and no candidate in its route has a better range rank. The existing 60-second session and byte limits still apply. A range claim never validates a body.
+
+The background worker consumes results in descending sequence order. A slow later lane cannot delay an earlier ready commit, though all jobs finish before another batch starts. The worker holds at most three bodies including any speculative suffix retained across a hole or live interruption. Every commit, including reuse, requires the current target and hash, healthy trust, disk eligibility, no repair and an unchanged join mode. New supported live work defers optional commits too.
+
+A failed batch with no commits doubles the background retry base from 750 ms to at most 25 s, with up to 20% jitter and a 30 s ceiling. One durable commit restores normal 750 ms spacing. A partial failure reduces the concurrency score by four commits, one lane at full width. Four further commits regain that lane. Zero progress on failure restarts with one lane. A join can interrupt optional retry sleep at one-second checkpoints. Small peer sets sharing the writer route keep a separate optional retry deadline with a two-second minimum and the existing one-second minimum between normal starts. Delaying optional work leaves live selection, repairs and joins available.
+
 See [testing](testing.md) for the independent signature, protocol and quorum comparisons.

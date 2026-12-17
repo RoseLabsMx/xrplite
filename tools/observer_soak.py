@@ -20,8 +20,11 @@ def sample(port):
         response = connection.getresponse()
         if response.status != 200:
             raise ValueError("scrape failed")
+        body = response.read(12289)
+        if len(body) > 12288 or not body.endswith(b"\n"):
+            raise ValueError("oversize or truncated scrape")
         return {k: int(v) for k, v in
-                (line.split() for line in response.read(4096).decode().splitlines())}
+                (line.split() for line in body.decode().splitlines())}
     finally:
         connection.close()
 

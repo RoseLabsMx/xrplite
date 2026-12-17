@@ -156,6 +156,33 @@ The node also exposes these process-local overlay metrics. They carry no endpoin
 
 Byte counts exclude TCP, TLS, handshakes, incomplete frames and RPC. Session count can differ from recent activity because an old connection can close while its peer still appears in the activity window.
 
+### Acquisition and resources
+
+For each of `history` (optional ancestors), `join` (required gap), `live` (including parent probes) and `repair`, use the prefix `xrplite_<work>_` with these suffixes. Values are process-local integers. The existing `xrplite_backfilled_total` includes both optional history and joins.
+
+| Suffix | Meaning |
+|---|---|
+| `committed_total` | Durable ledger bodies, including staged live anchors or completed repairs as applicable. Use coverage for publication. |
+| `attempts_total`, `active` | Fetches started and currently in flight. Each background lane is one attempt. The shared writer counts one operation per batch or probe. |
+| `batches_total`, `failed_batches_total`, `batch_ms_total` | Completed batches, batches stopped by an acquisition error (including partial success), and cumulative elapsed milliseconds through the last lane and ordered processing. Divide time delta by batch delta for mean latency. Live deferral alone is no failure. |
+| `peer_success_total`, `peer_failure_total` | GetLedger exchanges with a matching parsed reply or a send/reply error. These exclude connection setup and fallback RPC. Body checks follow reply parsing. |
+| `errors_total{reason="…"}` | Failed attempts or late hash mismatches. Reasons are `timeout`, `cooldown`, `hash`, `transactions`, `io` and `other`. A successful fallback can mask an attempt error. |
+| `retry_ms`, `backoff_ms_total` | Scheduled failure delay while waiting, zero otherwise, and cumulative completed retry waits in ms. The shared writer counts its optional deferral deadline even while doing other work. |
+
+`xrplite_history_live_wait_ms_total` measures time spent yielding optional work to live priority at scheduler checks. `xrplite_history_reused_total` counts commits from retained speculation. Approximately every five seconds the node samples both ends of confirmed coverage. After warmup, `xrplite_history_milliledgers_per_second_60s` and `_300s` measure optional commits/s multiplied by 1,000. `xrplite_history_growth_60s` and `_300s` give net count changes including live growth. The windows use actual elapsed time and can extend by one sample interval.
+
+`xrplite_history_stalled_ms` times an optional history failure episode from the end of the first failed batch with zero commits through the next durable optional commit. This includes intervening retries, priority waits and pauses. `xrplite_history_recoveries_total` counts completed episodes. `xrplite_history_recoveries_ge_15s_total` and `xrplite_history_recoveries_ge_60s_total` count those lasting at least 15 and 60 seconds respectively.
+
+`xrplite_history_eta_seconds` uses the longer available window. It takes the larger of the time needed to reach the count floor and to exceed the strict elapsed-time floor, measured from actual growth in count and close-time span after protecting two successors. It is zero when both are met and omitted during warmup, missing coverage or stalled growth toward either unmet floor. It estimates time to retained coverage, without predicting future traffic or guaranteeing freshness.
+
+| Process gauge or counter | Meaning |
+|---|---|
+| `xrplite_process_resident_bytes`, `xrplite_process_cpu_millicores` | RSS and CPU, with 1,000 millicores equal to one full core. Linux uses process ticks over a sampling interval. macOS uses ps. |
+| `xrplite_process_read_bytes_total`, `xrplite_process_write_bytes_total` | Linux process storage I/O from /proc/self/io. These are kernel accounting counters. Device traffic, writeback and canceled writes can differ. |
+| `xrplite_cgroup_memory_limit_bytes`, `xrplite_cgroup_cpu_limit_millicores` | Tightest numeric memory.max and cpu.max among up to 16 visible levels at the standard cgroup v2 mount. Hidden ancestors, v1 and cpuset limits are outside this measurement. |
+
+Unavailable values are omitted. Process and capacity sampling runs outside the store lock. None of these metrics includes peer addresses or identities.
+
 ## Proxy restrictions
 
 Each port defaults to loopback. To place a listener behind a private reverse proxy set its `ip` and `trusted_proxy` to distinct private IPv4 addresses in that port section. Only the exact proxy source IP is accepted. Forwarded headers have no authority. Set the upstream Host to localhost with the node port. Terminate TLS, authenticate clients, restrict routes including metrics and apply per-client limits at the proxy. Isolate the unencrypted internal link. Never publish the node socket directly.

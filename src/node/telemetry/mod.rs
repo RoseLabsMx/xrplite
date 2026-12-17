@@ -1,2 +1,5 @@
+pub(crate) mod acquisition;
 pub(crate) mod log;
+pub(crate) mod progress;
+mod resources;
 pub(crate) mod status;

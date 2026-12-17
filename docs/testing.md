@@ -50,3 +50,31 @@ python -B tools/tip_report.py "$trial/tip.jsonl"
 The tip probe pairs one-second loopback polls with public ledger notifications. Reported age uses local UTC minus the complete ledger's close time. A negative value signals a future timestamp. Positive sequence lag means the local node trails the last notification. Notifications older than 12 seconds are excluded. An optional `--rpc-samples FILE` accepts sanitized JSON lines with receipt time `utc`, validated index `seq` and uppercase `hash` from an authorized reference. The report pairs observations within 750 ms and rejects conflicting hashes.
 
 For longer evaluations, `monitor_node.py` samples local readiness and `qualification_report.py` checks continuity of monitoring and comparison logs. Review gaps, unavailable reads, hash agreement, CPU, resident memory, disk growth and overlay traffic before drawing conclusions. A short trial does not qualify a release.
+
+## Backfill qualification
+
+Reproduce the scheduler comparison offline with `cargo test --offline --locked --release --bin xrplite sync::worker::history`. The recovery test starts at 750 ms, injects six consecutive failures, then models uninterrupted successes. From the maximum delay the following totals include the pending sleep before the first successful batch and exclude fetch time, disk work and live priority.
+
+| Recovery rule | Successful batches to minimum | Scheduled sleep |
+|---|---:|---:|
+| Subtract 100 ms (d228e27) | 293 | 4,512.200 s |
+| Halve | 6 | 59.062 s |
+| Reset on committed progress | 1 | At most 30 s |
+
+A live throughput result requires measurement. The target is 10 optional history commits/s, preferably 15, only when safe for peers. A 750 ms gap and three lanes alone cap ideal sustained background fetches at four bodies/s. The shared 85 ms interval permits about 11.76 GetLedger starts/s. Each nonempty body on this path needs at least two requests, often more. Even eliminating batch gaps would leave less than 5.89 nonempty bodies/s before retries. Do not raise limits, multiply nodes, rotate identities or shift the load to public RPC to chase the target. A candidate for future trials is an operator-approved bulk source with explicit capacity and the same complete, ordered, authenticated body checks.
+
+To isolate local persistence cost, run `cargo test --offline --locked --release --bin xrplite durable_body_cost -- --ignored --nocapture` on a disposable test filesystem. Set TMPDIR to a private scratch directory on the volume of interest. The test verifies and writes the same 83-transaction fixture 128 times with body, directory, journal and guard syncs. It uses a smaller clock event in place of a decision and leaves coverage empty. It omits peer and live work. Keep it separate from throughput trials.
+
+### Existing Linux host
+
+Run from the matching source tree on a host already tracking with the updated binary, loopback HTTP and metrics enabled. Both example configurations enable metrics. Use a period with optional work outstanding. The following reads local health, provenance and metrics roughly every 30 seconds for an hour. It starts no node and creates no public traffic. Keep raw output private.
+
+```sh
+umask 077
+trial=$(mktemp -d)
+curl -fsS http://127.0.0.1:5005/metrics | grep '^xrplite_history_'
+python3 -B tools/monitor_node.py --port 5005 --seconds 3600 > "$trial/monitor.jsonl" &&
+  python3 -B tools/backfill_report.py "$trial/monitor.jsonl"
+```
+
+The report uses first-to-last sample deltas. It requires continuous healthy tracking. Investigate missing samples, counter resets, joins, repairs or pauses separately. An omitted or null measurement is unknown. Check sampled memory below 6 GiB, CPU around one to two cores, median live age below 10 seconds (preferably seven), and recovery within 60 seconds (preferably 15) using the recovery threshold counters and final stalled time. Investigate long episodes with timestamped INFO retry lines. Thirty-second polling alone cannot resolve short recoveries. Compare read and write bytes separately at equivalent durability, retention, workload and host contention. Record colocated reference load separately. Check the rate, peer failures, overlay bytes and live waits together. Stop the trial on degradation. Local measurements cannot prove spare remote capacity or absence of congestion. A short run cannot qualify production.

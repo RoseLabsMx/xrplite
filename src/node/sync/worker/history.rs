@@ -1,0 +1,587 @@
+//! At most three bodies, including any retained speculative suffix.
+//! Joining handles in sequence lets the exact parent commit before slow siblings.
+use super::*;
+use std::{
+    hash::{BuildHasher, RandomState},
+    sync::atomic::Ordering::Relaxed,
+};
+use telemetry::acquisition::{Counts, Failure, Work};
+use xrplite::LedgerHash;
+
+#[derive(Default)]
+struct Pace {
+    failures: u32,
+    wins: usize,
+}
+impl Pace {
+    fn retry(&mut self, committed: usize, failed: bool, jitter: u64) -> u64 {
+        if committed > 0 {
+            self.failures = 0;
+            self.wins = (self.wins + committed).min(8);
+            if failed {
+                self.wins = self.wins.saturating_sub(4);
+            }
+        } else if failed {
+            self.wins = 0;
+            self.failures = (self.failures + 1).min(6);
+        }
+        if self.failures == 0 {
+            return 750;
+        }
+        let base = (750u64 << self.failures).min(25000);
+        base + jitter % (base / 5 + 1)
+    }
+}
+
+// When a small peer set shares the writer route, delay only optional work.
+// The writer continues its normal live, repair and join checks.
+#[derive(Default)]
+pub(super) struct Inline {
+    pace: Pace,
+    random: RandomState,
+    until: Option<(Instant, Duration)>,
+}
+impl Inline {
+    pub(super) fn ready(&mut self, at: Instant, counts: &Counts) -> bool {
+        if let Some((start, delay)) = self.until {
+            if at.saturating_duration_since(start) < delay {
+                return false;
+            }
+            counts
+                .backoff_ms
+                .fetch_add(delay.as_millis() as u64, Relaxed);
+            counts.delay_ms.store(0, Relaxed);
+            self.until = None;
+        }
+        true
+    }
+    pub(super) fn failed(&mut self, at: Instant, counts: &Counts) -> u64 {
+        let jitter = self.random.hash_one(at);
+        let delay = self.pace.retry(0, true, jitter).max(2000 + jitter % 401);
+        self.until = Some((at, Duration::from_millis(delay)));
+        counts.delay_ms.store(delay, Relaxed);
+        delay
+    }
+    pub(super) fn committed(&mut self) {
+        self.pace.retry(1, false, 0);
+    }
+}
+
+fn pause(ms: u64, stop: &AtomicBool, interrupt: impl FnMut() -> bool) {
+    sleep_until(ms, stop, interrupt, std::thread::sleep);
+}
+fn sleep_until(
+    ms: u64,
+    stop: &AtomicBool,
+    mut interrupt: impl FnMut() -> bool,
+    mut sleep: impl FnMut(Duration),
+) {
+    let mut left = ms;
+    while left > 0 && !stop.load(Ordering::Acquire) {
+        let step = left.min(50);
+        sleep(Duration::from_millis(step));
+        left -= step;
+        if left > 0 && (ms - left).is_multiple_of(1000) && interrupt() {
+            break;
+        }
+    }
+}
+
+fn allowed(join: bool, waiting: usize, repairing: bool) -> bool {
+    !repairing && history_allowed(join, waiting)
+}
+
+struct Plan {
+    n: u32,
+    hash: LedgerHash,
+    floor: u32,
+    work: Work,
+}
+
+fn plan(s: &Shared, live: &live::Shared, priority: &mut bool) -> Result<Option<Plan>> {
+    let mut state = lock(s)?;
+    let st = state.chain()?;
+    let c = live.lock().map_err(|_| "collector")?;
+    let at = now()?;
+    if st.failed
+        || !st.repair.is_empty()
+        || !c.healthy(at)
+        || c.peers.diversity() < 2
+        || !st.can_fill()
+    {
+        return Ok(None);
+    }
+    let Some((n, hash)) = st.target() else {
+        return Ok(None);
+    };
+    let join = st.pending.is_some();
+    if !history_allowed(join, c.waiting(st.through, at)) {
+        *priority = true;
+        return Ok(None);
+    }
+    Ok(Some(Plan {
+        n,
+        hash,
+        floor: if join { st.through } else { 0 },
+        work: if join { Work::Join } else { Work::History },
+    }))
+}
+
+fn fetch(
+    r: &mut Routes,
+    seq: u32,
+    expected: Option<LedgerHash>,
+    work: Work,
+) -> Result<acquire::Ledger> {
+    let result = r.peer_for(Some(seq), |session| {
+        session.work = Some(work);
+        let header = acquire::header(session, seq)?;
+        if let Some(hash) = expected {
+            header.check_hash(hash)?;
+        }
+        acquire::body(session, header)
+    });
+    if result.is_err()
+        && let Some(hash) = expected
+    {
+        for url in &r.fallback {
+            if let Ok(l) = fallback::fetch(url, seq, Some(r.network))
+                && l.header.hash() == hash
+            {
+                return Ok(l);
+            }
+        }
+    }
+    result
+}
+
+struct Batch {
+    expected: LedgerHash,
+    committed: usize,
+    failed: Option<(usize, Failure)>,
+    deferred: bool,
+}
+impl Batch {
+    fn new(expected: LedgerHash) -> Self {
+        Self {
+            expected,
+            committed: 0,
+            failed: None,
+            deferred: false,
+        }
+    }
+    fn accept(
+        &mut self,
+        i: usize,
+        result: Result<acquire::Ledger>,
+        counts: &Counts,
+        cache: &mut Vec<acquire::Ledger>,
+        commit: impl FnOnce(&acquire::Ledger) -> Result<bool>,
+    ) -> Result<()> {
+        match result {
+            Ok(l) if self.blocked() => cache.push(l),
+            Ok(l) if l.header.hash() != self.expected => {
+                counts.failure(Failure::Hash);
+                self.failed = Some((i, Failure::Hash));
+            }
+            Ok(l) if commit(&l)? => {
+                self.expected = l.header.parent_hash();
+                self.committed += 1;
+            }
+            Ok(l) => {
+                self.deferred = true;
+                cache.push(l);
+            }
+            Err(e) if !self.blocked() => self.failed = Some((i, Failure::classify(e.as_ref()))),
+            Err(_) => {}
+        }
+        Ok(())
+    }
+
+    fn blocked(&self) -> bool {
+        self.failed.is_some() || self.deferred
+    }
+}
+
+fn ordered<T: Send, R: Send>(
+    routes: &mut [R],
+    fetch: impl Fn(usize, &mut R) -> T + Sync,
+    mut accept: impl FnMut(usize, T) -> Result<()>,
+) -> Result<()> {
+    std::thread::scope(|scope| {
+        let fetch = &fetch;
+        let jobs = routes
+            .iter_mut()
+            .enumerate()
+            .map(|(i, r)| scope.spawn(move || fetch(i, r)))
+            .collect::<Vec<_>>();
+        for (i, job) in jobs.into_iter().enumerate() {
+            accept(i, job.join().map_err(|_| "history thread")?)?;
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn commit(
+    s: &Shared,
+    live: &live::Shared,
+    stop: &AtomicBool,
+    body: &acquire::Ledger,
+    work: Work,
+) -> Result<bool> {
+    let mut state = lock(s)?;
+    let st = state.chain()?;
+    let mut c = live.lock().map_err(|_| "collector")?;
+    let at = now()?;
+    let join = st.pending.is_some();
+    if st.failed
+        || !c.tick(at)?
+        || !st.can_fill()
+        || join != (work == Work::Join)
+        || st.target() != Some((body.header.sequence(), body.header.hash()))
+        || !allowed(join, c.waiting(st.through, at), !st.repair.is_empty())
+        || stop.load(Ordering::Acquire)
+    {
+        return Ok(false);
+    }
+    st.fill(&mut c, body)?;
+    let traffic = c.traffic.clone();
+    traffic
+        .acquisition
+        .get(work)
+        .committed
+        .fetch_add(1, Relaxed);
+    drop(c);
+    drop(state);
+    if work == Work::History {
+        traffic.acquisition.history_progress(true, Instant::now());
+    }
+    Ok(true)
+}
+
+pub(super) fn backfill(s: &Shared, routes: &mut [Routes], stop: &AtomicBool) -> Result<()> {
+    let live = routes.first().map(|r| r.live.clone()).ok_or("collector")?;
+    let traffic = live.lock().map_err(|_| "collector")?.traffic.clone();
+    let stats = &traffic.acquisition;
+    let mut pace = Pace::default();
+    let random = RandomState::new();
+    let mut previous = Work::History;
+    let mut cache = Vec::<acquire::Ledger>::new();
+    while !stop.load(Ordering::Acquire) {
+        let mut priority = false;
+        let Some(Plan {
+            n,
+            hash,
+            work,
+            floor,
+        }) = plan(s, &live, &mut priority)?
+        else {
+            if !priority {
+                cache.clear();
+            }
+            let start = Instant::now();
+            pause(750, stop, || false);
+            if priority {
+                stats
+                    .get(Work::History)
+                    .priority_ms
+                    .fetch_add(start.elapsed().as_millis() as u64, Relaxed);
+            }
+            continue;
+        };
+        if previous != work {
+            cache.clear();
+            pace = Pace::default();
+            previous = work;
+        }
+        let counts = stats.get(work);
+        cache.retain(|l| (n.saturating_sub(2)..=n).contains(&l.header.sequence()));
+        let mut batch = Batch::new(hash);
+        let started = Instant::now();
+        // A cached body still needs the exact current hash and every admission check.
+        if let Some(pos) = cache.iter().position(|l| l.header.sequence() == n) {
+            let body = cache.swap_remove(pos);
+            if body.header.hash() != hash {
+                counts.failure(Failure::Hash);
+            } else if commit(s, &live, stop, &body, work)? {
+                stats.cached.fetch_add(1, Relaxed);
+                pace.retry(1, false, 0);
+                continue;
+            } else {
+                cache.push(body);
+                pause(750, stop, || false);
+                continue;
+            }
+        }
+        let mut size = width(routes.len(), pace.wins, n, floor);
+        for l in &cache {
+            size = size.min((n - l.header.sequence()) as usize);
+        }
+        {
+            let c = live.lock().map_err(|_| "collector")?;
+            let at = Instant::now();
+            routes.sort_by_key(|r| c.peers.history_rank(&r.peers, n, at));
+            let available = routes
+                .iter()
+                .take_while(|r| c.peers.history_rank(&r.peers, n, at) < 3)
+                .count();
+            // An all-cooling round still allows the existing primary fallback.
+            size = size.min(available.max(1));
+        }
+        require(size > 0, "empty history plan")?;
+        ordered(
+            &mut routes[..size],
+            |i, r| counts.attempt(|| fetch(r, n - i as u32, (i == 0).then_some(hash), work)),
+            |i, result| {
+                batch.accept(i, result, counts, &mut cache, |l| {
+                    commit(s, &live, stop, l, work)
+                })
+            },
+        )?;
+        counts.finish(started.elapsed(), batch.failed.is_some());
+        let jitter = random.hash_one(started);
+        let delay = pace.retry(batch.committed, batch.failed.is_some(), jitter);
+        if let Some((i, reason)) = batch.failed {
+            if work == Work::History && batch.committed == 0 {
+                stats.history_progress(false, Instant::now());
+            }
+            // Keep healthy prefixes in place. Only demote the route that failed.
+            if reason == Failure::Hash
+                && let Some(session) = &routes[i].session
+                && let Ok(addr) = session.stream.get_ref().0.peer_addr()
+            {
+                live.lock()
+                    .map_err(|_| "collector")?
+                    .peers
+                    .outcome(addr, false, started.elapsed());
+            }
+            routes[i].session = None;
+            routes[i..].rotate_left(1);
+            routes[0].log.event(
+                Info,
+                "InboundLedger",
+                format_args!(
+                    "{} fetch incomplete ({}), {} of {size} committed, retry in {delay} ms",
+                    work.name(),
+                    reason.name(),
+                    batch.committed
+                ),
+            );
+        }
+        wait(counts, delay, batch.failed.is_some(), stop, || {
+            work == Work::History
+                && lock(s)
+                    .is_ok_and(|state| state.native.as_ref().is_some_and(|st| st.pending.is_some()))
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn wait(
+    c: &Counts,
+    delay: u64,
+    failed: bool,
+    stop: &AtomicBool,
+    interrupt: impl FnMut() -> bool,
+) {
+    let started = Instant::now();
+    if failed {
+        c.delay_ms.store(delay, Relaxed);
+    }
+    pause(delay, stop, interrupt);
+    if failed {
+        c.delay_ms.store(0, Relaxed);
+        c.backoff_ms
+            .fetch_add(started.elapsed().as_millis() as u64, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_comparison() {
+        let mut pace = Pace::default();
+        let mut old = 750_u64;
+        for n in 0..6 {
+            old = (old * 2).min(30000);
+            let base = (750_u64 << (n + 1)).min(25000);
+            assert_eq!(pace.retry(0, true, base / 5), base + base / 5);
+        }
+        let recovery = |mut d: u64, f: fn(u64) -> u64| {
+            let (mut n, mut ms) = (0, 0);
+            while d > 750 {
+                ms += d;
+                n += 1;
+                d = f(d);
+            }
+            (n, ms)
+        };
+        assert_eq!(recovery(old, |d| (d - 100).max(750)), (293, 4512200));
+        assert_eq!(recovery(old, |d| (d / 2).max(750)), (6, 59062));
+        for i in 0..1000 {
+            assert!((25000..=30000).contains(&pace.retry(0, true, i * 789)));
+        }
+        assert_eq!(pace.retry(1, false, 0), 750);
+        for i in 0..100 {
+            assert!((1500..=1800).contains(&pace.retry(0, true, i)));
+            assert_eq!(pace.retry(1, false, i), 750);
+        }
+        pace.wins = 8;
+        assert_eq!(pace.retry(1, true, 123), 750);
+        assert_eq!(width(3, pace.wins, 50, 0), 2);
+        pace.retry(2, false, 0);
+        pace.retry(2, false, 0);
+        assert_eq!(width(3, pace.wins, 50, 0), 3);
+    }
+
+    #[test]
+    fn inline_retries_do_not_require_writer_sleep() {
+        let at = Instant::now();
+        let c = Counts::default();
+        let mut timer = Inline::default();
+        let delay = timer.failed(at, &c);
+        assert!((2000..=2400).contains(&delay));
+        assert!(!timer.ready(at + Duration::from_millis(1999), &c));
+        let later = at + Duration::from_millis(delay);
+        assert!(timer.ready(later, &c));
+        assert_eq!(c.backoff_ms.load(Relaxed), delay);
+        assert_eq!(c.delay_ms.load(Relaxed), 0);
+        timer.committed();
+        assert!((2000..=2400).contains(&timer.failed(later, &c)));
+    }
+
+    #[test]
+    fn shutdown_and_join_interrupt_backoff() {
+        let stop = AtomicBool::new(false);
+        let mut slept = Duration::ZERO;
+        sleep_until(30000, &stop, || true, |step| slept += step);
+        assert_eq!(slept, Duration::from_secs(1));
+        sleep_until(
+            30000,
+            &stop,
+            || false,
+            |step| {
+                slept += step;
+                stop.store(true, Ordering::Release);
+            },
+        );
+        assert_eq!(slept, Duration::from_millis(1050));
+    }
+
+    #[test]
+    fn slow_sibling_cannot_hold_ready_parent() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut accepted = vec![];
+        ordered(
+            &mut [None, Some(rx)],
+            |i, slot| {
+                if let Some(rx) = slot {
+                    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+                i
+            },
+            |i, value| {
+                if i == 0 {
+                    tx.send(()).unwrap();
+                }
+                accepted.push(value);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(accepted, [0, 1]);
+    }
+
+    fn ledger(n: u32, parent: Option<LedgerHash>) -> acquire::Ledger {
+        let mut raw = [0; 118];
+        raw[..4].copy_from_slice(&n.to_be_bytes());
+        if let Some(h) = parent {
+            raw[12..44].copy_from_slice(h.as_bytes());
+        }
+        acquire::Ledger {
+            header: raw.as_slice().try_into().unwrap(),
+            rows: vec![],
+        }
+    }
+
+    #[test]
+    fn partial_batch_preserves_suffix_without_crossing_hole() {
+        let counts = Counts::default();
+        let mut cache = vec![];
+        let tail = ledger(10, None);
+        let middle = ledger(11, Some(tail.header.hash()));
+        let head = ledger(12, Some(middle.header.hash()));
+        let mut batch = Batch::new(head.header.hash());
+        batch
+            .accept(0, Ok(head), &counts, &mut cache, |_| Ok(true))
+            .unwrap();
+        batch
+            .accept(
+                1,
+                Err(wire::Timeout.into()),
+                &counts,
+                &mut cache,
+                |_| panic!(),
+            )
+            .unwrap();
+        batch
+            .accept(2, Ok(tail), &counts, &mut cache, |_| panic!())
+            .unwrap();
+        assert_eq!(batch.committed, 1);
+        assert_eq!(batch.failed, Some((1, Failure::Timeout)));
+        assert_eq!(cache.len(), 1);
+        let mut next = Batch::new(batch.expected);
+        next.accept(0, Ok(middle), &counts, &mut cache, |_| Ok(true))
+            .unwrap();
+        assert_eq!(next.expected, cache[0].header.hash());
+        next.accept(1, Ok(ledger(9, None)), &counts, &mut cache, |_| panic!())
+            .unwrap();
+        assert_eq!(next.failed, Some((1, Failure::Hash)));
+    }
+
+    #[test]
+    fn live_work_arriving_after_launch_and_repairs() {
+        for (join, repairing, permitted) in [
+            (false, false, false),
+            (true, false, true),
+            (true, true, false),
+            (false, true, false),
+        ] {
+            let body = ledger(15, None);
+            let mut batch = Batch::new(body.header.hash());
+            let mut cache = vec![];
+            assert!(allowed(join, 0, false));
+            batch
+                .accept(0, Ok(body), &Counts::default(), &mut cache, |_| {
+                    Ok(allowed(join, 1, repairing))
+                })
+                .unwrap();
+            assert_eq!(batch.committed, usize::from(permitted));
+            assert_eq!(cache.len(), usize::from(!permitted));
+            assert!(batch.failed.is_none());
+        }
+    }
+
+    #[test]
+    fn range_hints_never_override_cooldown() {
+        let mut b = peer::Book::default();
+        let addrs = [
+            "1.1.1.1:51235".parse().unwrap(),
+            "8.8.8.8:51235".parse().unwrap(),
+        ];
+        b.range(addrs[0], 1, 100);
+        b.range(addrs[1], 101, 200);
+        assert_eq!(b.history_rank(&addrs, 99, Instant::now()), 0);
+        b.outcome(addrs[0], false, Duration::ZERO);
+        let now = Instant::now();
+        assert_eq!(b.history_rank(&addrs[..1], 99, now), 3);
+        assert_eq!(b.history_rank(&addrs, 99, now), 2);
+        assert_eq!(b.history_rank(&addrs, 99, now + Duration::from_secs(3)), 0);
+        assert_eq!(
+            b.history_rank(&addrs, 99, now + Duration::from_secs(121)),
+            1
+        );
+    }
+}
