@@ -683,7 +683,11 @@ impl Chain {
 
 #[cfg(test)]
 fn public_body() -> acquire::Ledger {
-    let mut lines = include_str!("../../../tests/fixtures/109037289.txt").lines();
+    fixture_body(include_str!("../../../tests/fixtures/109037289.txt"))
+}
+#[cfg(test)]
+fn fixture_body(text: &str) -> acquire::Ledger {
+    let mut lines = text.lines();
     let header = input::decode(lines.next().unwrap().split_whitespace().next().unwrap()).unwrap();
     acquire::Ledger {
         header: Header::try_from(header.as_slice()).unwrap(),
@@ -1010,4 +1014,100 @@ fn durable_body_cost() {
     drop((st, c));
     let (st, _) = Chain::open(p, log).unwrap();
     assert!(st.coverage().unwrap().is_none());
+}
+
+// Local capacity experiment only. The synthetic child is deliberately absent
+// from the journal. Reopening this disposable store must fail closed.
+#[test]
+#[ignore = "256 ordered, synced historical writes and an independent read pass"]
+fn history_pipeline_cost() {
+    const LOW: u32 = 256;
+    const HIGH: u32 = 512;
+    let dir = support::Paths::new();
+    let policy = policy::Policy {
+        root: dir.0.clone(),
+        guard: dir.1.clone(),
+        count: 360000,
+        days: 15,
+        floor: 21,
+        rounds: 2,
+        freshness: 900,
+    };
+    let log = log::Log {
+        level: log::Level::Warn,
+    };
+    let (mut st, mut collector) = Chain::open(policy.clone(), log).unwrap();
+    assert!(st.can_fill());
+    let fixtures = [
+        public_body(),
+        fixture_body(include_str!("../../../tests/fixtures/109053423.txt")),
+    ];
+    let frames = fixtures
+        .each_ref()
+        .map(|l| Body::encode(&l.header, &l.pairs()).unwrap());
+    let mut headers = Vec::new();
+    let mut parent = [0; 32];
+    for n in LOW..=HIGH {
+        let mut raw = *fixtures[n as usize % 2].header.wire_bytes();
+        raw[..4].copy_from_slice(&n.to_be_bytes());
+        raw[12..44].copy_from_slice(&parent);
+        raw[108..112].copy_from_slice(&(n * 4 - 4).to_be_bytes());
+        raw[112..116].copy_from_slice(&(n * 4).to_be_bytes());
+        let h = Header::try_from(raw.as_slice()).unwrap();
+        parent = *h.hash().as_bytes();
+        headers.push(h);
+    }
+    let tip = acquire::Ledger {
+        header: headers.pop().unwrap(),
+        rows: fixtures[0].rows.clone(),
+    };
+    let mut raw = Vec::new();
+    st.write_body(&tip, &mut raw).unwrap();
+    st.sync_root().unwrap();
+    st.insert(st.read_entry(&mut raw.as_slice()).unwrap())
+        .unwrap();
+    st.through = HIGH;
+    let mut times = Vec::new();
+    let mut bytes = 0;
+    let started = Instant::now();
+    for h in headers.into_iter().rev() {
+        let start = Instant::now();
+        let frame = frames[h.sequence() as usize % 2].bytes();
+        bytes += frame.len();
+        let rows = Body::decode(frame)
+            .unwrap()
+            .into_iter()
+            .map(|(a, b)| (a.to_vec(), b.to_vec()))
+            .collect();
+        let body = acquire::Ledger { header: h, rows };
+        st.fill(&mut collector, &body).unwrap();
+        times.push(start.elapsed());
+    }
+    let write = started.elapsed().as_secs_f64();
+    assert_eq!(st.filled, u64::from(HIGH - LOW));
+    let started = Instant::now();
+    for n in LOW..HIGH {
+        assert_eq!(
+            st.checked_body(n).unwrap().bytes(),
+            frames[n as usize % 2].bytes()
+        );
+        assert_eq!(st.support(n).unwrap(), HIGH);
+        assert_eq!(
+            st.ledger_sequence(st.header(n).unwrap().hash()).unwrap(),
+            Some(n)
+        );
+    }
+    let read = started.elapsed().as_secs_f64();
+    times.sort_unstable();
+    let count = times.len() as f64;
+    eprintln!(
+        "Ordered fill {count} bodies, {bytes} logical bytes, {:.2}/s, p50 {:?}, p95 {:?}, max {:?}. Separate verified readback {:.2}/s",
+        count / write,
+        times[127],
+        times[243],
+        times[255],
+        count / read
+    );
+    drop((st, collector));
+    assert!(matches!(Chain::open(policy, log), Err(e) if e.to_string() == "wrong history target"));
 }
