@@ -20,8 +20,18 @@ COUNTERS = ("history_committed_total", "history_failed_batches_total",
             "live_committed_total", "join_committed_total", "repair_committed_total",
             "overlay_received_bytes_total", "overlay_sent_bytes_total")
 OPTIONAL = ("optional_history_enabled", "live_probes_total", "live_probe_ms_total", "live_pacing_us_total",
-            "vote_write_us_total", "vote_writes_total",
+            "vote_write_us_total", "vote_writes_total", "process_read_bytes_total",
+            "process_write_bytes_total", "cgroup_memory_high_total", "cgroup_oom_kill_total",
+            "cgroup_cpu_throttled_us_total",
             'history_errors_total{reason="busy"}', 'live_errors_total{reason="busy"}')
+GAUGES = ("process_resident_bytes", "process_cpu_millicores", "cgroup_memory_current_bytes",
+          "cgroup_memory_peak_bytes", "cgroup_inactive_file_bytes", "history_stalled_ms",
+          "history_paused", "peer_sessions", "cgroup_memory_limit_bytes",
+          "cgroup_cpu_limit_millicores")
+DIRECT = {"direct_samples", "direct_support_samples"} | {
+    f"direct_{name}_ms_p{p}" for p in (50, 95, 99) for name in (
+        "support_to_unlock", "before_attempt", "connect", "header", "proofs",
+        "body", "locks", "commit", "prune")}
 ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError)
 
 
@@ -44,7 +54,7 @@ def request(endpoint, method=None, **options):
         for line in data.decode().splitlines():
             name, value = line.split()
             key = name.removeprefix("xrplite_")
-            if key in COUNTERS + OPTIONAL:
+            if key in COUNTERS + OPTIONAL + GAUGES or key in DIRECT:
                 require(key not in gauges and value.isdecimal())
                 gauges[key] = int(value)
         require(all(k in gauges for k in COUNTERS))
@@ -98,16 +108,29 @@ class Node:
 def history(samples):
     if len(samples) < 2:
         return None
-    for (_, prev), (_, cur) in zip(samples, samples[1:]):
-        if prev.keys() != cur.keys() or any(cur[k] < prev[k] for k in prev):
+    counters = set(COUNTERS)
+    for k in OPTIONAL:
+        present = [row[k] for _, row in samples if k in row]
+        if any(y < x for x, y in zip(present, present[1:])):
+            raise ValueError("optional counter reset")
+        if len(present) == len(samples):
+            counters.add(k)
+    for (t, prev), (u, cur) in zip(samples, samples[1:]):
+        if u <= t or any(cur[k] < prev[k] for k in counters):
             raise ValueError("acquisition counters reset")
     (start, first), (end, last) = samples[0], samples[-1]
     require(end > start)
-    delta = {k: last[k]-first[k] for k in first}
+    delta = {k: last[k]-first[k] for k in sorted(counters)}
     enabled = first.get("optional_history_enabled")
     if delta.pop("optional_history_enabled", 0):
         raise ValueError("history configuration changed")
+    commits = delta["history_committed_total"]
+    requests = delta["history_peer_success_total"] + delta["history_peer_failure_total"]
+    gauges = {k: stats([m[k] for _, m in samples if k in m]) for k in GAUGES}
     return dict(seconds=round(end-start, 3), samples=len(samples), delta=delta,
+                gauges={k: v for k, v in gauges.items() if v},
+                final_direct_window={k: v for k, v in last.items() if k in DIRECT},
+                requests_per_commit=round(requests/commits, 3) if commits else None,
                 optional_history_enabled=enabled,
                 durable_per_s=round(delta["history_committed_total"]/(end-start), 3))
 
@@ -262,6 +285,8 @@ def observe(lite, reference, seconds, sockets=()):
     finally:
         stop.set()
     result = report(pairs, measures)
+    expected = len(range(0, seconds, 15)) + int((seconds-1) % 15 != 0)
+    result["missed_metrics"] = expected-len(measures)
     if sockets:
         require(not any(q.full() for q in queues))
         events = [[q.get_nowait() for _ in range(q.qsize())] for q in queues]

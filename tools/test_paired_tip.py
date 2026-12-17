@@ -46,6 +46,20 @@ class Paired(unittest.TestCase):
         with self.assertRaises(ValueError):
             history([(0, b), (5, a), (15, b)])
 
+    def test_optional_measurements(self):
+        a = dict(dict.fromkeys(COUNTERS, 0), process_resident_bytes=600,
+                 process_read_bytes_total=12, optional_history_enabled=1)
+        b = dict(a, process_resident_bytes=150, process_read_bytes_total=17,
+                 process_cpu_millicores=45, direct_header_ms_p95=300)
+        result = history([(0, a), (15, b)])
+        self.assertEqual(result["gauges"]["process_resident_bytes"]["max"], 600)
+        self.assertEqual(result["gauges"]["process_cpu_millicores"]["n"], 1)
+        self.assertEqual(result["delta"]["process_read_bytes_total"], 5)
+        self.assertEqual(result["final_direct_window"], {"direct_header_ms_p95": 300})
+        self.assertIsNone(result["requests_per_commit"])
+        with self.assertRaises(ValueError):
+            history([(0, a), (15, dict(b, optional_history_enabled=0))])
+
     def test_poll(self):
         node = Node(("127.0.0.1", 1), True)
         info = dict(network_id=0, build_version="XRPLite/test", server_state="tracking",
