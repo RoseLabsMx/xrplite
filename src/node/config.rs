@@ -12,6 +12,7 @@ use std::{
 use worker::{Routes, State};
 struct Settings {
     metrics: bool,
+    optional_history: bool,
     report_seconds: u64,
     account_proofs: bool,
     publishers: publisher::Sites,
@@ -149,6 +150,9 @@ fn parse(
         .remove("prometheus")
         .unwrap_or_else(|| "false".into())
         .parse::<bool>()?;
+    let optional_history = node
+        .remove("optional_history")
+        .map_or(Ok(true), |v| v.parse::<bool>())?;
     let account_proofs = node
         .remove("account_proofs")
         .unwrap_or_else(|| "false".into())
@@ -208,6 +212,7 @@ fn parse(
     Ok(Settings {
         report_seconds,
         metrics,
+        optional_history,
         account_proofs,
         publishers,
         outbound,
@@ -353,10 +358,11 @@ fn load(file: &Path) -> Result<(Settings, policy::Policy)> {
 fn default_rpc_listeners() {
     let dir = crate::support::Paths::new();
     let file = dir.0.with_file_name("node.cfg");
-    let sample = include_str!("../../deploy/local.cfg");
-    for config in [sample.to_owned(), sample.replace("ip=0.0.0.0", "")] {
+    let sample = include_str!("../../deploy/local.cfg").replace("optional_history=true", "");
+    for config in [sample.clone(), sample.replace("ip=0.0.0.0", "")] {
         std::fs::write(&file, config).unwrap();
         let (cfg, _) = load(&file).unwrap();
+        assert!(cfg.optional_history);
         assert_eq!(
             cfg.listeners,
             [
@@ -364,6 +370,27 @@ fn default_rpc_listeners() {
                 ("0.0.0.0:6006".parse().unwrap(), true, None),
             ]
         );
+    }
+}
+#[test]
+fn optional_history_switch() {
+    let dir = crate::support::Paths::new();
+    let file = dir.0.with_file_name("node.cfg");
+    for value in ["true", "false", "invalid"] {
+        std::fs::write(
+            &file,
+            include_str!("../../deploy/local.cfg").replace(
+                "optional_history=true",
+                &format!("optional_history={value}"),
+            ),
+        )
+        .unwrap();
+        let result = load(&file);
+        if value == "invalid" {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap().0.optional_history, value == "true");
+        }
     }
 }
 pub fn node(op: &str, file: &Path) -> Result<()> {
@@ -435,6 +462,7 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
         authority: Some(live.clone()),
         accounts: None,
         metrics: cfg.metrics,
+        optional_history: cfg.optional_history,
         network: 0,
         hint: None,
         max_age: cfg.max_age,

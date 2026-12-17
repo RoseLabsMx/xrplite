@@ -65,6 +65,11 @@ fn metrics(state: &Shared) -> Result<String> {
     require(s.metrics, "disabled")?;
     let mut out = String::new();
     writeln!(out, "xrplite_network_id {}", s.network)?;
+    writeln!(
+        out,
+        "xrplite_optional_history_enabled {}",
+        u8::from(s.optional_history)
+    )?;
     if let Some(h) = s.hint {
         writeln!(out, "xrplite_unanchored_hint {h}")?;
     }
@@ -473,6 +478,7 @@ mod tests {
         };
         let state = Arc::new(Mutex::new(worker::State {
             metrics: false,
+            optional_history: true,
             accounts: None,
             native: None,
             authority: None,
@@ -595,6 +601,7 @@ fn bounded_acquisition_scrape() {
     a.get(Work::Join).request(true);
     let state = Arc::new(std::sync::Mutex::new(worker::State {
         metrics: true,
+        optional_history: true,
         accounts: None,
         native: Some(st),
         authority: Some(Arc::new(std::sync::Mutex::new(c))),

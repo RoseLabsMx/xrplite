@@ -13,6 +13,7 @@ use telemetry::acquisition::Work;
 
 pub struct State {
     pub metrics: bool,
+    pub optional_history: bool,
     pub accounts: Option<account::Shared>,
     pub native: Option<chain::Chain>,
     pub authority: Option<live::Shared>,
@@ -233,8 +234,8 @@ fn bounded_history_window() {
     assert_eq!(width(1, 8, 50, 1), 1);
 }
 
-fn history_allowed(join: bool, waiting: usize) -> bool {
-    join || waiting == 0
+fn history_allowed(join: bool, waiting: usize, optional: bool) -> bool {
+    join || (optional && waiting == 0)
 }
 
 // One prompt retry only for network timeouts. The failing endpoint already
@@ -248,9 +249,10 @@ fn retry_delay(failures: u32, timeout: bool, alternate: bool) -> Duration {
 }
 #[test]
 fn live_priority_and_retry() {
-    assert!(!history_allowed(false, 1));
-    assert!(history_allowed(true, 3));
-    assert!(history_allowed(false, 0));
+    assert!(!history_allowed(false, 1, true));
+    assert!(history_allowed(true, 3, false));
+    assert!(history_allowed(false, 0, true));
+    assert!(!history_allowed(false, 0, false));
     let timeout =
         wire::transport::<()>(Err(io::Error::from(io::ErrorKind::TimedOut).into())).unwrap_err();
     assert!(timeout.is::<wire::Timeout>());
@@ -319,6 +321,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
         let ready = inline.ready(Instant::now(), traffic.acquisition.get(Work::History));
         let (batch, history, repair, first, probe, parent, waiting, join, priority) = {
             let mut state = lock(s)?;
+            let optional = state.optional_history;
             let st = state.chain()?;
             let mut c = collect()?;
             // Under this lock, any pending wake precedes the selection below.
@@ -388,7 +391,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 && repair.is_none()
                 && batch.is_none()
                 && probe.is_none()
-                && history_allowed(st.pending.is_some(), waiting)
+                && history_allowed(st.pending.is_some(), waiting, optional)
                 && last_history.elapsed() >= Duration::from_secs(1)
                 && st.can_fill()
             {
@@ -398,6 +401,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             };
             let join = st.pending.is_some();
             let priority = !background
+                && optional
                 && ready
                 && repair.is_none()
                 && !join

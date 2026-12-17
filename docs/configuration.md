@@ -29,6 +29,7 @@ Paths must not contain parent traversal or symlink components. Keep the node, gu
 | `log` | warn | fatal, error, warn, info, debug or trace |
 | `report_seconds` | 30 | Periodic status interval, 5–3600 seconds |
 | `prometheus` | false | Enable `GET /metrics` on HTTP listeners |
+| `optional_history` | true | Schedule older history. Set false for live-only measurements. Required joins, repairs and both retention floors remain active. Restart to change. |
 | `account_proofs` | false | Enable verified AccountRoot requests when a peer supplies proofs |
 | `max_age` | 30 | Latest-tip age limit, 1–120 seconds, inclusive |
 | `refresh_seconds` | 300 | Regular publisher refresh, 60–3600 seconds, at most `list_max_age`. A [clock fault](operations.md#diagnosing-a-list-wait) can trigger an earlier check |

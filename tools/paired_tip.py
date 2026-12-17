@@ -19,7 +19,7 @@ COUNTERS = ("history_committed_total", "history_failed_batches_total",
             "history_peer_success_total", "history_peer_failure_total",
             "live_committed_total", "join_committed_total", "repair_committed_total",
             "overlay_received_bytes_total", "overlay_sent_bytes_total")
-OPTIONAL = ("live_probes_total", "live_probe_ms_total", "live_pacing_us_total",
+OPTIONAL = ("optional_history_enabled", "live_probes_total", "live_probe_ms_total", "live_pacing_us_total",
             "vote_write_us_total", "vote_writes_total",
             'history_errors_total{reason="busy"}', 'live_errors_total{reason="busy"}')
 ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError)
@@ -104,7 +104,11 @@ def history(samples):
     (start, first), (end, last) = samples[0], samples[-1]
     require(end > start)
     delta = {k: last[k]-first[k] for k in first}
+    enabled = first.get("optional_history_enabled")
+    if delta.pop("optional_history_enabled", 0):
+        raise ValueError("history configuration changed")
     return dict(seconds=round(end-start, 3), samples=len(samples), delta=delta,
+                optional_history_enabled=enabled,
                 durable_per_s=round(delta["history_committed_total"]/(end-start), 3))
 
 

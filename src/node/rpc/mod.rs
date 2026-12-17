@@ -728,6 +728,7 @@ fn fixture_state(dir: Option<&support::Paths>, age: u32) -> Shared {
         native,
         authority,
         metrics: false,
+        optional_history: true,
         accounts: None,
         network: 0,
         hint: None,

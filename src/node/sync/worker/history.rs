@@ -87,8 +87,8 @@ fn sleep_until(
     }
 }
 
-fn allowed(join: bool, waiting: usize, repairing: bool) -> bool {
-    !repairing && history_allowed(join, waiting)
+fn allowed(join: bool, waiting: usize, repairing: bool, optional: bool) -> bool {
+    !repairing && history_allowed(join, waiting, optional)
 }
 
 struct Plan {
@@ -100,6 +100,7 @@ struct Plan {
 
 fn plan(s: &Shared, live: &live::Shared, priority: &mut bool) -> Result<Option<Plan>> {
     let mut state = lock(s)?;
+    let optional = state.optional_history;
     let st = state.chain()?;
     let c = live.lock().map_err(|_| "collector")?;
     let at = now()?;
@@ -115,8 +116,8 @@ fn plan(s: &Shared, live: &live::Shared, priority: &mut bool) -> Result<Option<P
         return Ok(None);
     };
     let join = st.pending.is_some();
-    if !history_allowed(join, c.waiting(st.through, at)) {
-        *priority = true;
+    if !history_allowed(join, c.waiting(st.through, at), optional) {
+        *priority = optional;
         return Ok(None);
     }
     Ok(Some(Plan {
@@ -230,6 +231,7 @@ pub(super) fn commit(
     work: Work,
 ) -> Result<bool> {
     let mut state = lock(s)?;
+    let optional = state.optional_history;
     let st = state.chain()?;
     let mut c = live.lock().map_err(|_| "collector")?;
     let at = now()?;
@@ -239,7 +241,12 @@ pub(super) fn commit(
         || !st.can_fill()
         || join != (work == Work::Join)
         || st.target() != Some((body.header.sequence(), body.header.hash()))
-        || !allowed(join, c.waiting(st.through, at), !st.repair.is_empty())
+        || !allowed(
+            join,
+            c.waiting(st.through, at),
+            !st.repair.is_empty(),
+            optional,
+        )
         || stop.load(Ordering::Acquire)
     {
         return Ok(false);
@@ -401,6 +408,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn disabled_optional_history_preserves_joins_and_repairs() {
+        assert!(!allowed(false, 0, false, false));
+        assert!(allowed(true, 3, false, false));
+        assert!(!allowed(true, 0, true, false));
+    }
+    #[test]
     fn recovery_comparison() {
         let mut pace = Pace::default();
         let mut old = 750_u64;
@@ -552,10 +565,10 @@ mod tests {
             let body = ledger(15, None);
             let mut batch = Batch::new(body.header.hash());
             let mut cache = vec![];
-            assert!(allowed(join, 0, false));
+            assert!(allowed(join, 0, false, true));
             batch
                 .accept(0, Ok(body), &Counts::default(), &mut cache, |_| {
-                    Ok(allowed(join, 1, repairing))
+                    Ok(allowed(join, 1, repairing, true))
                 })
                 .unwrap();
             assert_eq!(batch.committed, usize::from(permitted));
