@@ -19,6 +19,9 @@ COUNTERS = ("history_committed_total", "history_failed_batches_total",
             "history_peer_success_total", "history_peer_failure_total",
             "live_committed_total", "join_committed_total", "repair_committed_total",
             "overlay_received_bytes_total", "overlay_sent_bytes_total")
+OPTIONAL = ("live_probes_total", "live_probe_ms_total", "live_pacing_us_total",
+            "vote_write_us_total", "vote_writes_total",
+            'history_errors_total{reason="busy"}', 'live_errors_total{reason="busy"}')
 ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError)
 
 
@@ -41,10 +44,10 @@ def request(endpoint, method=None, **options):
         for line in data.decode().splitlines():
             name, value = line.split()
             key = name.removeprefix("xrplite_")
-            if key in COUNTERS:
+            if key in COUNTERS + OPTIONAL:
                 require(key not in gauges and value.isdecimal())
                 gauges[key] = int(value)
-        require(len(gauges) == len(COUNTERS))
+        require(all(k in gauges for k in COUNTERS))
         return end, gauges
 
 
@@ -96,11 +99,11 @@ def history(samples):
     if len(samples) < 2:
         return None
     for (_, prev), (_, cur) in zip(samples, samples[1:]):
-        if any(cur[k] < prev[k] for k in COUNTERS):
+        if prev.keys() != cur.keys() or any(cur[k] < prev[k] for k in prev):
             raise ValueError("acquisition counters reset")
     (start, first), (end, last) = samples[0], samples[-1]
     require(end > start)
-    delta = {k: last[k]-first[k] for k in COUNTERS}
+    delta = {k: last[k]-first[k] for k in first}
     return dict(seconds=round(end-start, 3), samples=len(samples), delta=delta,
                 durable_per_s=round(delta["history_committed_total"]/(end-start), 3))
 

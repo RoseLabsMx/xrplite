@@ -33,15 +33,21 @@ pub enum Failure {
     Hash,
     Transactions,
     Io,
+    Busy,
+    Handshake,
+    Reply,
     Other,
 }
 impl Failure {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 9] = [
         Self::Timeout,
         Self::Cooldown,
         Self::Hash,
         Self::Transactions,
         Self::Io,
+        Self::Busy,
+        Self::Handshake,
+        Self::Reply,
         Self::Other,
     ];
     pub fn classify(e: &(dyn std::error::Error + 'static)) -> Self {
@@ -53,10 +59,14 @@ impl Failure {
             Self::Transactions
         } else if e.is::<io::Error>() {
             Self::Io
-        } else if e.to_string() == "peer cooldown" {
-            Self::Cooldown
         } else {
-            Self::Other
+            match e.to_string().as_str() {
+                "peer cooldown" => Self::Cooldown,
+                "upgrade rejected HTTP 503" | "upgrade rejected HTTP 429" => Self::Busy,
+                "peer TLS handshake" | "upgrade limit" => Self::Handshake,
+                "unexpected ledger reply" | "missing or wrong ledger" => Self::Reply,
+                _ => Self::Other,
+            }
         }
     }
     pub fn name(self) -> &'static str {
@@ -66,6 +76,9 @@ impl Failure {
             Self::Hash => "hash",
             Self::Transactions => "transactions",
             Self::Io => "io",
+            Self::Busy => "busy",
+            Self::Handshake => "handshake",
+            Self::Reply => "reply",
             Self::Other => "other",
         }
     }
@@ -131,6 +144,11 @@ impl Counts {
 pub struct Acquisition {
     work: [Counts; 4],
     pub cached: AtomicU64,
+    pub probes: AtomicU64,
+    pub probe_ms: AtomicU64,
+    pub pacing_us: AtomicU64,
+    pub vote_write_us: AtomicU64,
+    pub vote_writes: AtomicU64,
     stalled: std::sync::Mutex<Option<Instant>>,
     recoveries: AtomicU64,
     over_15s: AtomicU64,
@@ -159,6 +177,15 @@ impl Acquisition {
         &self.work[work as usize]
     }
     pub fn render(&self, out: &mut String) -> std::fmt::Result {
+        for (name, value) in [
+            ("live_probes", &self.probes),
+            ("live_probe_ms", &self.probe_ms),
+            ("live_pacing_us", &self.pacing_us),
+            ("vote_write_us", &self.vote_write_us),
+            ("vote_writes", &self.vote_writes),
+        ] {
+            writeln!(out, "xrplite_{name}_total {}", value.load(Relaxed))?;
+        }
         for work in [Work::History, Work::Join, Work::Live, Work::Repair] {
             let c = self.get(work);
             let key = work.name();
@@ -232,4 +259,19 @@ fn recovery_counts_from_first_failure() {
     assert_eq!(stats.recoveries.load(Relaxed), 3);
     assert_eq!(stats.over_15s.load(Relaxed), 2);
     assert_eq!(stats.over_60s.load(Relaxed), 1);
+}
+
+#[test]
+fn acquisition_failure_labels() {
+    for (message, reason) in [
+        ("upgrade rejected HTTP 503", Failure::Busy),
+        ("upgrade rejected HTTP 429", Failure::Busy),
+        ("peer TLS handshake", Failure::Handshake),
+        ("unexpected ledger reply", Failure::Reply),
+        ("missing or wrong ledger", Failure::Reply),
+        ("unrecognized remote input", Failure::Other),
+    ] {
+        let err: Box<dyn std::error::Error> = message.into();
+        assert_eq!(Failure::classify(err.as_ref()), reason);
+    }
 }

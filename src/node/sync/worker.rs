@@ -407,7 +407,8 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 .as_ref()
                 .map_or_else(|| probe.as_ref().map_or(0, |h| h.sequence()), |b| b[0].0),
         );
-        let live_request = batch.is_some() || probe.is_some();
+        let parent_probe = batch.is_none() && probe.is_some();
+        let live_request = batch.is_some() || parent_probe;
         let kind = if live_request {
             Work::Live
         } else if repair.is_some() {
@@ -518,7 +519,15 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
         };
         let work = if busy {
             let result = counts.attempt(run);
-            counts.finish(started.elapsed(), result.is_err());
+            let elapsed = started.elapsed();
+            counts.finish(elapsed, result.is_err());
+            if parent_probe {
+                traffic.acquisition.probes.fetch_add(1, Ordering::Relaxed);
+                traffic
+                    .acquisition
+                    .probe_ms
+                    .fetch_add(elapsed.as_millis() as u64, Ordering::Relaxed);
+            }
             result
         } else {
             Ok(false)

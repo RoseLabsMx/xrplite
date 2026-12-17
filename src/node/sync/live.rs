@@ -114,7 +114,16 @@ impl Collector {
             {
                 return Ok(());
             }
+            let start = Instant::now();
             self.record(2, seen, raw)?;
+            if self.journal.is_some() {
+                use std::sync::atomic::Ordering::Relaxed;
+                let stats = &self.traffic.acquisition;
+                stats
+                    .vote_write_us
+                    .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+                stats.vote_writes.fetch_add(1, Relaxed);
+            }
             self.vote(v, seen);
         }
         Ok(())

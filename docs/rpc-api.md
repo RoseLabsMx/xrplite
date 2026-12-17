@@ -170,7 +170,7 @@ For each of `history` (optional ancestors), `join` (required gap), `live` (inclu
 | `attempts_total`, `active` | Fetches started and currently in flight. Each background lane is one attempt. The shared writer counts one operation per batch or probe. |
 | `batches_total`, `failed_batches_total`, `batch_ms_total` | Completed batches, batches stopped by an acquisition error (including partial success), and cumulative elapsed milliseconds through the last lane and ordered processing. Divide time delta by batch delta for mean latency. Live deferral alone is no failure. |
 | `peer_success_total`, `peer_failure_total` | GetLedger exchanges with a matching parsed reply or a send/reply error. These exclude connection setup and fallback RPC. Body checks follow reply parsing. |
-| `errors_total{reason="…"}` | Failed attempts or late hash mismatches. Reasons are `timeout`, `cooldown`, `hash`, `transactions`, `io` and `other`. A successful fallback can mask an attempt error. |
+| `errors_total{reason="…"}` | Failed attempts or late hash mismatches. Reasons are `timeout`, `cooldown`, `hash`, `transactions`, `io`, `busy` (HTTP 429/503 during peer upgrade), `handshake` (TLS or upgrade limit), `reply` (unexpected or missing ledger reply) and `other`. A successful fallback can mask an attempt error. |
 | `retry_ms`, `backoff_ms_total` | Scheduled failure delay while waiting, zero otherwise, and cumulative completed retry waits in ms. The shared writer counts its optional deferral deadline even while doing other work. |
 
 `xrplite_history_live_wait_ms_total` measures time spent yielding optional work to live priority at scheduler checks. `xrplite_history_reused_total` counts commits from retained speculation. Approximately every five seconds the node samples both ends of confirmed coverage. After warmup, `xrplite_history_milliledgers_per_second_60s` and `_300s` measure optional commits/s multiplied by 1,000. `xrplite_history_growth_60s` and `_300s` give net count changes including live growth. The windows use actual elapsed time and can extend by one sample interval.
@@ -188,6 +188,8 @@ For each of `history` (optional ancestors), `join` (required gap), `live` (inclu
 Unavailable values are omitted. Process and capacity sampling runs outside the store lock. None of these metrics includes peer addresses or identities.
 
 ### Live publication timing
+
+`xrplite_live_probes_total` and `xrplite_live_probe_ms_total` count completed parent-only attempts and their elapsed milliseconds, including failures. They are a subset of live batches. `xrplite_live_pacing_us_total` includes time inside the live request limiter. `xrplite_vote_write_us_total` and `xrplite_vote_writes_total` measure successful vote journal writes after admission filtering. Use counter differences within one process. These intervals can overlap.
 
 The last 256 contiguous single-successor commits form a process-local window. `xrplite_direct_samples` counts entries. `xrplite_direct_support_samples` counts ones with the matching preliminary support timestamp before selection. Bootstrap, multi-ledger anchors, history and pending joins do not populate the window.
 

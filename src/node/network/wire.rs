@@ -338,12 +338,21 @@ impl Session {
                     std::thread::sleep,
                 );
             } else {
+                let start = Instant::now();
                 pace_request(
                     &mut self.next_request,
                     None,
                     Instant::now,
                     std::thread::sleep,
                 );
+                if self.work == Some(Work::Live)
+                    && let Some(conn) = &self.connection
+                {
+                    conn.0
+                        .acquisition
+                        .pacing_us
+                        .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+                }
             }
         }
         let mut buf = Vec::new();
