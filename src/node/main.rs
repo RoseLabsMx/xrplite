@@ -111,7 +111,7 @@ fn run(args: &[String]) -> Result<()> {
             ledger.header.hash(),
             ledger.rows.len()
         );
-        let paths = acquire::paths(&mut session, &ledger.header)?;
+        let paths = acquire::ProofCache::default().paths(&mut session, &ledger.header)?;
         println!(
             "unanchored parent paths {:?}",
             paths.compare(&ledger.header)?

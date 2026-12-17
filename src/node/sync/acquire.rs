@@ -9,6 +9,9 @@ use xrplite::{
 type Hash = [u8; 32];
 type Id = [u8; 33];
 type Nodes = BTreeMap<Hash, Vec<u8>>;
+
+#[derive(Default)]
+pub struct ProofCache(Nodes);
 pub struct Ledger {
     pub header: RawLedgerHeader,
     pub rows: Vec<(Vec<u8>, Vec<u8>)>,
@@ -228,20 +231,30 @@ pub fn walk(
     cache: &mut Nodes,
     key: Hash,
 ) -> Result<Vec<Vec<u8>>> {
+    walk_nodes(parent, cache, key, |id| state_nodes(session, parent, id))
+}
+fn state_nodes(session: &mut Session, parent: &RawLedgerHeader, id: Id) -> Result<Vec<Vec<u8>>> {
+    Ok(request(
+        session,
+        2,
+        parent.sequence(),
+        Some(*parent.hash().as_bytes()),
+        &[id],
+    )?
+    .1)
+}
+fn walk_nodes(
+    parent: &RawLedgerHeader,
+    cache: &mut Nodes,
+    key: Hash,
+    mut fetch: impl FnMut(Id) -> Result<Vec<Vec<u8>>>,
+) -> Result<Vec<Vec<u8>>> {
     let mut path = Vec::new();
     let mut id = [0; 33];
     let mut hash = parent.state_root();
     while hash != [0; 32] {
         if !cache.contains_key(&hash) {
-            for node in request(
-                session,
-                2,
-                parent.sequence(),
-                Some(*parent.hash().as_bytes()),
-                &[id],
-            )?
-            .1
-            {
+            for node in fetch(id)? {
                 require(cache.len() < 8192, "state cache")?;
                 cache.insert(node_hash(2, &node)?, node);
             }
@@ -276,19 +289,28 @@ pub fn state_object(
             .map(<[u8]>::to_vec),
     )
 }
-pub fn paths(session: &mut Session, parent: &RawLedgerHeader) -> Result<Paths> {
-    // Across adjacent roots, request only changed branches. Never retain
-    // unsolicited siblings. Recheck both paths against the new header.
-    let mut cache = std::mem::take(&mut session.state_nodes);
-    let mut walk = |key| walk(session, parent, &mut cache, key);
-    let p = Paths(walk(digest(b"", b"\0N"))?, walk(digest(b"", b"\0f"))?);
-    p.compare(parent)?;
-    for node in p.0.iter().chain(&p.1) {
-        session
-            .state_nodes
-            .insert(node_hash(2, node)?, node.clone());
+impl ProofCache {
+    pub fn paths(&mut self, session: &mut Session, parent: &RawLedgerHeader) -> Result<Paths> {
+        self.resolve(parent, |id| state_nodes(session, parent, id))
     }
-    Ok(p)
+    fn resolve(
+        &mut self,
+        parent: &RawLedgerHeader,
+        mut fetch: impl FnMut(Id) -> Result<Vec<Vec<u8>>>,
+    ) -> Result<Paths> {
+        // The writer keeps only the last checked pair of paths, never the
+        // peer's unrequested siblings. Even a hit walks from the exact root.
+        let mut cache = std::mem::take(&mut self.0);
+        let mut walk = |key| walk_nodes(parent, &mut cache, key, &mut fetch);
+        let p = Paths(walk(digest(b"", b"\0N"))?, walk(digest(b"", b"\0f"))?);
+        p.compare(parent)?;
+        let mut checked = Nodes::new();
+        for node in p.0.iter().chain(&p.1) {
+            checked.insert(node_hash(2, node)?, node.clone());
+        }
+        self.0 = checked;
+        Ok(p)
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -403,4 +425,42 @@ fn public_ledger() {
     assert_eq!(ledger.rows.len(), 83);
     nodes[0][10] ^= 1;
     assert!(rows(h(), |_| Ok(nodes.clone())).is_err());
+}
+
+#[test]
+fn writer_rechecks_cached_proofs_on_a_new_route() {
+    let f: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/policy.json")).unwrap();
+    let header = |name: &str| {
+        RawLedgerHeader::try_from(support::bytes(&f[name]["header"]).as_slice()).unwrap()
+    };
+    let parent = header("parent");
+    let proof = &f["parent"]["proof"];
+    let nodes = ["negative", "amendments"]
+        .into_iter()
+        .flat_map(|name| proof[name].as_array().unwrap().iter().map(support::bytes))
+        .collect::<Vec<_>>();
+    let mut cache = ProofCache::default();
+    let mut cold = 0;
+    let first = cache
+        .resolve(&parent, |_| {
+            cold += 1;
+            Ok(nodes.clone())
+        })
+        .unwrap();
+    assert_eq!(cold, 1);
+    let second = cache
+        .resolve(&parent, |_| Err("unexpected network request".into()))
+        .unwrap();
+    assert_eq!(first.0, second.0);
+    assert_eq!(first.1, second.1);
+    assert!(
+        cache
+            .resolve(&header("divergent"), |_| Err("no changed branches".into()))
+            .is_err()
+    );
+    assert!(cache.0.is_empty());
+    cache.resolve(&parent, |_| Ok(nodes.clone())).unwrap();
+    cache.0.get_mut(&parent.state_root()).unwrap()[0] ^= 1;
+    assert!(cache.resolve(&parent, |_| Err("no repair".into())).is_err());
 }

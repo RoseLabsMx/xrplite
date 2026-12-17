@@ -285,7 +285,6 @@ fn pace_request(
 
 pub struct Session {
     connection: Option<Connection>,
-    pub state_nodes: std::collections::BTreeMap<[u8; 32], Vec<u8>>,
     pub stream: peer::Stream,
     pub deadline: Instant,
     next_request: Instant,
@@ -303,7 +302,6 @@ impl Session {
             deadline,
             next_request: Instant::now(),
             work: None,
-            state_nodes: Default::default(),
             left: 96 * 1024 * 1024,
             stats: Stats::default(),
         }

@@ -310,6 +310,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
     let wake = collect()?.subscribe_writer();
     let mut skip_peer = None;
     let mut parent_cache = None;
+    let mut proofs = acquire::ProofCache::default();
     let mut last_history = Instant::now();
     let mut inline = history::Inline::default();
     let mut last_scrub = Instant::now();
@@ -331,6 +332,8 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 last_scrub = Instant::now();
             }
             if !c.tick(at)? || st.pressure == chain::Pressure::BodiesPaused {
+                proofs = acquire::ProofCache::default();
+                parent_cache = None;
                 let isolated = c.peers.diversity() < 2;
                 drop(c);
                 drop(state);
@@ -405,6 +408,10 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 batch, history, repair, first, probe, parent, waiting, join, priority,
             )
         };
+        if join || repair.is_some() || first {
+            proofs = acquire::ProofCache::default();
+            parent_cache = None;
+        }
         let mut used = skip_peer;
         let mut timing = anchor::Attempt::new(
             batch
@@ -440,6 +447,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                                 first && i == 0,
                                 parent.as_ref(),
                                 &mut timing,
+                                &mut proofs,
                             )
                         })
                         .collect::<Result<Vec<_>>>()
@@ -499,7 +507,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 let disabled = r.attempt(None, &mut used, |session| {
                     session.work = Some(Work::Live);
                     timing.enter(anchor::Phase::Proofs);
-                    let paths = acquire::paths(session, &parent)?;
+                    let paths = proofs.paths(session, &parent)?;
                     Ok(xrplite::quorum::ParentProofs {
                         negative_unl: &acquire::refs(&paths.0),
                         amendments: &acquire::refs(&paths.1),

@@ -130,6 +130,7 @@ pub fn fetch(
     first: bool,
     local: Option<&[u8; 118]>,
     attempt: &mut Attempt,
+    cache: &mut acquire::ProofCache,
 ) -> Result<Candidate> {
     attempt.seq = n;
     attempt.enter(Phase::Header);
@@ -145,7 +146,7 @@ pub fn fetch(
     } else {
         vec![]
     };
-    let paths = acquire::paths(session, &parent)?;
+    let paths = cache.paths(session, &parent)?;
     attempt.enter(Phase::Body);
     let body = acquire::body(session, h)?;
     Ok(Candidate {
