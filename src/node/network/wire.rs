@@ -1,0 +1,415 @@
+//! Strict, bounded subset of xrpl.proto. No compression or relaying.
+use crate::*;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+};
+use xrplite::evidence::{Manifest, Validation};
+pub fn var(out: &mut Vec<u8>, mut n: u32) {
+    while n >= 128 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+pub fn number(out: &mut Vec<u8>, id: u8, n: u32) {
+    out.push(id << 3);
+    var(out, n)
+}
+pub fn bytes(out: &mut Vec<u8>, id: u8, v: &[u8]) {
+    out.push(id << 3 | 2);
+    var(out, v.len() as u32);
+    out.extend_from_slice(v)
+}
+fn take(raw: &mut &[u8]) -> Result<u64> {
+    let mut n = 0;
+    for shift in (0..=63).step_by(7) {
+        let (&b, rest) = raw.split_first().ok_or("short integer")?;
+        *raw = rest;
+        require(
+            (shift < 63 || b <= 1) && (shift == 0 || b != 0),
+            "invalid integer",
+        )?;
+        n |= u64::from(b & 127) << shift;
+        if b < 128 {
+            return Ok(n);
+        }
+    }
+    Err("overflow".into())
+}
+#[derive(Default)]
+pub struct Fields<'a> {
+    nums: [Option<u64>; 9],
+    data: [Option<&'a [u8]>; 9],
+    pub many: Vec<&'a [u8]>,
+}
+impl<'a> Fields<'a> {
+    // Digits in schema identify scalar and byte fields respectively.
+    pub fn parse(mut raw: &'a [u8], nums: &[usize], data: &[usize], repeat: usize) -> Result<Self> {
+        let mut f = Self::default();
+        while !raw.is_empty() {
+            let k = take(&mut raw)?;
+            let i = usize::try_from(k >> 3)?;
+            require((1..9).contains(&i), "unknown protobuf field")?;
+            match k & 7 {
+                0 if nums.contains(&i) => require(
+                    f.nums[i].replace(take(&mut raw)?).is_none(),
+                    "repeated scalar",
+                )?,
+                2 if data.contains(&i) || i == repeat => {
+                    let len = usize::try_from(take(&mut raw)?)?;
+                    let (v, rest) = raw.split_at_checked(len).ok_or("short field")?;
+                    raw = rest;
+                    if i == repeat {
+                        require(f.many.len() < 4096, "repetition limit")?;
+                        f.many.push(v)
+                    } else {
+                        require(f.data[i].replace(v).is_none(), "repeated bytes")?
+                    }
+                }
+                _ => return Err("unexpected wire type".into()),
+            }
+        }
+        Ok(f)
+    }
+    pub fn num(&self, i: usize) -> Result<Option<u32>> {
+        Ok(self.nums[i].map(u32::try_from).transpose()?)
+    }
+    pub fn get(&self, i: usize) -> Result<&'a [u8]> {
+        self.data[i].ok_or_else(|| "missing bytes".into())
+    }
+    pub fn has(&self, i: usize) -> bool {
+        self.data[i].is_some()
+    }
+}
+fn read_frame(r: &mut impl Read, left: &mut usize) -> Result<(u16, Vec<u8>)> {
+    let mut head = [0; 6];
+    r.read_exact(&mut head)?;
+    let n = u32::from_be_bytes(head[..4].try_into()?) as usize;
+    require(
+        (1..=8 * 1024 * 1024).contains(&n),
+        "compressed or oversized frame",
+    )?;
+    *left = left.checked_sub(n + 6).ok_or("session byte limit")?;
+    let mut v = vec![0; n];
+    r.read_exact(&mut v)?;
+    Ok((u16::from_be_bytes([head[4], head[5]]), v))
+}
+#[derive(Default)]
+pub struct Stats {
+    pub live: Option<live::Shared>,
+    frames: u32,
+    pings: u32,
+    validations: u32,
+    manifests: u32,
+    rejected_validations: u32,
+    rejected_manifests: u32,
+    list_blobs: u32,
+    pub hint: Option<u32>,
+}
+impl std::fmt::Display for Stats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Unanchored session received {} frames, {} pings, {} validation signatures, {} manifests, {} list blobs. Rejected {} validations and {} manifests",
+            self.frames,
+            self.pings,
+            self.validations,
+            self.manifests,
+            self.list_blobs,
+            self.rejected_validations,
+            self.rejected_manifests
+        )?;
+        if let Some(n) = self.hint {
+            write!(f, ". Last peer hint {n}")?;
+        }
+        Ok(())
+    }
+}
+impl Stats {
+    fn handle(&mut self, t: u16, b: &[u8]) -> Result<Option<Vec<u8>>> {
+        match t {
+            3 => {
+                let p = Fields::parse(b, &[1, 2], &[], 0)?;
+                match p.num(1)? {
+                    Some(0) => {
+                        let mut pong = vec![8, 1];
+                        if let Some(seq) = p.num(2)? {
+                            number(&mut pong, 2, seq)
+                        }
+                        self.pings += 1;
+                        return Ok(Some(pong));
+                    }
+                    Some(1) => (),
+                    _ => return Err("ping type".into()),
+                }
+            }
+            34 => {
+                let f = Fields::parse(b, &[1, 2, 3, 6, 7, 8], &[4, 5], 0)?;
+                for i in [4, 5] {
+                    if f.has(i) {
+                        require(f.get(i)?.len() == 32, "invalid status hash")?
+                    }
+                }
+                if let Some(n) = f.num(3)?
+                    && f.has(4)
+                {
+                    self.hint = Some(n)
+                }
+            }
+            41 => {
+                let f = Fields::parse(b, &[], &[1], 0)?;
+                if let Ok(v) = Validation::verify(f.get(1)?) {
+                    self.validations += 1;
+                    if v.is_full() && v.current(now()?, now()?) {
+                        self.hint = Some(v.sequence());
+                        if let Some(c) = &self.live {
+                            c.lock().map_err(|_| "live evidence lock")?.receive_vote(
+                                v,
+                                now()?,
+                                f.get(1)?,
+                            )?;
+                        }
+                    }
+                } else {
+                    self.rejected_validations += 1;
+                }
+            }
+            2 => {
+                for entry in Fields::parse(b, &[], &[], 1)?.many {
+                    let f = Fields::parse(entry, &[], &[1], 0)?;
+                    if let Ok(m) = Manifest::verify(f.get(1)?) {
+                        if let Some(c) = &self.live {
+                            c.lock()
+                                .map_err(|_| "live evidence lock")?
+                                .receive_manifest(&m, now()?, f.get(1)?)?;
+                        }
+                        self.manifests += 1
+                    } else {
+                        self.rejected_manifests += 1;
+                    }
+                }
+            }
+            56 => {
+                let f = Fields::parse(b, &[1], &[2], 3)?;
+                require(
+                    f.num(1)? == Some(2) && !f.get(2)?.is_empty(),
+                    "list version",
+                )?;
+                for entry in f.many {
+                    let blob = Fields::parse(entry, &[], &[1, 2, 3], 0)?;
+                    require(
+                        !blob.get(2)?.is_empty() && !blob.get(3)?.is_empty(),
+                        "empty list",
+                    )?;
+                    self.list_blobs += 1;
+                }
+            }
+            _ => (), // Unused types remain opaque.
+        }
+        Ok(None)
+    }
+}
+// Only socket deadlines may trigger prompt failover. A storage error during
+// validation processing can also be an io::Error and must never qualify.
+#[derive(Debug)]
+pub struct Timeout;
+impl std::fmt::Display for Timeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("peer timeout")
+    }
+}
+impl std::error::Error for Timeout {}
+pub fn transport<T>(r: Result<T>) -> Result<T> {
+    r.map_err(|e| {
+        if e.downcast_ref::<io::Error>().is_some_and(|err| {
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        }) {
+            Timeout.into()
+        } else {
+            e
+        }
+    })
+}
+
+#[derive(Default)]
+pub struct Traffic {
+    pub sessions: AtomicUsize,
+    pub received: AtomicU64,
+    pub sent: AtomicU64,
+    pub requests: AtomicU64,
+}
+struct Connection(Arc<Traffic>);
+impl Connection {
+    fn new(traffic: Arc<Traffic>) -> Self {
+        traffic.sessions.fetch_add(1, Relaxed);
+        Self(traffic)
+    }
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.sessions.fetch_sub(1, Relaxed);
+    }
+}
+pub struct Session {
+    connection: Option<Connection>,
+    pub state_nodes: std::collections::BTreeMap<[u8; 32], Vec<u8>>,
+    pub stream: peer::Stream,
+    pub deadline: Instant,
+    next_request: Instant,
+    pub history: bool,
+    left: usize,
+    pub stats: Stats,
+}
+impl Session {
+    pub fn new(mut stream: peer::Stream, seconds: u64) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(seconds);
+        stream.get_mut().1 = deadline;
+        Self {
+            stream,
+            connection: None,
+            deadline,
+            next_request: Instant::now(),
+            history: false,
+            state_nodes: Default::default(),
+            left: 96 * 1024 * 1024,
+            stats: Stats::default(),
+        }
+    }
+    pub fn monitor(&mut self, traffic: Arc<Traffic>) {
+        self.connection = Some(Connection::new(traffic));
+    }
+    // Preserve the TLS stream across bounded observation windows.
+    pub fn renew(&mut self) {
+        self.deadline = Instant::now() + Duration::from_secs(60);
+        self.stream.get_mut().1 = self.deadline;
+        self.stats = Stats {
+            live: self.stats.live.take(),
+            ..Stats::default()
+        };
+        self.left = 96 * 1024 * 1024;
+    }
+    pub fn send(&mut self, t: u16, data: &[u8]) -> Result<()> {
+        if t == 31 {
+            std::thread::sleep(self.next_request.saturating_duration_since(Instant::now()));
+            if self.history {
+                static NEXT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+                let mut next = NEXT.lock().map_err(|_| "history budget")?;
+                if let Some(t) = *next {
+                    std::thread::sleep(t.saturating_duration_since(Instant::now()));
+                }
+                *next = Some(Instant::now() + Duration::from_millis(85));
+            }
+            self.next_request = Instant::now() + Duration::from_millis(125);
+        }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&u32::try_from(data.len())?.to_be_bytes());
+        buf.extend_from_slice(&t.to_be_bytes());
+        buf.extend_from_slice(data);
+        transport(self.stream.write_all(&buf).map_err(Into::into))?;
+        if let Some(conn) = &self.connection {
+            conn.0.sent.fetch_add(buf.len() as u64, Relaxed);
+            if t == 31 {
+                conn.0.requests.fetch_add(1, Relaxed);
+            }
+        }
+        Ok(())
+    }
+    pub fn next(&mut self) -> Result<(u16, Vec<u8>)> {
+        self.next_before(self.deadline)
+    }
+    pub fn next_before(&mut self, until: Instant) -> Result<(u16, Vec<u8>)> {
+        let deadline = until.min(self.deadline);
+        if Instant::now() >= deadline {
+            return Err(Timeout.into());
+        }
+        self.stream.get_mut().1 = deadline;
+        let result = self.receive();
+        self.stream.get_mut().1 = self.deadline;
+        result
+    }
+    fn receive(&mut self) -> Result<(u16, Vec<u8>)> {
+        require(
+            self.stats.frames < 16384 && Instant::now() < self.deadline,
+            "session limit",
+        )?;
+        let (t, b) = transport(read_frame(&mut self.stream, &mut self.left))?;
+        if let Some(conn) = &self.connection {
+            conn.0.received.fetch_add((b.len() + 6) as u64, Relaxed);
+        }
+        self.stats.frames += 1;
+        if let Some(live) = &self.stats.live {
+            let source = self.stream.get_ref().0.peer_addr()?;
+            if matches!(t, 15 | 34) || self.stats.frames % 64 == 1 {
+                let mut c = live.lock().map_err(|_| "peer book")?;
+                c.peers.seen(source);
+                if t == 34 {
+                    let status = Fields::parse(&b, &[1, 2, 3, 6, 7, 8], &[4, 5], 0)?;
+                    if let (Some(first), Some(last)) = (status.num(7)?, status.num(8)?) {
+                        c.peers.range(source, first, last);
+                    }
+                }
+                if t == 15 {
+                    c.peers.advertise(source, &b)?;
+                }
+            }
+        }
+        if let Some(reply) = self.stats.handle(t, &b)? {
+            self.send(t, &reply)?
+        }
+        Ok((t, b))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn session_lifetime() {
+        let traffic = Arc::new(Traffic::default());
+        let first = Connection::new(traffic.clone());
+        let second = Connection::new(traffic.clone());
+        assert_eq!(traffic.sessions.load(Relaxed), 2);
+        drop(first);
+        assert_eq!(traffic.sessions.load(Relaxed), 1);
+        drop(second);
+        assert_eq!(traffic.sessions.load(Relaxed), 0);
+    }
+    #[test]
+    fn framing() {
+        let mut left = 12;
+        assert_eq!(
+            read_frame(&mut &[0, 0, 0, 2, 0, 3, 8, 0][..], &mut left).unwrap(),
+            (3, vec![8, 0])
+        );
+        for data in [[0, 0, 0, 1, 0, 3], [128, 0, 0, 1, 0, 3], [0; 6]] {
+            assert!(read_frame(&mut &data[..], &mut left).is_err())
+        }
+    }
+    #[test]
+    fn observations() {
+        let mut s = Stats::default();
+        assert_eq!(
+            s.handle(3, &[8, 0, 16, 128, 1]).unwrap().unwrap(),
+            [8, 1, 16, 128, 1]
+        );
+        for bad in [&[8, 1, 8, 0][..], &[8, 128, 0], &[16, 0], &[8, 2]] {
+            assert!(s.handle(3, bad).is_err())
+        }
+        let mut b = Vec::new();
+        bytes(
+            &mut b,
+            1,
+            include_bytes!("../../../tests/fixtures/109037289.val"),
+        );
+        s.handle(41, &b).unwrap();
+        b[8] ^= 1;
+        s.handle(41, &b).unwrap();
+        assert_eq!(
+            (s.validations, s.rejected_validations, s.rejected_manifests),
+            (1, 1, 0)
+        );
+    }
+}

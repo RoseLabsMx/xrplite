@@ -1,0 +1,42 @@
+# Configuration
+
+Start from [local.cfg](../deploy/local.cfg) or [xrplite.cfg](../deploy/xrplite.cfg). Each section uses a bracketed name on its own line. Place values on separate lines. The node and listener sections use `key=value`. Use `#` for comments. There is no environment expansion or general xrpld configuration import. Unknown settings, duplicate sections and obsolete service modes fail validation.
+
+Run `xrplite check --config FILE` after editing. This parses the settings and checks path constraints without dialing peers, binding ports or initializing a store.
+
+## Sections
+
+| Section | Accepted values |
+|---|---|
+| `network_id` | Required. `main` or `mainnet`. |
+| `database_path` | Defaults to `db` relative to the configuration directory. Use a private, writable location. |
+| `guard_path` | Defaults to `guard` under the database. An external guard must not overlap the database. Use separate protection where possible. |
+| `ips` | 1–16 public IPv4 addresses with a nonzero port, or `r.ripple.com:51235`. Private and loopback peers are rejected. |
+| `peers_max` | 2–50 outbound slots. Default 50. Account proofs reserve one slot and require at least three. The `outbound` node option is an alternative spelling. |
+| `ledger_history` | Count floor, 1–1,000,000. Default 360,000. Both history floors must be met. |
+| `fallback` | Up to two optional HTTPS or WSS root URLs. No query, fragment or user info. |
+| `server` | Up to four listener section names beginning with `port_`. Each needs a distinct address, nonzero `port` and `protocol=http` or `protocol=ws`. `ip` defaults to `127.0.0.1`. See [proxy restrictions](rpc-api.md#proxy-restrictions). |
+
+Paths must not contain parent traversal or symlink components. Keep the node, guard and configuration directories under your control.
+
+## Node options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `clients` | 4 | 1–16 shared HTTP and WebSocket connections |
+| `log` | warn | fatal, error, warn, info, debug or trace |
+| `report_seconds` | 30 | Periodic status interval, 5–3600 seconds |
+| `prometheus` | false | Enable `GET /metrics` on HTTP listeners |
+| `account_proofs` | false | Enable verified AccountRoot requests when a peer supplies proofs |
+| `max_age` | 30 | Latest-tip age limit, 1–120 seconds, inclusive |
+| `refresh_seconds` | 300 | Publisher refresh, 60–3600 seconds, at most `list_max_age` |
+| `list_max_age` | 900 | Maximum refresh age, 60–3600 seconds |
+| `retain_days` | 15 | History time floor, 1–3650 days |
+| `bootstrap_rounds` | 2 | Consecutive supported rounds for anchoring, 2–10 |
+| `quorum_floor` | 21 | Minimum eligible master votes, 21–2048. A floor above available votes prevents progress. |
+
+## Publishers
+
+Omit list sections to use the two ordered [pinned keys](../src/node/policy.rs) and `https://vl.ripple.com/` and `https://unl.xrplf.org/`. To override sites, supply both `[validator_list_keys]` and `[validator_list_sites]` in matching order with the exact pinned keys, either inline or in a file named by `[validators_file]`. Put `[validator_list_threshold]` in the same location if used. Values 0 and 1 select the supported membership threshold of one. Both sites must still refresh.
+
+The [storage policy](storage.md) binds the publisher keys, both retention floors, list freshness, vote floor and bootstrap rounds at initialization.

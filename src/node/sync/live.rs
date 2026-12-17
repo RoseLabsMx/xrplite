@@ -1,0 +1,423 @@
+//! In-memory, locally observed evidence. No completeness guarantee.
+use crate::*;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+use xrplite::{
+    LedgerHash,
+    evidence::{Error, History, Manifest, PublicKey, Validation},
+    quorum::required_votes,
+};
+pub type Shared = Arc<Mutex<Collector>>;
+struct Round {
+    by_master: BTreeMap<PublicKey, (Validation, u32)>,
+    announced: bool,
+}
+pub struct Collector {
+    pub history: History,
+    rounds: BTreeMap<u32, Round>,
+    pub peers: peer::Book,
+    pub traffic: Arc<wire::Traffic>,
+    pub journal: Option<journal::Journal>,
+    manifests: BTreeMap<PublicKey, Manifest>,
+    lists: [Option<[u8; 32]>; 2],
+    pub freshness: u32,
+    pub last_refresh: Option<u32>,
+    clock: Option<(Instant, u32)>,
+    pub last_event: u32,
+    pub blocked: bool,
+    excluded: std::collections::BTreeSet<PublicKey>,
+    conflicts: BTreeMap<u32, std::collections::BTreeSet<PublicKey>>,
+    pub refreshed: bool,
+    threshold: usize,
+    floor: usize,
+    pub(crate) log: log::Log,
+}
+impl Collector {
+    pub fn new(history: History, threshold: usize, floor: usize, log: log::Log) -> Self {
+        Self {
+            history,
+            rounds: BTreeMap::new(),
+            peers: Default::default(),
+            traffic: Default::default(),
+            journal: None,
+            manifests: Default::default(),
+            lists: [None, None],
+            freshness: 900,
+            last_refresh: None,
+            clock: None,
+            last_event: 0,
+            blocked: false,
+            excluded: Default::default(),
+            conflicts: Default::default(),
+            refreshed: false,
+            threshold,
+            floor,
+            log,
+        }
+    }
+    pub fn quarantine(&mut self) {
+        if !self.blocked {
+            self.log.event(
+                log::Level::Error,
+                "Validations",
+                format_args!("Local evidence quarantined"),
+            );
+        }
+        self.blocked = true;
+    }
+    pub fn record(&mut self, tag: u8, at: u32, raw: &[u8]) -> Result<()> {
+        require(at >= self.last_event, "clock regression")?;
+        if let Some(j) = &mut self.journal {
+            let mut event = vec![tag];
+            event.extend(at.to_be_bytes());
+            event.extend(raw);
+            if let Err(e) = j.append(&event) {
+                self.quarantine();
+                return Err(e);
+            }
+        }
+        self.last_event = at;
+        Ok(())
+    }
+    pub fn receive_manifest(&mut self, m: &Manifest, at: u32, raw: &[u8]) -> Result<()> {
+        if self.manifests.get(&m.master()) == Some(m) {
+            return Ok(());
+        }
+        let mut h = self.history.clone();
+        match h.apply_manifest(m, at) {
+            Err(Error::Untrusted | Error::Stale | Error::Revoked) => return Ok(()),
+            _ => self.record(1, at, raw)?,
+        }
+        self.manifest(m, at);
+        if !self.blocked {
+            self.manifests.insert(m.master(), m.clone());
+        }
+        Ok(())
+    }
+    pub fn receive_vote(&mut self, v: Validation, seen: u32, raw: &[u8]) -> Result<()> {
+        if let Ok(master) = self.history.resolve(&v, seen, seen) {
+            if self
+                .rounds
+                .get(&v.sequence())
+                .and_then(|r| r.by_master.get(&master))
+                .is_some_and(|(old, _)| old.ledger_hash() == v.ledger_hash())
+                || self
+                    .conflicts
+                    .get(&v.sequence())
+                    .is_some_and(|s| s.contains(&master))
+            {
+                return Ok(());
+            }
+            self.record(2, seen, raw)?;
+            self.vote(v, seen);
+        }
+        Ok(())
+    }
+    pub fn list(&mut self, i: usize, at: u32, raw: &[u8]) -> Result<()> {
+        let pin = policy::PINS.get(i).ok_or("publisher index")?.parse()?;
+        let lists = xrplite::evidence::SignedList::verify(raw, pin)?;
+        let active = lists
+            .iter()
+            .rev()
+            .find(|l| l.effective() <= at)
+            .ok_or("no active list")?;
+        let digest = sha2::Sha256::new()
+            .chain_update(active.sequence().to_be_bytes())
+            .chain_update(raw)
+            .finalize()
+            .into();
+        if self.lists[i] != Some(digest) {
+            self.record(3 + i as u8, at, raw)?;
+            match self.history.apply(active, at) {
+                Ok(()) => self.lists[i] = Some(digest),
+                Err(Error::Stale | Error::Expired) => {
+                    // Replay terminal revocations carried by rejected signed
+                    // lists. Require a new refresh before making decisions.
+                    self.refreshed = false;
+                    require(self.journal.is_none(), "stale publisher update")?;
+                }
+                Err(e) => {
+                    self.quarantine();
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn refreshed_at(&mut self, at: u32) -> Result<()> {
+        self.record(5, at, &[])?;
+        self.last_refresh = Some(at);
+        self.refreshed = true;
+        Ok(())
+    }
+    pub fn healthy(&self, at: u32) -> bool {
+        !self.blocked
+            && self.refreshed
+            && self
+                .last_refresh
+                .and_then(|t| at.checked_sub(t))
+                .is_some_and(|d| d <= self.freshness)
+            && self
+                .history
+                .current_signers(at.saturating_add(2), self.threshold)
+                .is_ok()
+    }
+    pub fn tick(&mut self, at: u32) -> Result<bool> {
+        let t = Instant::now();
+        if self.clock.is_some_and(|(prev, wall)| {
+            let elapsed = t.duration_since(prev).as_secs();
+            elapsed > 20
+                || wall
+                    .checked_add(elapsed as u32)
+                    .is_none_or(|expected| expected.abs_diff(at) > 2)
+        }) || at < self.last_event
+        {
+            self.refreshed = false;
+            self.clock = None;
+            self.record(6, at.max(self.last_event), &[])?;
+            return Ok(false);
+        }
+        if self
+            .clock
+            .is_none_or(|(prev, _)| t.duration_since(prev).as_secs() >= 10)
+        {
+            self.clock = Some((t, at));
+        }
+        Ok(self.healthy(at) && self.peers.diversity() >= 2)
+    }
+    pub fn manifest(&mut self, m: &Manifest, at: u32) {
+        match self.history.apply_manifest(m, at) {
+            Ok(()) | Err(Error::Untrusted | Error::Stale | Error::Revoked) => (),
+            _ => self.quarantine(),
+        }
+    }
+    pub fn vote(&mut self, v: Validation, seen: u32) {
+        if self.blocked || v.signing_time() > seen || !v.current(seen, seen) {
+            return;
+        }
+        let Ok(master) = self.history.resolve(&v, seen, seen) else {
+            return;
+        };
+        let seq = v.sequence();
+        self.rounds
+            .retain(|_, r| r.by_master.values().any(|(v, _)| v.current(seen, seen)));
+        self.conflicts.retain(|n, _| self.rounds.contains_key(n));
+        if self.rounds.len() >= 128 && !self.rounds.contains_key(&seq) {
+            return self.quarantine();
+        }
+        let r = self.rounds.entry(seq).or_insert_with(|| Round {
+            by_master: BTreeMap::new(),
+            announced: false,
+        });
+        if let Some((prior, _)) = r.by_master.get(&master) {
+            if prior.ledger_hash() != v.ledger_hash() {
+                self.excluded.insert(master);
+                let count = self.conflicts.entry(seq).or_default();
+                count.insert(master);
+                self.log.event(
+                    log::Level::Warn,
+                    "Validations",
+                    format_args!("Quarantined equivocating master at {seq}"),
+                );
+                // At least 2q - n masters would have to equivocate for two
+                // quorums. Halt even before both full certificates arrive.
+                let n = self
+                    .history
+                    .current_signers(seen, self.threshold)
+                    .map_or(0, |s| s.len());
+                let min = self.floor.max(required_votes(n, 0).unwrap_or(n));
+                if count.len() >= min.saturating_mul(2).saturating_sub(n).max(1)
+                    || self.excluded.len() > 2048
+                {
+                    self.quarantine();
+                }
+            }
+            return;
+        }
+        let hash = v.ledger_hash();
+        r.by_master.insert(master, (v, seen));
+        if !r.announced
+            && let Some((count, required)) = self.support(seq, hash, seen)
+        {
+            self.log.event(
+                log::Level::Debug,
+                "Validations",
+                format_args!(
+                    "Ledger {seq} has {count} votes, {required} required. Parent checks pending"
+                ),
+            );
+            if let Some(round) = self.rounds.get_mut(&seq) {
+                round.announced = true;
+            }
+        }
+    }
+    // Scheduling only. Recheck current eligibility instead of using stale
+    // announcements or trusting a peer's advertised sequence.
+    pub fn waiting(&self, after: u32, at: u32) -> usize {
+        self.rounds
+            .iter()
+            .filter(|(n, round)| {
+                if **n <= after || round.by_master.len() < self.floor {
+                    return false;
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                round.by_master.values().any(|(v, _)| {
+                    let hash = v.ledger_hash();
+                    seen.insert(*hash.as_bytes()) && self.support(**n, hash, at).is_some()
+                })
+            })
+            .count()
+    }
+    // Select only signed, current rounds. Every header, parent and tally is
+    // checked again at commit, including any changes during network I/O.
+    pub fn select(&self, after: u32, rounds: usize, at: u32) -> Option<Vec<(u32, LedgerHash)>> {
+        for &end in self.rounds.keys().rev() {
+            let Some(start) = end.checked_sub(u32::try_from(rounds.checked_sub(1)?).ok()?) else {
+                continue;
+            };
+            if start <= after {
+                break;
+            }
+            let batch: Option<Vec<_>> = (start..=end)
+                .map(|seq| {
+                    let r = self.rounds.get(&seq)?;
+                    let hash = r
+                        .by_master
+                        .values()
+                        .map(|(v, _)| v.ledger_hash())
+                        .find(|h| self.support(seq, *h, at).is_some())?;
+                    Some((seq, hash))
+                })
+                .collect();
+            if batch.is_some() {
+                return batch;
+            }
+        }
+        None
+    }
+    pub fn successor(
+        &self,
+        after: u32,
+        at: u32,
+        disabled: Option<&std::collections::BTreeSet<PublicKey>>,
+    ) -> Option<Vec<(u32, LedgerHash)>> {
+        let n = after.checked_add(1)?;
+        let round = self.rounds.get(&n)?;
+        let hash = round
+            .by_master
+            .values()
+            .map(|(v, _)| v.ledger_hash())
+            .find(|h| self.tally(n, *h, at, disabled).is_some())?;
+        Some(vec![(n, hash)])
+    }
+    fn support(&self, seq: u32, hash: LedgerHash, at: u32) -> Option<(usize, usize)> {
+        self.enabled(seq, hash, at, &Default::default())
+    }
+    pub fn enabled(
+        &self,
+        seq: u32,
+        hash: LedgerHash,
+        at: u32,
+        disabled: &std::collections::BTreeSet<PublicKey>,
+    ) -> Option<(usize, usize)> {
+        self.tally(seq, hash, at, Some(disabled))
+    }
+    // None authorizes fetching the parent proofs only.
+    fn tally(
+        &self,
+        seq: u32,
+        hash: LedgerHash,
+        at: u32,
+        disabled: Option<&std::collections::BTreeSet<PublicKey>>,
+    ) -> Option<(usize, usize)> {
+        if self.blocked || !self.refreshed {
+            return None;
+        }
+        let r = self.rounds.get(&seq)?;
+        let roster = self.history.current_signers(at, self.threshold).ok()?;
+        let required = required_votes(
+            roster.len(),
+            roster
+                .values()
+                .filter(|(m, _)| disabled.is_some_and(|d| !d.contains(m)))
+                .count(),
+        )
+        .ok()?
+        .max(self.floor);
+        let n = r
+            .by_master
+            .iter()
+            .filter(|(master, (v, seen))| {
+                !self.excluded.contains(*master)
+                    && disabled.is_none_or(|d| !d.contains(*master))
+                    && v.ledger_hash() == hash
+                    && *seen <= at
+                    && v.current(at, *seen)
+                    && roster.get(&v.signer()).is_some_and(|(m, since)| {
+                        m == *master && *since <= v.signing_time().min(*seen)
+                    })
+            })
+            .count();
+        (n >= required).then_some((n, required))
+    }
+}
+#[test]
+fn live_support_expires_and_deduplicates() {
+    use crate::support::*;
+    use xrplite::evidence::SignedList;
+    let f = fixture();
+    let pins = [f["publisher"].as_str().unwrap().parse().unwrap()];
+    let mut h = History::new(&pins, 800, 1300).unwrap();
+    h.apply(
+        &SignedList::verify(&serde_json::to_vec(&f["listing"]).unwrap(), pins[0]).unwrap()[0],
+        900,
+    )
+    .unwrap();
+    let mut c = Collector::new(
+        h,
+        1,
+        1,
+        log::Log {
+            level: log::Level::Warn,
+        },
+    );
+    let vote = || Validation::verify(&bytes(&f["headers"][0]["vote"])).unwrap();
+    let hash = vote().ledger_hash();
+    assert!(c.support(42, hash, 992).is_none());
+    c.refreshed = true;
+    c.vote(vote(), 992);
+    c.vote(vote(), 993);
+    assert_eq!(c.support(42, hash, 993), Some((1, 1)));
+    assert_eq!(c.waiting(41, 993), 1);
+    assert_eq!(c.waiting(42, 993), 0);
+    assert_eq!(c.waiting(41, 1200), 0);
+    c.refreshed = false;
+    assert_eq!(c.waiting(41, 993), 0);
+    c.refreshed = true;
+    assert!(c.successor(41, 993, None).is_some());
+    let disabled = c.rounds[&42].by_master.keys().copied().collect();
+    assert!(c.successor(41, 993, Some(&disabled)).is_none());
+    assert!(c.select(0, 2, 993).is_none());
+    assert_eq!(c.select(41, 1, 993), Some(vec![(42, hash)]));
+    c.refreshed = false;
+    assert!(c.support(42, hash, 993).is_none());
+    c.refreshed = true;
+    let master = c.history.resolve(&vote(), 993, 992).unwrap();
+    c.excluded.insert(master);
+    assert!(c.support(42, hash, 993).is_none());
+    c.excluded.clear();
+    c.refreshed_at(993).unwrap();
+    c.freshness = 5;
+    assert!(c.healthy(995));
+    assert!(!c.healthy(999));
+    c.clock = Some((Instant::now(), 980));
+    assert!(!c.tick(994).unwrap());
+    assert!(!c.refreshed);
+    c.refreshed = true;
+    c.floor = 2;
+    assert_eq!(c.support(42, hash, 993), None);
+    c.floor = 1;
+    assert_eq!(c.support(42, hash, 1200), None);
+}

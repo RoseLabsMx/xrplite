@@ -1,0 +1,403 @@
+//! Node references are hints. Drive traversal exclusively by content hashes.
+use crate::*;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use wire::{Fields, Session, bytes, number};
+use xrplite::{
+    RawLedgerHeader, TransactionLeaf,
+    quorum::{ParentProofs, expand_inner},
+};
+type Hash = [u8; 32];
+type Id = [u8; 33];
+type Nodes = BTreeMap<Hash, Vec<u8>>;
+pub struct Ledger {
+    pub header: RawLedgerHeader,
+    pub rows: Vec<(Vec<u8>, Vec<u8>)>,
+}
+impl Ledger {
+    pub fn pairs(&self) -> Vec<(&[u8], &[u8])> {
+        self.rows
+            .iter()
+            .map(|(a, b)| (a.as_slice(), b.as_slice()))
+            .collect()
+    }
+}
+fn digest(prefix: &[u8], b: &[u8]) -> Hash {
+    let mut h = Sha512::new();
+    h.update(prefix);
+    h.update(b);
+    let mut hash = [0; 32];
+    hash.copy_from_slice(&h.finalize()[..32]);
+    hash
+}
+fn node_hash(kind: u32, node: &[u8]) -> Result<Hash> {
+    let (&tag, data) = node.split_last().ok_or("empty tree node")?;
+    match tag {
+        2 | 3 => Ok(digest(b"MIN\0", &expand_inner(tag, data)?)),
+        1 if kind == 2 && (44..=65568).contains(&data.len()) => Ok(digest(b"MLN\0", data)),
+        4 if kind == 1 && data.len() > 32 => Ok(digest(b"SND\0", data)),
+        _ => Err("unexpected SHAMap node".into()),
+    }
+}
+fn request(
+    session: &mut Session,
+    kind: u32,
+    seq: u32,
+    hash: Option<Hash>,
+    ids: &[Id],
+) -> Result<(Hash, Vec<Vec<u8>>)> {
+    require(seq > 0, "invalid sequence")?;
+    let mut query = Vec::new();
+    number(&mut query, 1, kind);
+    if let Some(h) = hash {
+        bytes(&mut query, 3, &h)
+    }
+    number(&mut query, 4, seq);
+    for id in ids {
+        bytes(&mut query, 5, id)
+    }
+    if kind != 0 {
+        number(&mut query, 8, if kind == 1 { 3 } else { 0 })
+    }
+    session.send(31, &query)?;
+    reply(seq, kind, hash, |until| session.next_before(until))
+}
+fn reply(
+    seq: u32,
+    kind: u32,
+    hash: Option<Hash>,
+    mut read: impl FnMut(Instant) -> Result<(u16, Vec<u8>)>,
+) -> Result<(Hash, Vec<Vec<u8>>)> {
+    // Pings and unrelated validation frames must never extend this request.
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (t, b) = read(until)?;
+        if t != 32 {
+            continue;
+        }
+        let f = Fields::parse(&b, &[2, 3, 5, 6], &[1], 4)?;
+        require(
+            f.num(6)?.is_none()
+                && f.num(5)?.is_none()
+                && f.num(2)? == Some(seq)
+                && f.num(3)? == Some(kind),
+            "unexpected ledger reply",
+        )?;
+        let got: Hash = f.get(1)?.try_into()?;
+        require(
+            hash.is_none_or(|h| got == h) && !f.many.is_empty(),
+            "missing or wrong ledger",
+        )?;
+        let mut nodes = Vec::new();
+        for n in f.many {
+            let m = Fields::parse(n, &[4], &[1, 2, 3], 0)?;
+            require(!(m.has(3) && m.num(4)?.is_some()), "ambiguous node hint")?;
+            nodes.push(m.get(1)?.to_vec())
+        }
+        return Ok((got, nodes));
+    }
+}
+pub fn header(session: &mut Session, seq: u32) -> Result<RawLedgerHeader> {
+    let (got, nodes) = request(session, 0, seq, None, &[])?;
+    let h = RawLedgerHeader::try_from(nodes[0].as_slice())?;
+    require(
+        h.sequence() == seq && h.hash().as_bytes() == &got,
+        "header mismatch",
+    )?;
+    Ok(h)
+}
+fn child(mut id: Id, slot: usize) -> Result<Id> {
+    let depth = id[32] as usize;
+    require(depth < 64 && slot < 16, "invalid depth")?;
+    id[depth / 2] |= (slot as u8) << if depth.is_multiple_of(2) { 4 } else { 0 };
+    id[32] += 1;
+    Ok(id)
+}
+fn vl<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let (&first, rest) = data.split_first().ok_or("missing VL")?;
+    *data = rest;
+    let n = match first as usize {
+        1..=192 => first as usize,
+        193..=240 => {
+            let (&lo, r) = data.split_first().ok_or("short VL")?;
+            *data = r;
+            193 + 256 * (first as usize - 193) + lo as usize
+        }
+        241..=254 => {
+            let (lo, r) = data.split_at_checked(2).ok_or("short VL")?;
+            *data = r;
+            12481 + 65536 * (first as usize - 241) + u16::from_be_bytes(lo.try_into()?) as usize
+        }
+        _ => return Err("invalid VL".into()),
+    };
+    let (v, r) = data.split_at_checked(n).ok_or("short VL payload")?;
+    *data = r;
+    Ok(v)
+}
+fn rows(
+    header: RawLedgerHeader,
+    mut fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>,
+) -> Result<Ledger> {
+    let root = *header.transaction_root().as_bytes();
+    let mut ledger = Ledger {
+        header,
+        rows: Vec::new(),
+    };
+    let mut todo = VecDeque::new();
+    if root != [0; 32] {
+        todo.push_back(([0; 33], root))
+    }
+    let mut cache = Nodes::new();
+    let mut seen = BTreeSet::new();
+    let mut rounds = 0;
+    while let Some(&(id, hash)) = todo.front() {
+        require(
+            seen.len() < 131072 && seen.insert(hash),
+            "too many or repeated nodes",
+        )?;
+        if !cache.contains_key(&hash) {
+            rounds += 1;
+            require(rounds <= 128, "transaction round limit")?;
+            let ids: Vec<_> = todo
+                .iter()
+                .filter(|(_, h)| !cache.contains_key(h))
+                .take(64)
+                .map(|(id, _)| *id)
+                .collect();
+            for node in fetch(&ids)? {
+                require(cache.len() < 131072, "node limit")?;
+                cache.insert(node_hash(1, &node)?, node);
+            }
+        }
+        let node = cache.remove(&hash).ok_or("missing transaction branch")?;
+        todo.pop_front();
+        let (&tag, mut data) = node.split_last().ok_or("empty node")?;
+        if tag == 4 {
+            let tx = vl(&mut data)?;
+            let meta = vl(&mut data)?;
+            let leaf = TransactionLeaf::new(tx, meta)?;
+            require(
+                ledger.rows.len() < 65536 && data == leaf.id().as_bytes() && leaf.hash() == &hash,
+                "bad transaction leaf",
+            )?;
+            ledger.rows.push((tx.to_vec(), meta.to_vec()))
+        } else {
+            for (slot, h) in expand_inner(tag, data)?
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                if *h != [0; 32] {
+                    require(todo.len() < 131072, "queue limit")?;
+                    todo.push_back((child(id, slot)?, *h))
+                }
+            }
+        }
+    }
+    ledger.header.check_transactions(&ledger.pairs())?;
+    Ok(ledger)
+}
+pub fn ledger(session: &mut Session, seq: u32) -> Result<Ledger> {
+    let h = header(session, seq)?;
+    body(session, h)
+}
+pub fn body(session: &mut Session, h: RawLedgerHeader) -> Result<Ledger> {
+    let seq = h.sequence();
+    let hash = *h.hash().as_bytes();
+    rows(h, |ids| Ok(request(session, 1, seq, Some(hash), ids)?.1))
+}
+pub struct Paths(pub Vec<Vec<u8>>, pub Vec<Vec<u8>>);
+pub fn refs(nodes: &[Vec<u8>]) -> Vec<&[u8]> {
+    nodes.iter().map(Vec::as_slice).collect()
+}
+impl Paths {
+    pub fn compare(&self, h: &RawLedgerHeader) -> Result<xrplite::quorum::UnanchoredPresence> {
+        Ok(ParentProofs {
+            negative_unl: &refs(&self.0),
+            amendments: &refs(&self.1),
+        }
+        .compare(h)?)
+    }
+}
+pub fn walk(
+    session: &mut Session,
+    parent: &RawLedgerHeader,
+    cache: &mut Nodes,
+    key: Hash,
+) -> Result<Vec<Vec<u8>>> {
+    let mut path = Vec::new();
+    let mut id = [0; 33];
+    let mut hash = parent.state_root();
+    while hash != [0; 32] {
+        if !cache.contains_key(&hash) {
+            for node in request(
+                session,
+                2,
+                parent.sequence(),
+                Some(*parent.hash().as_bytes()),
+                &[id],
+            )?
+            .1
+            {
+                require(cache.len() < 8192, "state cache")?;
+                cache.insert(node_hash(2, &node)?, node);
+            }
+        }
+        let node = cache.get(&hash).ok_or("missing state path")?;
+        path.push(node.clone());
+        let (&tag, data) = node.split_last().ok_or("empty node")?;
+        if tag == 1 {
+            break;
+        }
+        let d = id[32] as usize;
+        require(d < 64, "state depth")?;
+        let slot = usize::from(if d.is_multiple_of(2) {
+            key[d / 2] >> 4
+        } else {
+            key[d / 2] & 15
+        });
+        hash = expand_inner(tag, data)?.as_chunks::<32>().0[slot];
+        id = child(id, slot)?;
+    }
+    path.reverse();
+    Ok(path)
+}
+pub fn state_object(
+    session: &mut Session,
+    parent: &RawLedgerHeader,
+    key: Hash,
+) -> Result<Option<Vec<u8>>> {
+    let path = walk(session, parent, &mut Nodes::new(), key)?;
+    Ok(
+        xrplite::quorum::compare_state_path(parent.state_root(), &key, &refs(&path))?
+            .map(<[u8]>::to_vec),
+    )
+}
+pub fn paths(session: &mut Session, parent: &RawLedgerHeader) -> Result<Paths> {
+    // Across adjacent roots, request only changed branches. Never retain
+    // unsolicited siblings. Recheck both paths against the new header.
+    let mut cache = std::mem::take(&mut session.state_nodes);
+    let mut walk = |key| walk(session, parent, &mut cache, key);
+    let p = Paths(walk(digest(b"", b"\0N"))?, walk(digest(b"", b"\0f"))?);
+    p.compare(parent)?;
+    for node in p.0.iter().chain(&p.1) {
+        session
+            .state_nodes
+            .insert(node_hash(2, node)?, node.clone());
+    }
+    Ok(p)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unrelated_frames_cannot_extend_a_request() {
+        let mut first = None;
+        let mut frames = 0;
+        let r = reply(109048652, 0, None, |until| {
+            assert_eq!(*first.get_or_insert(until), until);
+            frames += 1;
+            if frames < 4 {
+                return Ok((41, vec![]));
+            }
+            Err(io::Error::from(io::ErrorKind::TimedOut).into())
+        });
+        assert!(r.is_err());
+        assert_eq!(frames, 4);
+    }
+    #[test]
+    fn bad_tree() {
+        let h = || {
+            RawLedgerHeader::try_from(&include_bytes!("../../../tests/fixtures/109037289.bin")[..])
+                .unwrap()
+        };
+        assert!(rows(h(), |_| Ok(vec![])).is_err());
+        assert!(rows(h(), |_| Ok(vec![vec![0; 513]])).is_err());
+        assert!(vl(&mut &[255][..]).is_err());
+        assert!(child([64; 33], 0).is_err());
+    }
+}
+#[cfg(test)]
+#[test]
+fn public_ledger() {
+    use crate::input::decode;
+    use serde_json::json;
+    let mut lines = include_str!("../../../tests/fixtures/109037289.txt").lines();
+    let mut first = lines.next().unwrap().split_whitespace();
+    let raw = first.next().unwrap();
+    let hash = first.next().unwrap();
+    let tx: Vec<_> = lines
+        .map(|l| {
+            let mut f = l.split_whitespace();
+            json!({"tx_blob":f.next(),"meta_blob":f.next(),"hash":f.next()})
+        })
+        .collect();
+    let fixture = json!({"result":{"status":"success","ledger_index":109037289,"ledger_hash":hash,"ledger":{"closed":true,"ledger_data":raw,"transactions":tx}}});
+    let paired = xrplite::ingest::compare_body(fixture.to_string().as_bytes(), 109037289).unwrap();
+    assert_eq!(paired.rows.len(), 83);
+    let mut nodes = Vec::new();
+    fn tree(depth: usize, items: &[(&str, Vec<u8>)], nodes: &mut Vec<Vec<u8>>) -> Hash {
+        let node = if items.len() == 1 {
+            items[0].1.clone()
+        } else {
+            let mut full = vec![0; 512];
+            let mut sparse = Vec::new();
+            for slot in 0..16 {
+                let group: Vec<_> = items
+                    .iter()
+                    .filter(|(k, _)| {
+                        u8::from_str_radix(&k[depth..depth + 1], 16).unwrap() == slot as u8
+                    })
+                    .cloned()
+                    .collect();
+                if !group.is_empty() {
+                    let h = tree(depth + 1, &group, nodes);
+                    full[slot * 32..slot * 32 + 32].copy_from_slice(&h);
+                    sparse.extend(h);
+                    sparse.push(slot as u8)
+                }
+            }
+            if sparse.len() < 396 {
+                sparse.push(3);
+                sparse
+            } else {
+                full.push(2);
+                full
+            }
+        };
+        let h = node_hash(1, &node).unwrap();
+        nodes.push(node);
+        h
+    }
+    let mut items = Vec::new();
+    for t in &tx {
+        let mut leaf = Vec::new();
+        for field in ["tx_blob", "meta_blob"] {
+            let b = decode(t[field].as_str().unwrap()).unwrap();
+            let n = b.len();
+            if n <= 192 {
+                leaf.push(n as u8)
+            } else if n <= 12480 {
+                leaf.extend([193 + ((n - 193) >> 8) as u8, (n - 193) as u8])
+            } else {
+                leaf.extend([
+                    241 + ((n - 12481) >> 16) as u8,
+                    ((n - 12481) >> 8) as u8,
+                    (n - 12481) as u8,
+                ])
+            }
+            leaf.extend(b)
+        }
+        let id = t["hash"].as_str().unwrap();
+        leaf.extend(decode(id).unwrap());
+        leaf.push(4);
+        items.push((id, leaf))
+    }
+    tree(0, &items, &mut nodes);
+    let h = || RawLedgerHeader::try_from(decode(raw).unwrap().as_slice()).unwrap();
+    let ledger = rows(h(), |_| Ok(nodes.clone())).unwrap();
+    assert_eq!(ledger.header.hash().to_string(), hash);
+    assert_eq!(ledger.rows.len(), 83);
+    nodes[0][10] ^= 1;
+    assert!(rows(h(), |_| Ok(nodes.clone())).is_err());
+}

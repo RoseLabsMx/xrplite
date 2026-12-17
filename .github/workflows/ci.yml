@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '27 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Select Homebrew OpenSSL and Python
+        if: runner.os == 'macOS'
+        run: |
+          brew install openssl@3 python@3.13
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix python@3.13)/libexec/bin" >> "$GITHUB_PATH"
+      - name: Fetch dependencies
+        run: |
+          cargo fetch --locked
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r tools/requirements.txt
+      - name: Check Rust and the local configuration
+        run: |
+          cargo fmt --check
+          cargo clippy --offline --locked --all-targets -- -D warnings
+          cargo test --offline --locked --release
+          cargo test --offline --locked --release --bin xrplite retention_index_window -- --ignored
+          cargo build --offline --locked --release
+          target/release/xrplite check --config deploy/local.cfg
+      - name: Check fixtures and tools
+        run: |
+          (cd tests/fixtures && shasum -a 256 -c SHA256SUMS)
+          .venv/bin/python -B tools/check_signatures.py
+          .venv/bin/python -B -m unittest discover -s tools
+
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: cargo install cargo-audit --locked --version 0.23.0
+      - run: cargo audit --deny warnings
+
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: docker compose -f deploy/compose.yaml config --quiet
+      - run: docker build -t xrplite:ci .
+      - run: docker run --rm --network none xrplite:ci version
+      - run: docker run --rm --network none xrplite:ci check --config /etc/xrplite/xrplite.cfg

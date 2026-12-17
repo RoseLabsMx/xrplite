@@ -1,0 +1,738 @@
+//! One writer. Network and sleep never hold the store lock.
+use crate::*;
+use log::{
+    Level::{Info, Warn},
+    Log,
+};
+use secp256k1::SecretKey;
+use std::sync::{
+    Arc, Mutex, MutexGuard,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub struct State {
+    pub metrics: bool,
+    pub accounts: Option<account::Shared>,
+    pub native: Option<chain::Chain>,
+    pub authority: Option<live::Shared>,
+    pub network: u32,
+    pub hint: Option<u32>,
+    pub max_age: u32,
+}
+pub type Shared = Arc<Mutex<State>>;
+pub fn lock(s: &Shared) -> Result<MutexGuard<'_, State>> {
+    s.lock().map_err(|_| "store thread failed".into())
+}
+pub struct Routes {
+    pub live: live::Shared,
+    pub log: Log,
+    pub network: u32,
+    pub peers: Vec<SocketAddr>,
+    pub fallback: Vec<String>,
+    pub key: SecretKey,
+    pub cursor: usize,
+    pub session: Option<wire::Session>,
+}
+impl Routes {
+    pub fn peer<T>(&mut self, op: impl FnOnce(&mut wire::Session) -> Result<T>) -> Result<T> {
+        self.peer_for(None, op)
+    }
+    fn peer_for<T>(
+        &mut self,
+        seq: Option<u32>,
+        op: impl FnOnce(&mut wire::Session) -> Result<T>,
+    ) -> Result<T> {
+        self.attempt(seq, &mut None, op)
+    }
+    fn attempt<T>(
+        &mut self,
+        seq: Option<u32>,
+        used: &mut Option<SocketAddr>,
+        op: impl FnOnce(&mut wire::Session) -> Result<T>,
+    ) -> Result<T> {
+        // On a prompt retry exclude the failed IP even if its cooldown has
+        // elapsed while we were waiting for votes or for the scheduler.
+        let excluded = used.take();
+        let started = Instant::now();
+        let outcome = |addr, ok| {
+            if let Ok(mut c) = self.live.lock() {
+                c.peers.outcome(addr, ok, started.elapsed());
+            }
+        };
+        let mut session = match self.session.take() {
+            Some(s)
+                if excluded.is_none()
+                    && s.deadline.saturating_duration_since(Instant::now())
+                        > Duration::from_secs(10) =>
+            {
+                s
+            }
+            _ => {
+                let slot = self
+                    .live
+                    .lock()
+                    .map_err(|_| "collector")?
+                    .peers
+                    .select_except(&self.peers, self.cursor, Instant::now(), seq, excluded)
+                    .ok_or("peer cooldown")?;
+                let addr = *self.peers.get(slot).ok_or("missing peer")?;
+                self.cursor = (slot + 1) % self.peers.len();
+                *used = Some(addr);
+                let stream = wire::transport(peer::connect(addr, self.network, &self.key))
+                    .inspect_err(|_| outcome(addr, false))?;
+                self.log.event(
+                    Info,
+                    "Overlay",
+                    format_args!("Established signed peer session on slot {slot}"),
+                );
+                let mut session = wire::Session::new(stream, 60);
+                session.monitor(self.live.lock().map_err(|_| "collector")?.traffic.clone());
+                session
+            }
+        };
+        session.stats.live = Some(self.live.clone());
+        let addr = session.stream.get_ref().0.peer_addr()?;
+        *used = Some(addr);
+        let result = op(&mut session);
+        outcome(addr, result.is_ok());
+        if result.is_ok() {
+            self.session = Some(session);
+        }
+        result
+    }
+    pub fn body(&mut self, seq: u32, expected: xrplite::LedgerHash) -> Result<acquire::Ledger> {
+        let check = |l: acquire::Ledger| -> Result<_> {
+            l.header.check_hash(expected)?;
+            Ok(l)
+        };
+        match self.peer_for(Some(seq), |s| check(acquire::ledger(s, seq)?)) {
+            Ok(l) => return Ok(l),
+            Err(e) => self.log.event(
+                Warn,
+                "InboundLedger",
+                format_args!(
+                    "Peer failed to supply body {seq} ({})",
+                    log::reason(e.as_ref())
+                ),
+            ),
+        }
+        for (slot, url) in self.fallback.iter().enumerate() {
+            match fallback::fetch(url, seq, Some(self.network)).and_then(check) {
+                Ok(l) => {
+                    self.log.event(
+                        Info,
+                        "InboundLedger",
+                        format_args!("Matched body {seq} from fallback {slot}"),
+                    );
+                    return Ok(l);
+                }
+                Err(e) => self.log.event(
+                    Warn,
+                    "InboundLedger",
+                    format_args!(
+                        "Fallback {slot} failed for body {seq} ({})",
+                        log::reason(e.as_ref())
+                    ),
+                ),
+            }
+        }
+        Err("no matching complete body".into())
+    }
+}
+fn diagnostic(s: &Shared, r: &mut Routes, stop: &AtomicBool) -> Result<()> {
+    let log = r.log;
+    r.peer(|session| {
+        let mut last = None;
+        let mut next_log = Instant::now();
+        while !stop.load(Ordering::Relaxed)
+            && session.deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(3)
+        {
+            session.next()?;
+            if let Some(seq) = session.stats.hint
+                && Some(seq) != last
+                && Instant::now() >= next_log
+            {
+                lock(s)?.hint = Some(seq);
+                log.event(
+                    log::Level::Trace,
+                    "Overlay",
+                    format_args!("Peer reports ledger {seq} without verification"),
+                );
+                next_log = Instant::now() + Duration::from_secs(2);
+                last = Some(seq)
+            }
+        }
+        log.event(Info, "Overlay", format_args!("{}", session.stats));
+        session.renew();
+        Ok(())
+    })
+}
+fn backoff(n: u32) -> u64 {
+    (1u64 << n.min(6)).min(60)
+}
+fn distribute(peers: &[SocketAddr], target: usize) -> Vec<Vec<SocketAddr>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut slots = Vec::<Vec<SocketAddr>>::new();
+    for &addr in peers {
+        if !seen.insert(addr.ip()) {
+            continue;
+        }
+        let slot = (seen.len() - 1) % target;
+        if slot == slots.len() {
+            slots.push(vec![]);
+        }
+        slots[slot].push(addr);
+    }
+    slots
+}
+#[test]
+fn disjoint_routes() {
+    let peers = ["1.1.1.1:1", "1.1.1.1:2", "2.2.2.2:1", "3.3.3.3:1"].map(|s| s.parse().unwrap());
+    assert_eq!(
+        distribute(&peers, 2),
+        vec![vec![peers[0], peers[3]], vec![peers[2]]]
+    );
+    assert_eq!(distribute(&peers, 6).len(), 3);
+}
+impl State {
+    pub fn chain(&mut self) -> Result<&mut chain::Chain> {
+        self.native.as_mut().ok_or_else(|| "missing chain".into())
+    }
+}
+fn width(slots: usize, successes: usize, start: u32, floor: u32) -> usize {
+    slots
+        .min(3)
+        .min(1 + successes / 4)
+        .min(start.saturating_sub(floor) as usize)
+}
+#[test]
+fn bounded_history_window() {
+    assert_eq!(width(3, 0, 50, 1), 1);
+    assert_eq!(width(50, 16, 50, 1), 3);
+    assert_eq!(width(3, 8, 50, 48), 2);
+    assert_eq!(width(3, 8, 50, 49), 1);
+    assert_eq!(width(1, 8, 50, 1), 1);
+}
+
+fn history_allowed(join: bool, waiting: usize) -> bool {
+    join || waiting == 0
+}
+
+// One prompt retry only for network timeouts. The failing endpoint already
+// entered cooldown. Keep the normal backoff for a second failure.
+fn retry_delay(failures: u32, timeout: bool, alternate: bool) -> Duration {
+    if failures == 1 && timeout && alternate {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(backoff(failures.min(4)))
+    }
+}
+#[test]
+fn live_priority_and_retry() {
+    assert!(!history_allowed(false, 1));
+    assert!(history_allowed(true, 3));
+    assert!(history_allowed(false, 0));
+    let timeout =
+        wire::transport::<()>(Err(io::Error::from(io::ErrorKind::TimedOut).into())).unwrap_err();
+    assert!(timeout.is::<wire::Timeout>());
+    let storage: Box<dyn std::error::Error + Send + Sync> =
+        io::Error::from(io::ErrorKind::TimedOut).into();
+    assert!(!storage.is::<wire::Timeout>());
+    let malformed = wire::transport::<()>(Err("invalid frame".into())).unwrap_err();
+    assert!(!malformed.is::<wire::Timeout>());
+    assert_eq!(retry_delay(1, true, true).as_millis(), 200);
+    assert_eq!(retry_delay(2, true, true).as_secs(), 4);
+    assert_eq!(retry_delay(1, false, true).as_secs(), 2);
+    assert_eq!(retry_delay(1, true, false).as_secs(), 2);
+    let mut peers = peer::Book::default();
+    let seeds = [
+        "1.1.1.1:51235".parse().unwrap(),
+        "8.8.8.8:51235".parse().unwrap(),
+        "9.9.9.9:51235".parse().unwrap(),
+    ];
+    for i in 0..2 {
+        let used = peers.select(&seeds, 0, Instant::now(), None).unwrap();
+        assert_eq!(used, i);
+        peers.outcome(seeds[used], false, Duration::from_secs(5));
+        assert_eq!(
+            peers.select_except(&seeds, 0, Instant::now(), None, Some(seeds[i])),
+            Some(i + 1)
+        );
+    }
+    // After two failed attempts the writer waits the full four seconds.
+    // The healthy route must win even if both cooldowns have expired.
+    let resumed = Instant::now() + retry_delay(2, true, true);
+    assert_eq!(peers.select(&seeds, 0, resumed, None), Some(2));
+    peers.outcome(seeds[2], true, Duration::from_millis(250));
+    assert_eq!(peers.select(&seeds, 0, resumed, None), Some(2));
+    let later = Instant::now() + Duration::from_secs(3);
+    let mut same_ip = seeds[0];
+    same_ip.set_port(51236);
+    assert_eq!(
+        peers.select_except(&[same_ip], 0, later, None, Some(seeds[0])),
+        None
+    );
+    assert_eq!(
+        peers.select_except(&seeds[..1], 0, later, None, Some(seeds[0])),
+        None
+    );
+    assert_eq!(
+        peers.select_except(&seeds[..2], 0, later, None, Some(seeds[0])),
+        Some(1)
+    );
+}
+
+// Concurrent fetches are speculative. Only the current exact parent may commit.
+fn backfill(s: &Shared, routes: &mut [Routes], stop: &AtomicBool) -> Result<()> {
+    let live = routes.first().map(|r| r.live.clone()).ok_or("collector")?;
+    let mut delay = 1000u64;
+    let mut wins = 0;
+    while !stop.load(Ordering::Acquire) {
+        let target = {
+            let mut state = lock(s)?;
+            let st = state.chain()?;
+            let c = live.lock().map_err(|_| "collector")?;
+            let at = now()?;
+            if !st.failed
+                && st.repair.is_empty()
+                && c.healthy(at)
+                && history_allowed(st.pending.is_some(), c.waiting(st.through, at))
+                && c.peers.diversity() >= 2
+                && st.can_fill()
+            {
+                st.target()
+                    .map(|(n, h)| (n, h, if st.pending.is_some() { st.through } else { 0 }))
+            } else {
+                None
+            }
+        };
+        if let Some((n, h, floor)) = target {
+            let size = width(routes.len(), wins, n, floor);
+            let bodies = std::thread::scope(|scope| {
+                let jobs = routes
+                    .iter_mut()
+                    .take(size)
+                    .enumerate()
+                    .map(|(i, r)| {
+                        scope.spawn(move || {
+                            let seq = n - i as u32;
+                            let result = r.peer_for(Some(seq), |session| {
+                                session.history = true;
+                                let header = acquire::header(session, seq)?;
+                                if i == 0 {
+                                    header.check_hash(h)?;
+                                }
+                                acquire::body(session, header)
+                            });
+                            if result.is_err() && i == 0 {
+                                for url in &r.fallback {
+                                    if let Ok(l) = fallback::fetch(url, seq, Some(r.network))
+                                        && l.header.hash() == h
+                                    {
+                                        return Ok(l);
+                                    }
+                                }
+                            }
+                            result
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                jobs.into_iter()
+                    .map(|job| job.join().map_err(|_| "history thread"))
+                    .collect::<std::result::Result<Vec<_>, _>>()
+            })?;
+            let mut expected = h;
+            let mut failed = false;
+            for (i, result) in bodies.into_iter().enumerate() {
+                let seq = n - i as u32;
+                let body = match result {
+                    Ok(b) if b.header.hash() == expected => b,
+                    _ => {
+                        failed = true;
+                        routes[i].session = None;
+                        break;
+                    }
+                };
+                let mut state = lock(s)?;
+                let st = state.chain()?;
+                let mut c = live.lock().map_err(|_| "collector")?;
+                if st.failed
+                    || !st.repair.is_empty()
+                    || !c.tick(now()?)?
+                    || !st.can_fill()
+                    || st.target() != Some((seq, expected))
+                    || stop.load(Ordering::Relaxed)
+                {
+                    break;
+                }
+                st.fill(&mut c, &body)?;
+                expected = body.header.parent_hash();
+                wins = (wins + 1).min(8);
+            }
+            if failed {
+                wins = 0;
+                delay = (delay * 2).min(30000);
+                routes.rotate_left(1);
+                routes[0].log.event(
+                    log::Level::Debug,
+                    "InboundLedger",
+                    format_args!("History fetch incomplete. Retrying in {delay} ms with one peer"),
+                );
+            } else {
+                delay = delay.saturating_sub(100).max(750);
+            }
+        }
+        for _ in 0..delay / 50 {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Ok(())
+}
+fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Result<()> {
+    let live = r.live.clone();
+    let collect = || live.lock().map_err(|_| "collector");
+    let mut skip_peer = None;
+    let mut parent_cache = None;
+    let mut last_history = Instant::now();
+    let mut last_scrub = Instant::now();
+    let mut failures = 0u32;
+    while !stop.load(Ordering::Relaxed) {
+        let (batch, history, repair, first, probe, parent, waiting) = {
+            let mut state = lock(s)?;
+            let st = state.chain()?;
+            let mut c = collect()?;
+            let at = now()?;
+            require(!c.blocked && !st.failed, "trust halted")?;
+            if last_scrub.elapsed() >= Duration::from_secs(10) {
+                st.check_disk(r.log)?;
+                st.scrub()?;
+                last_scrub = Instant::now();
+            }
+            if !c.tick(at)? || st.pressure == chain::Pressure::BodiesPaused {
+                let isolated = c.peers.diversity() < 2;
+                drop(c);
+                drop(state);
+                if isolated && r.peer(|socket| socket.next().map(|_| ())).is_err() {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let repair = st
+                .repair
+                .first()
+                .map(|&n| st.header(n).map(|h| (n, h.hash())))
+                .transpose()?;
+            let mut batch = None;
+            let mut probe = None;
+            if repair.is_none() && st.pending.is_none() {
+                if st.through > 0 {
+                    let parent = st.header(st.through)?;
+                    let empty = Default::default();
+                    let known = parent_cache
+                        .as_ref()
+                        .filter(|(h, _)| *h == parent.hash())
+                        .map(|(_, d)| d);
+                    batch = c.successor(st.through, at, Some(known.unwrap_or(&empty)));
+                    if batch.is_none()
+                        && known.is_none()
+                        && c.successor(st.through, at, None).is_some()
+                    {
+                        probe = Some(xrplite::RawLedgerHeader::try_from(
+                            parent.wire_bytes().as_slice(),
+                        )?);
+                    }
+                }
+                if batch.is_none() {
+                    batch = c.select(st.through, st.policy.rounds, at);
+                }
+            }
+            let first = st.through == 0 || batch.as_ref().is_some_and(|v| v.len() > 1);
+            let parent = if !first && batch.is_some() {
+                Some(*st.header(st.through)?.wire_bytes())
+            } else {
+                None
+            };
+            let waiting = if batch.is_some() || probe.is_some() || !background {
+                c.waiting(st.through, at)
+            } else {
+                0
+            };
+            let history = if !background
+                && batch.is_none()
+                && probe.is_none()
+                && history_allowed(st.pending.is_some(), waiting)
+                && last_history.elapsed() >= Duration::from_secs(1)
+                && st.can_fill()
+            {
+                st.target()
+            } else {
+                None
+            };
+            (batch, history, repair, first, probe, parent, waiting)
+        };
+        let mut used = skip_peer;
+        let mut timing = anchor::Attempt::new(
+            batch
+                .as_ref()
+                .map_or_else(|| probe.as_ref().map_or(0, |h| h.sequence()), |b| b[0].0),
+        );
+        let live_request = batch.is_some() || probe.is_some();
+        let work = (|| -> Result<bool> {
+            if let Some(batch) = batch {
+                let bodies = r.attempt(None, &mut used, |session| {
+                    batch
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (n, h))| {
+                            anchor::fetch(
+                                session,
+                                n,
+                                h,
+                                first && i == 0,
+                                parent.as_ref(),
+                                &mut timing,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })?;
+                timing.enter(anchor::Phase::Commit);
+                let mut state = lock(s)?;
+                let st = state.chain()?;
+                let mut c = collect()?;
+                st.commit(&mut c, &bodies)?;
+                st.prune(&mut c)?;
+                let (through, pending) = (st.through, st.pending.is_some());
+                drop(c);
+                drop(state);
+                r.log.event(
+                    log::Level::Debug,
+                    "InboundLedger",
+                    format_args!(
+                        "{timing}. {waiting} supported round{} at start",
+                        if waiting == 1 { "" } else { "s" }
+                    ),
+                );
+                r.log.event(
+                    log::Level::Debug,
+                    "LedgerMaster",
+                    format_args!(
+                        "Verified through ledger {}{}",
+                        through,
+                        if pending {
+                            ". Filling a gap before advancing"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+            } else if let Some(parent) = probe {
+                let disabled = r.attempt(None, &mut used, |session| {
+                    timing.enter(anchor::Phase::Proofs);
+                    let paths = acquire::paths(session, &parent)?;
+                    Ok(xrplite::quorum::ParentProofs {
+                        negative_unl: &acquire::refs(&paths.0),
+                        amendments: &acquire::refs(&paths.1),
+                    }
+                    .registry(&parent)?)
+                })?;
+                parent_cache = Some((parent.hash(), disabled));
+            } else if let Some((n, h)) = repair.or(history) {
+                last_history = Instant::now();
+                let body = r.body(n, h)?;
+                let mut state = lock(s)?;
+                let st = state.chain()?;
+                if repair.is_some() {
+                    st.restore(&body)?;
+                } else {
+                    st.fill(&mut *collect()?, &body)?;
+                }
+            } else {
+                return Ok(false);
+            }
+            Ok(true)
+        })();
+        let wait = match work {
+            Ok(true) => {
+                failures = 0;
+                skip_peer = None;
+                continue;
+            }
+            Ok(false) => 1,
+            Err(e) => {
+                failures = failures.saturating_add(1);
+                r.session = None;
+                skip_peer = None;
+                let timeout = live_request && e.is::<wire::Timeout>();
+                let alternate = if timeout && failures == 1 && used.is_some() {
+                    let c = collect()?;
+                    c.healthy(now()?)
+                        && c.peers.diversity() >= 2
+                        && c.peers
+                            .select_except(&r.peers, r.cursor, Instant::now(), None, used)
+                            .is_some()
+                } else {
+                    false
+                };
+                let delay = retry_delay(failures, timeout, alternate);
+                if live_request {
+                    let newer = collect()?.waiting(timing.seq, now()?);
+                    let next = if alternate {
+                        skip_peer = used;
+                        "Trying another peer"
+                    } else {
+                        "Retrying"
+                    };
+                    r.log.event(
+                        Warn,
+                        "InboundLedger",
+                        format_args!(
+                            "Acquisition delayed while {} ({}). {timing}. {newer} newer supported round{}. {next} in {} ms",
+                            timing.phase.label(),
+                            log::reason(e.as_ref()),
+                            if newer == 1 { "" } else { "s" },
+                            delay.as_millis()
+                        ),
+                    );
+                } else {
+                    r.log.event(
+                        Warn,
+                        "InboundLedger",
+                        format_args!(
+                            "Body acquisition delayed ({}). Retrying in {} seconds",
+                            log::reason(e.as_ref()),
+                            delay.as_secs()
+                        ),
+                    );
+                }
+                (delay.as_millis() / 100) as u64
+            }
+        };
+        for _ in 0..wait {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Ok(())
+}
+pub fn autonomous(s: Shared, mut r: Routes, stop: Arc<AtomicBool>, limit: usize) -> Result<()> {
+    // With enough seeds keep a spare address in each acquisition route.
+    // Peer advertisements can fill remaining observation slots.
+    let target = if r.peers.len() >= 6 {
+        limit.min(r.peers.len() - 2)
+    } else {
+        limit
+    };
+    let mut slots = distribute(&r.peers, target).into_iter();
+    r.peers = slots.next().ok_or("missing candidates")?;
+    // Reserve a route for fetches. Observation continues while disk or network is slow.
+    let mut used = std::collections::BTreeSet::new();
+    used.extend(r.peers.iter().map(|a| a.ip()));
+    let mut workers: Vec<_> = slots.collect();
+    for slot in &workers {
+        used.extend(slot.iter().map(|a| a.ip()));
+    }
+    let live = r.live.clone();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let write_stop = stop.clone();
+        let state = s.clone();
+        let mut writer = Routes {
+            key: r.key,
+            peers: r.peers.clone(),
+            cursor: 0,
+            network: r.network,
+            log: r.log,
+            live: r.live.clone(),
+            fallback: r.fallback.clone(),
+            session: None,
+        };
+        let lanes = workers.len().saturating_sub(2).min(3);
+        let history = if lanes > 0 {
+            let mut routes = (0..lanes)
+                .map(|i| Routes {
+                    key: r.key,
+                    peers: workers.remove(0),
+                    cursor: 0,
+                    network: r.network,
+                    log: r.log,
+                    live: r.live.clone(),
+                    fallback: if i == 0 { r.fallback.clone() } else { vec![] },
+                    session: None,
+                })
+                .collect::<Vec<_>>();
+            let state = s.clone();
+            let flag = stop.clone();
+            Some(scope.spawn(move || {
+                let result = backfill(&state, &mut routes, &flag);
+                flag.store(true, Ordering::Release);
+                result
+            }))
+        } else {
+            None
+        };
+        let background = history.is_some();
+        let primary = scope.spawn(move || {
+            let result = track(&state, &mut writer, &write_stop, background);
+            write_stop.store(true, Ordering::Release);
+            result
+        });
+        while !stop.load(Ordering::Acquire) {
+            if workers.is_empty()
+                && handles.len() + 1 + lanes < limit
+                && let Ok(c) = live.lock()
+            {
+                for a in c.peers.candidates() {
+                    if !used.contains(&a.ip()) {
+                        used.insert(a.ip());
+                        workers.push(vec![a]);
+                        break;
+                    }
+                }
+            }
+            if let Some(peers) = workers.pop() {
+                let mut route = Routes {
+                    key: r.key,
+                    peers,
+                    cursor: 0,
+                    network: r.network,
+                    log: r.log,
+                    live: r.live.clone(),
+                    fallback: vec![],
+                    session: None,
+                };
+                let state = s.clone();
+                let flag = stop.clone();
+                handles.push(scope.spawn(move || {
+                    let mut failures = 0u32;
+                    while !flag.load(Ordering::Acquire) {
+                        if diagnostic(&state, &mut route, &flag).is_err() {
+                            failures = failures.saturating_add(1);
+                            for _ in 0..backoff(failures).max(5) * 10 {
+                                if flag.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        } else {
+                            failures = 0;
+                        }
+                    }
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        for h in handles {
+            h.join().map_err(|_| "peer thread")?;
+        }
+        if let Some(h) = history {
+            h.join().map_err(|_| "backfill thread")??;
+        }
+        primary.join().map_err(|_| "writer thread")?
+    })
+}

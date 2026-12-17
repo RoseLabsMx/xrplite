@@ -1,0 +1,12 @@
+**
+!Cargo.lock
+!Cargo.toml
+!src/
+!src/**/*.rs
+!deploy/
+!deploy/xrplite.cfg
+!LICENSE
+!THIRD_PARTY.md
+!docs/
+!docs/xrpld-LICENSE.md
+!docs/lz4-flex-LICENSE.txt

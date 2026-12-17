@@ -1,0 +1,27 @@
+# Architecture
+
+One executable owns the node. The library exposes reusable header, transaction, signature, quorum, proof and protocol checks without starting services. The executable also provides bounded inspection commands. Run `xrplite --help` for the command list.
+
+```text
+Signed lists ───┐
+Peer votes ─────┴─→ evidence collector ─→ eligible ledger candidates
+                                                 ↓
+Peer headers, proofs and transaction sets ─→ verification
+                                                 ↓
+                                     guarded storage ─→ read-only RPC
+```
+
+| Source | Responsibility |
+|---|---|
+| `src/evidence`, `src/quorum` | Signatures, delegation history, vote policy and state witnesses |
+| `src/protocol`, `src/header.rs`, `src/transaction.rs` | Wire structures, amendments, ledger hashing and transaction trees |
+| `src/ingest`, `src/body.rs` | Untrusted JSON comparisons and bounded binary bodies |
+| `src/node/network` | Outbound overlay, signed TLS sessions and optional fallback transport |
+| `src/node/sync` | Vote collection, acquisition, history scheduling and the single writer |
+| `src/node/storage` | Evidence replay, body segments, lookup indexes and repair |
+| `src/node/rpc`, `src/node/telemetry` | Read-only requests, subscriptions, logs and metrics |
+| `src/node/config.rs`, `policy.rs`, `publisher.rs` | Configuration, policy binding and list refresh |
+
+The collector continues to observe votes during network acquisition. The writer rechecks support under the current policy before committing. The server reads only complete ranges. Telemetry never supplies evidence. The [storage guide](storage.md) describes recovery and the [verification guide](verification.md) describes scheduling.
+
+Offline quorum comparisons can use separately supplied checkpoints and dated history. Their results cannot be imported as autonomous service state.

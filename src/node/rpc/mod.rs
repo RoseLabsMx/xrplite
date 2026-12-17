@@ -1,0 +1,941 @@
+//! Read-only, bounded XRPL subset. State is locked only during a single snapshot.
+use super::*;
+use log::{Level, Log};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::ops::RangeInclusive;
+use worker::{Shared, State, lock};
+use xrplite::{RawLedgerHeader, TransactionId};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Http {
+    method: String,
+    params: Option<Vec<Params>>,
+    id: Option<Value>,
+}
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Params {
+    command: Option<String>,
+    id: Option<Value>,
+    api_version: Option<u8>,
+    ledger_index: Option<Value>,
+    ledger_hash: Option<String>,
+    transactions: bool,
+    expand: bool,
+    binary: bool,
+    owner_funds: bool,
+    account: Option<String>,
+    account_root: Option<String>,
+    transaction: Option<String>,
+    ctid: Option<String>,
+    tx_hash: Option<String>,
+    min_ledger: Option<u32>,
+    max_ledger: Option<u32>,
+    streams: Option<Vec<String>>,
+}
+#[derive(Default)]
+pub struct Subscription {
+    ledger: bool,
+    tx: bool,
+    binary: bool,
+    cursor: u32,
+    v2: bool,
+}
+
+// RPC tests load a signed, time-limited fixture from a fixed epoch.
+#[cfg(test)]
+fn now() -> Result<u32> {
+    Ok(850777400)
+}
+fn available(s: &mut State) -> Result<(&mut chain::Chain, RangeInclusive<u32>)> {
+    if let Some(st) = s.native.as_mut() {
+        let c = s
+            .authority
+            .as_ref()
+            .ok_or("notReady")?
+            .lock()
+            .map_err(|_| "notReady")?;
+        require(!c.blocked, "notReady")?;
+        if let Some(j) = &c.journal {
+            j.stable()?;
+        }
+        st.ready = c.healthy(now()?) && c.peers.diversity() >= 2;
+        let range = st.coverage()?.ok_or("notReady")?;
+        return Ok((st, range));
+    }
+    Err("noNetwork".into())
+}
+fn fresh(st: &chain::Chain, n: u32, age: u32) -> Result<()> {
+    let time = st.header(n)?.close_time();
+    require(
+        (st.ready && st.pending.is_none())
+            && st.tip()?.0 == n
+            && now()?.checked_sub(time).is_some_and(|d| d <= age),
+        "notReady",
+    )
+}
+fn lookup(st: &chain::Chain, r: &RangeInclusive<u32>, p: &Params, age: u32) -> Result<u32> {
+    let last = *r.end();
+    if let Some(ref hash) = p.ledger_hash {
+        require(p.ledger_index.is_none(), "invalidParams")?;
+        let h = hash.parse().map_err(|_| "invalidParams")?;
+        return st
+            .ledger_sequence(h)?
+            .filter(|n| r.contains(n))
+            .ok_or_else(|| "lgrNotFound".into());
+    }
+    let n = match &p.ledger_index {
+        None => {
+            fresh(st, last, age)?;
+            last
+        }
+        Some(Value::String(v)) if matches!(v.as_str(), "validated" | "closed") => {
+            fresh(st, last, age)?;
+            last
+        }
+        Some(Value::String(v)) if v.bytes().all(|b| b.is_ascii_digit()) => {
+            v.parse().map_err(|_| "invalidParams")?
+        }
+        Some(v) => {
+            u32::try_from(v.as_u64().ok_or("invalidParams")?).map_err(|_| "invalidParams")?
+        }
+    };
+    require(r.contains(&n), "lgrNotFound")?;
+    Ok(n)
+}
+fn close_time(h: &RawLedgerHeader) -> Result<jiff::Timestamp> {
+    Ok(jiff::Timestamp::from_second(
+        i64::from(h.close_time()) + 946684800,
+    )?)
+}
+fn iso(h: &RawLedgerHeader) -> Result<String> {
+    Ok(close_time(h)?.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+fn details(h: &RawLedgerHeader, v2: bool) -> Result<Value> {
+    let b = h.wire_bytes();
+    let mut value = json!({"closed":true,"ledger_index":h.sequence(),"ledger_hash":h.hash().to_string(),
+ "parent_hash":h.parent_hash().to_string(),"parent_close_time":h.parent_close_time(),"close_time":h.close_time(),
+ "total_coins":u64::from_be_bytes(b[4..12].try_into()?).to_string(),"close_time_resolution":b[116],"close_flags":b[117],
+ "account_hash":hex(&h.state_root()),"transaction_hash":hex(h.transaction_root().as_bytes())});
+    if !v2 {
+        value["ledger_index"] = h.sequence().to_string().into();
+    }
+    if h.close_time() != 0 {
+        value["close_time_iso"] = iso(h)?.into();
+        value["close_time_human"] = close_time(h)?
+            .strftime("%Y-%b-%d %H:%M:%S UTC")
+            .to_string()
+            .into();
+        if b[117] & 1 != 0 {
+            value["close_time_estimated"] = true.into();
+        }
+    }
+    Ok(value)
+}
+fn expanded(st: &mut chain::Chain, seq: u32) -> Result<Vec<Value>> {
+    expand::rows(&st.checked_body(seq)?.pairs()?)
+}
+fn transactions(st: &mut chain::Chain, n: u32, p: &Params) -> Result<Vec<Value>> {
+    if p.expand && !p.binary {
+        let mut rows = expanded(st, n)?;
+        rows.sort_unstable_by(|a, b| a["hash"].as_str().cmp(&b["hash"].as_str()));
+        if p.api_version == Some(2) {
+            let header = st.header(n)?;
+            for row in &mut rows {
+                let mut tx = row.take();
+                let o = tx.as_object_mut().ok_or("notReady")?;
+                let hash = o.remove("hash").ok_or("notReady")?;
+                let meta = o.remove("metaData").ok_or("notReady")?;
+                if o.contains_key("DeliverMax") {
+                    o.remove("Amount");
+                }
+                *row = json!({"tx_json":tx,"meta":meta,"hash":hash,"ledger_index":n,"ledger_hash":header.hash().to_string(),"validated":true,"close_time_iso":iso(header)?});
+            }
+        }
+        return Ok(rows);
+    }
+    let b = st.checked_body(n)?;
+    let mut total = 0;
+    let mut pairs = b
+        .pairs()?
+        .into_iter()
+        .map(|(tx, meta)| Ok((TransactionId::compute(tx)?.to_string(), tx, meta)))
+        .collect::<Result<Vec<_>>>()?;
+    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    pairs
+        .into_iter()
+        .map(|(hash, tx, meta)| {
+            if !p.expand {
+                return Ok(json!(hash));
+            }
+            total += tx.len() + meta.len() + 100;
+            require(total <= 7 << 20, "tooBusy")?;
+            Ok(if p.api_version == Some(2) {
+                json!({"hash":hash,"tx_blob":hex(tx),"meta_blob":hex(meta)})
+            } else {
+                json!({"tx_blob":hex(tx),"meta":hex(meta)})
+            })
+        })
+        .collect()
+}
+fn transaction(
+    st: &mut chain::Chain,
+    range: &RangeInclusive<u32>,
+    p: &Params,
+    age: u32,
+    entry: bool,
+) -> Result<Value> {
+    if let Some(text) = &p.ctid {
+        require(
+            !entry
+                && p.transaction.is_none()
+                && p.ledger_index.is_none()
+                && p.ledger_hash.is_none()
+                && p.min_ledger.is_none()
+                && p.max_ledger.is_none(),
+            "invalidParams",
+        )?;
+        let target = xrplite::protocol::Ctid::parse(text).map_err(|_| "invalidParams")?;
+        require(target.network == 0, "invalidParams")?;
+        require(range.contains(&target.sequence), "lgrNotFound")?;
+        let body = st.checked_body(target.sequence)?;
+        let pairs = body.pairs()?;
+        let mut positions = std::collections::BTreeSet::new();
+        let mut txid = None;
+        for (tx, meta) in &pairs {
+            let id = xrplite::protocol::Ctid::for_pair(target.sequence, target.network, tx, meta)?;
+            require(
+                (id.index as usize) < pairs.len() && positions.insert(id.index),
+                "unavailable",
+            )?;
+            if id == target {
+                txid = Some(TransactionId::compute(tx)?.to_string());
+            }
+        }
+        let req = Params {
+            transaction: Some(txid.ok_or("txnNotFound")?),
+            ledger_index: Some(target.sequence.into()),
+            binary: p.binary,
+            api_version: p.api_version,
+            ..Default::default()
+        };
+        let mut out = transaction(st, range, &req, age, false)?;
+        out["ctid"] = text.clone().into();
+        return Ok(out);
+    }
+    let id = if entry {
+        p.tx_hash.as_ref()
+    } else {
+        p.transaction.as_ref()
+    }
+    .ok_or("invalidParams")?
+    .to_ascii_uppercase();
+    require(
+        id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalidParams",
+    )?;
+    let scan = if entry || p.ledger_index.is_some() || p.ledger_hash.is_some() {
+        require(
+            p.min_ledger.is_none() && p.max_ledger.is_none(),
+            "invalidParams",
+        )?;
+        let n = lookup(st, range, p, age)?;
+        n..=n
+    } else {
+        let last = p.max_ledger.unwrap_or(*range.end());
+        let first = p.min_ledger.unwrap_or(*range.start());
+        require(
+            first <= last && range.contains(&first) && range.contains(&last),
+            "invalidParams",
+        )?;
+        first..=last
+    };
+    let mut budget = 64usize << 20;
+    let digest: [u8; 32] = input::decode(&id)?
+        .try_into()
+        .map_err(|_| "invalidParams")?;
+    for n in st.transaction_candidates(&digest, scan)?.into_iter().rev() {
+        let b = st.checked_body(n)?;
+        for (tx, meta) in b.pairs()? {
+            budget = budget.checked_sub(tx.len() + meta.len()).ok_or("tooBusy")?;
+            if TransactionId::compute(tx)?.to_string() != id {
+                continue;
+            }
+            let hash = st.header(n)?.hash().to_string();
+            let mut out = json!({"hash":id,"ledger_index":n,"ledger_hash":hash,"validated":true});
+            if p.api_version == Some(2) {
+                out["close_time_iso"] = iso(st.header(n)?)?.into();
+            }
+            if p.binary {
+                out[if p.api_version == Some(2) {
+                    "tx_blob"
+                } else {
+                    "tx"
+                }] = hex(tx).into();
+                out[if p.api_version == Some(2) {
+                    "meta_blob"
+                } else {
+                    "meta"
+                }] = hex(meta).into()
+            } else {
+                let mut t = expanded(st, n)?
+                    .into_iter()
+                    .find(|t| t["hash"] == id)
+                    .ok_or("notReady")?;
+                let o = t.as_object_mut().ok_or("notReady")?;
+                let meta = o.remove("metaData").ok_or("notReady")?;
+                if p.api_version == Some(2) || entry {
+                    if p.api_version == Some(2) {
+                        o.remove("hash");
+                        if o.contains_key("DeliverMax") {
+                            o.remove("Amount");
+                        }
+                    }
+                    out["tx_json"] = t;
+                    out[if entry && p.api_version != Some(2) {
+                        "metadata"
+                    } else {
+                        "meta"
+                    }] = meta;
+                } else {
+                    o.insert("meta".into(), meta);
+                    o.insert("date".into(), st.header(n)?.close_time().into());
+                    o.insert("ledger_index".into(), n.into());
+                    o.insert("validated".into(), true.into());
+                    return Ok(t);
+                }
+            }
+            return Ok(out);
+        }
+    }
+    if !entry && p.ledger_index.is_none() && p.ledger_hash.is_none() && p.min_ledger.is_none() {
+        return Err("unavailable".into());
+    }
+    Err("txnNotFound".into())
+}
+fn closed(h: &RawLedgerHeader) -> Value {
+    json!({"ledger_index":h.sequence(),"ledger_hash":h.hash().to_string(),"ledger_time":h.close_time()})
+}
+fn account_query(s: &Shared, p: &Params, info: bool) -> Result<Value> {
+    require(
+        matches!(p.api_version, None | Some(1 | 2))
+            && !p.transactions
+            && !p.expand
+            && !p.owner_funds
+            && p.ctid.is_none()
+            && p.transaction.is_none()
+            && p.tx_hash.is_none()
+            && p.min_ledger.is_none()
+            && p.max_ledger.is_none()
+            && p.streams.is_none()
+            && !(info && p.binary),
+        "invalidParams",
+    )?;
+    let id = match (&p.account, &p.account_root, info) {
+        (Some(a), None, true) | (None, Some(a), false) => account::decode(a)?,
+        _ => return Err("invalidParams".into()),
+    };
+    let (accounts, h) = {
+        let mut state = lock(s)?;
+        let accounts = state.accounts.clone().ok_or("notSupported")?;
+        let age = state.max_age;
+        let (st, range) = available(&mut state)?;
+        let n = lookup(st, &range, p, age)?;
+        (
+            accounts,
+            RawLedgerHeader::try_from(st.header(n)?.wire_bytes().as_slice())?,
+        )
+    };
+    let result = accounts
+        .try_lock()
+        .map_err(|_| "tooBusy")?
+        .query(&h, id, info, p.binary);
+    // Recheck even a proven absence if coverage changed during network I/O.
+    let mut state = lock(s)?;
+    let age = state.max_age;
+    let (st, range) = available(&mut state)?;
+    let n = lookup(st, &range, p, age)?;
+    require(st.header(n)?.hash() == h.hash(), "notReady")?;
+    result
+}
+fn dispatch(
+    s: &mut State,
+    method: &str,
+    p: Params,
+    sub: Option<&mut Subscription>,
+) -> Result<Value> {
+    require(
+        matches!(p.api_version, None | Some(1 | 2))
+            && !p.owner_funds
+            && p.account.is_none()
+            && p.account_root.is_none(),
+        "invalidParams",
+    )?;
+    require(
+        (p.streams.is_none() || matches!(method, "subscribe" | "unsubscribe"))
+            && (p.tx_hash.is_none() || method == "transaction_entry")
+            && ((p.transaction.is_none() && p.ctid.is_none()) || method == "tx")
+            && (p.min_ledger.is_none() && p.max_ledger.is_none() || method == "tx")
+            && (p.ledger_hash.is_none() && p.ledger_index.is_none()
+                || matches!(
+                    method,
+                    "ledger" | "ledger_header" | "ledger_provenance" | "transaction_entry" | "tx"
+                ))
+            && (!p.transactions && !p.expand || method == "ledger")
+            && (!p.binary
+                || matches!(
+                    method,
+                    "ledger" | "transaction_entry" | "tx" | "subscribe" | "unsubscribe"
+                )),
+        "invalidParams",
+    )?;
+    if method == "version" {
+        return Ok(if p.api_version == Some(2) {
+            json!({"version":{"first":1,"last":2}})
+        } else {
+            json!({"version":{"first":"1.0.0","last":"1.0.0","good":"1.0.0"}})
+        });
+    }
+    if method == "ping" {
+        return Ok(json!({}));
+    }
+    let age = s.max_age;
+    if matches!(method, "server_info" | "server_state") {
+        let mut info = json!({"build_version":concat!("XRPLite/",env!("CARGO_PKG_VERSION")),"network_id":s.network,"server_state":"disconnected","complete_ledgers":"empty","unanchored_peer_hint":s.hint});
+        if let Some(c) = &s.authority {
+            let c = c.lock().map_err(|_| "notReady")?;
+            info["peer_subnets"] = c.peers.diversity().into();
+            if let Some(st) = &s.native {
+                if let Some((n, _)) = st.target() {
+                    info["backfill_target"] = n.into();
+                    info["advertised_sources"] = c.peers.providers(n).into();
+                }
+                if let Some(n) = st.pending {
+                    info["missing_ledgers"] = format!("{}-{}", st.through + 1, n - 1).into();
+                }
+            }
+            info["server_state"] = if c.blocked {
+                "halted"
+            } else if c.peers.diversity() < 2 {
+                "connecting"
+            } else if !c.healthy(now()?) {
+                "waiting_for_lists"
+            } else {
+                "syncing"
+            }
+            .into();
+        }
+        if let Ok((st, r)) = available(s) {
+            let n = *r.end();
+            info["complete_ledgers"] = format!("{}-{n}", r.start()).into();
+            if fresh(st, n, age).is_ok() {
+                let h = st.header(n)?;
+                info["server_state"] = "tracking".into();
+                info["validated_ledger"] = json!({"seq":n,"hash":h.hash().to_string(),"age":now()?.saturating_sub(h.close_time())});
+            } else if info["server_state"] == "disconnected" {
+                info["server_state"] = "syncing".into()
+            }
+        }
+        return Ok(if method == "server_info" {
+            json!({"info":info})
+        } else {
+            json!({"state":info})
+        });
+    }
+    require(
+        matches!(
+            method,
+            "ledger_provenance"
+                | "ledger_closed"
+                | "ledger"
+                | "ledger_header"
+                | "tx"
+                | "transaction_entry"
+                | "subscribe"
+                | "unsubscribe"
+        ),
+        "unknownCmd",
+    )?;
+    let (st, r) = available(s)?;
+    let tip = *r.end();
+    match method {
+        "ledger_provenance" => {
+            let n = lookup(st, &r, &p, age)?;
+            let anchor = st.support(n)?;
+            Ok(json!({"ledger_index":n,"supporting_sequence":anchor,"direct_quorum":anchor==n}))
+        }
+        "ledger_closed" => {
+            fresh(st, tip, age)?;
+            Ok(closed(st.header(tip)?))
+        }
+        "ledger_header" => {
+            let n = lookup(st, &r, &p, age)?;
+            let h = st.header(n)?;
+            Ok(
+                json!({"ledger_index":n,"ledger_hash":h.hash().to_string(),"ledger_data":hex(h.wire_bytes()),"ledger":details(h,p.api_version==Some(2))?,"validated":true}),
+            )
+        }
+        "ledger" => {
+            require(!p.expand || p.transactions, "invalidParams")?;
+            let n = lookup(st, &r, &p, age)?;
+            let h = st.header(n)?;
+            let mut body = if p.binary {
+                json!({"closed":true,"ledger_data":hex(h.wire_bytes())})
+            } else {
+                details(h, p.api_version == Some(2))?
+            };
+            let hash = h.hash().to_string();
+            if p.transactions {
+                body["transactions"] = Value::Array(transactions(st, n, &p)?)
+            }
+            Ok(json!({"ledger_index":n,"ledger_hash":hash,"validated":true,"ledger":body}))
+        }
+        "tx" | "transaction_entry" => transaction(st, &r, &p, age, method == "transaction_entry"),
+        "subscribe" | "unsubscribe" => {
+            let sub = sub.ok_or("unknownCmd")?;
+            let enable = method == "subscribe";
+            let streams = p.streams.ok_or("invalidParams")?;
+            require(
+                !streams.is_empty()
+                    && streams
+                        .iter()
+                        .all(|t| matches!(t.as_str(), "ledger" | "transactions")),
+                "invalidParams",
+            )?;
+            let tx = streams.iter().any(|t| t == "transactions");
+            if enable {
+                fresh(st, tip, age)?;
+            }
+            if !sub.ledger && !sub.tx {
+                sub.cursor = tip
+            }
+            if tx {
+                sub.tx = enable;
+                sub.v2 = p.api_version == Some(2);
+                sub.binary = p.binary
+            }
+            if streams.iter().any(|t| t == "ledger") {
+                sub.ledger = enable
+            }
+            Ok(if enable {
+                closed(st.header(tip)?)
+            } else {
+                json!({})
+            })
+        }
+        _ => Err("unknownCmd".into()),
+    }
+}
+pub fn notifications(s: &Shared, sub: &mut Subscription) -> Result<Vec<Value>> {
+    if !sub.ledger && !sub.tx {
+        return Ok(vec![]);
+    }
+    let mut state = lock(s)?;
+    let age = state.max_age;
+    let (st, r) = available(&mut state)?;
+    let n = *r.end();
+    fresh(st, n, age)?;
+    if n == sub.cursor {
+        return Ok(vec![]);
+    }
+    let next = sub.cursor.checked_add(1).ok_or("gap")?;
+    require(r.contains(&next), "gap")?;
+    let mut events = Vec::new();
+    let h = st.header(next)?;
+    let mut info = closed(h);
+    info["type"] = "ledgerClosed".into();
+    let hash = h.hash().to_string();
+    if sub.tx {
+        let p = Params {
+            binary: sub.binary,
+            expand: true,
+            api_version: (sub.binary || sub.v2).then_some(2),
+            ..Default::default()
+        };
+        let rows = transactions(st, next, &p)?;
+        require(rows.len() <= 4096, "tooBusy")?;
+        for mut t in rows {
+            let mut event = json!({"type":"transaction","ledger_index":next,"ledger_hash":hash,"validated":true,"status":"closed"});
+            if sub.binary {
+                event["tx_blob"] = t["tx_blob"].take();
+                event["meta_blob"] = t["meta_blob"].take();
+                event["hash"] = t["hash"].take()
+            } else if sub.v2 {
+                for key in ["tx_json", "meta", "hash", "close_time_iso"] {
+                    event[key] = t[key].take();
+                }
+            } else {
+                event["meta"] = t
+                    .as_object_mut()
+                    .and_then(|x| x.remove("metaData"))
+                    .ok_or("notReady")?;
+                event["transaction"] = t
+            }
+            events.push(event)
+        }
+    }
+    if sub.ledger {
+        events.push(info)
+    }
+    sub.cursor = next;
+    Ok(events)
+}
+fn parse(raw: &[u8], ws: bool) -> Result<(String, Params, Option<Value>)> {
+    require(raw.len() <= 8192, "tooBusy")?;
+    if ws {
+        let mut p: Params = serde_json::from_slice(raw)?;
+        let id = p.id.take();
+        Ok((p.command.take().ok_or("invalidParams")?, p, id))
+    } else {
+        let h: Http = serde_json::from_slice(raw)?;
+        let mut args = h.params.unwrap_or_default();
+        require(args.len() <= 1, "invalidParams")?;
+        let p = args.pop().unwrap_or_default();
+        require(p.command.is_none() && p.id.is_none(), "invalidParams")?;
+        Ok((h.method, p, h.id))
+    }
+}
+pub fn response(s: &Shared, raw: &[u8], sub: Option<&mut Subscription>, log: Log) -> Vec<u8> {
+    let started = Instant::now();
+    let mut action = "invalid";
+    let mut outcome = "success";
+    let ws = sub.is_some();
+    let mut id = None;
+    let result = (|| -> Result<Value> {
+        let (method, p, i) = parse(raw, ws).map_err(|_| "invalidParams")?;
+        id = i;
+        action = match method.as_str() {
+            "account_info" => "account_info",
+            "ledger_entry" => "ledger_entry",
+            "ping" => "ping",
+            "version" => "version",
+            "ledger_header" => "ledger_header",
+            "server_info" => "server_info",
+            "server_state" => "server_state",
+            "ledger_closed" => "ledger_closed",
+            "ledger" => "ledger",
+            "tx" => "tx",
+            "transaction_entry" => "transaction_entry",
+            "subscribe" => "subscribe",
+            "unsubscribe" => "unsubscribe",
+            _ => "unknown",
+        };
+        if matches!(method.as_str(), "account_info" | "ledger_entry") {
+            return account_query(s, &p, method == "account_info");
+        }
+        let mut state = lock(s)?;
+        dispatch(&mut state, &method, p, sub)
+    })();
+    let mut out = match result {
+        Ok(mut v) => {
+            if ws {
+                json!({"status":"success","result":v})
+            } else {
+                v["status"] = "success".into();
+                json!({"result":v})
+            }
+        }
+        Err(e) => {
+            let code = e.to_string();
+            outcome = match code.as_str() {
+                "actNotFound" => "actNotFound",
+                "entryNotFound" => "entryNotFound",
+                "unknownCmd" => "unknownCmd",
+                "notReady" => "notReady",
+                "invalidParams" => "invalidParams",
+                "lgrNotFound" => "lgrNotFound",
+                "txnNotFound" => "txnNotFound",
+                "noNetwork" => "noNetwork",
+                "notSupported" => "notSupported",
+                "tooBusy" => "tooBusy",
+                _ => "unavailable",
+            };
+            let mut err = json!({"status":"error","error":outcome});
+            let detail = match outcome {
+                "actNotFound" => Some((19, "Account not found.")),
+                "entryNotFound" => Some((98, "Entry not found.")),
+                "tooBusy" => Some((9, "The server is too busy to help you now.")),
+                "notReady" => Some((13, "Not ready to handle this request.")),
+                "noNetwork" => Some((17, "Not synced to the network.")),
+                "lgrNotFound" => Some((21, "Ledger not found.")),
+                "txnNotFound" => Some((29, "Transaction not found.")),
+                "invalidParams" => Some((31, "Invalid parameters.")),
+                "unknownCmd" => Some((32, "Unknown method.")),
+                "notSupported" => Some((75, "Operation not supported.")),
+                _ => None,
+            };
+            if let Some((number, message)) = detail {
+                err["error_code"] = number.into();
+                err["error_message"] = message.into();
+            }
+            if ws { err } else { json!({"result":err}) }
+        }
+    };
+    if let Some(i) = id {
+        out["id"] = i
+    }
+    if ws {
+        out["type"] = "response".into()
+    }
+    let reply = serde_json::to_vec(&out).unwrap_or_default();
+    let transport = if ws { "WebSocket" } else { "HTTP" };
+    log.event(
+        Level::Debug,
+        "RPC",
+        format_args!(
+            "{transport} {action} returned {outcome} ({} bytes in {} us)",
+            reply.len(),
+            started.elapsed().as_micros()
+        ),
+    );
+    reply
+}
+
+#[cfg(test)]
+fn fixture_state(dir: Option<&support::Paths>, age: u32) -> Shared {
+    use std::sync::{Arc, Mutex};
+    let (native, authority) = match dir {
+        Some(d) => {
+            let (chain, collector) = chain::rpc_fixture(d);
+            (Some(chain), Some(Arc::new(Mutex::new(collector))))
+        }
+        None => (None, None),
+    };
+    Arc::new(Mutex::new(State {
+        native,
+        authority,
+        metrics: false,
+        accounts: None,
+        network: 0,
+        hint: None,
+        max_age: age,
+    }))
+}
+#[test]
+fn historical() {
+    let dir = support::Paths::new();
+    let state = fixture_state(Some(&dir), 30);
+    let log = Log { level: Level::Warn };
+    let call = |method: &str, p: Value| -> Value {
+        serde_json::from_slice(&response(
+            &state,
+            json!({"method":method,"params":[p]}).to_string().as_bytes(),
+            None,
+            log,
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        call("ledger_provenance", json!({"ledger_index":44}))["result"]["supporting_sequence"],
+        44
+    );
+    for denied in [
+        "submit",
+        "submit_multisigned",
+        "sign",
+        "sign_for",
+        "simulate",
+        "wallet_propose",
+        "validation_create",
+        "ledger_accept",
+        "stop",
+        "admin",
+    ] {
+        assert_eq!(call(denied, json!({}))["result"]["error"], "unknownCmd");
+        let mut sub = Subscription::default();
+        let reply: Value = serde_json::from_slice(&response(
+            &state,
+            json!({"command":denied}).to_string().as_bytes(),
+            Some(&mut sub),
+            log,
+        ))
+        .unwrap();
+        assert_eq!(reply["error"], "unknownCmd");
+    }
+    let a = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+    assert_eq!(
+        call("account_info", json!({"account":a}))["result"]["error"],
+        "notSupported"
+    );
+    assert_eq!(
+        call("ledger_entry", json!({"account_root":"wrong"}))["result"]["error"],
+        "invalidParams"
+    );
+    for bad in [
+        json!({"ledger_hash":"invalid"}),
+        json!({"ledger_index":"+44"}),
+        json!({"ledger_index":4294967296_u64}),
+    ] {
+        assert_eq!(call("ledger", bad)["result"]["error"], "invalidParams");
+    }
+    let raw = call(
+        "ledger",
+        json!({"ledger_index":44,"binary":true,"api_version":2,"transactions":true,"expand":true}),
+    );
+    assert!(
+        xrplite::ingest::compare_body(raw.to_string().as_bytes(), 44).is_ok(),
+        "{raw}"
+    );
+    let expanded = call(
+        "ledger",
+        json!({"ledger_index":"44","transactions":true,"expand":true,"owner_funds":false}),
+    );
+    assert_eq!(expanded["result"]["validated"], true);
+    let v2 = call(
+        "ledger",
+        json!({"ledger_index":44,"transactions":true,"expand":true,"api_version":2}),
+    );
+    assert_eq!(v2["result"]["ledger"]["ledger_index"], 44);
+    assert_eq!(
+        v2["result"]["ledger"]["close_time_iso"],
+        "2026-12-16T23:00:20Z"
+    );
+    assert_eq!(
+        v2["result"]["ledger"]["close_time_human"],
+        "2026-Dec-16 23:00:20 UTC"
+    );
+    assert_eq!(expanded["result"]["ledger"]["ledger_index"], "44");
+    for r in [&raw, &expanded, &v2] {
+        assert!(
+            r["result"]["ledger"]["transactions"]
+                .as_array()
+                .unwrap()
+                .windows(2)
+                .all(|w| w[0]["hash"].as_str() < w[1]["hash"].as_str())
+        );
+    }
+    let row = &v2["result"]["ledger"]["transactions"][0];
+    assert_eq!(
+        row["hash"],
+        raw["result"]["ledger"]["transactions"][0]["hash"]
+    );
+    assert!(row["tx_json"].is_object() && row["meta"].is_object());
+    assert_eq!(
+        call("ledger_header", json!({"ledger_index":44}))["result"]["ledger_data"],
+        raw["result"]["ledger"]["ledger_data"]
+    );
+    assert_eq!(
+        call("version", json!({"api_version":2}))["result"]["version"],
+        json!({"first":1,"last":2})
+    );
+    assert_eq!(
+        call("version", json!({"api_version":3}))["result"]["error_code"],
+        31
+    );
+    let id = &raw["result"]["ledger"]["transactions"][0]["hash"];
+    assert!(id.is_string());
+    let locator = call("tx", json!({"ctid":"C000002C00000000","binary":true}));
+    assert_eq!(locator["result"]["hash"], *id, "{locator}");
+    assert_eq!(
+        call("tx", json!({"ctid":"C000002C00000002","binary":true}))["result"]["error"],
+        "invalidParams"
+    );
+    assert_eq!(
+        call(
+            "tx",
+            json!({"transaction":id,"binary":true,"api_version":2})
+        )["result"]["hash"],
+        *id
+    );
+    assert_eq!(
+        call("transaction_entry", json!({"tx_hash":id,"ledger_index":44}))["result"]["status"],
+        "success"
+    );
+    for index in [json!(41), json!("validated"), json!("current")] {
+        let e = call("ledger", json!({"ledger_index":index}));
+        assert_eq!(e["result"]["status"], "error");
+        assert!(e["result"].get("validated").is_none())
+    }
+    let mut sub = Subscription::default();
+    let raw =
+        br#"{"id":1,"command":"subscribe","streams":["ledger","transactions"],"binary":true}"#;
+    lock(&state).unwrap().max_age = u32::MAX;
+    let reply: Value = serde_json::from_slice(&response(&state, raw, Some(&mut sub), log)).unwrap();
+    assert_eq!(reply["status"], "success");
+    sub.cursor = 43;
+    let events = notifications(&state, &mut sub).unwrap();
+    assert_eq!(events.last().unwrap()["type"], "ledgerClosed");
+    assert_eq!(events[0]["hash"], *id);
+}
+
+// The requests in the public reference are the inputs. Expected ledger
+// values come from the independent signed fixture, not the RPC encoder.
+
+#[test]
+fn documented_requests() {
+    let f = support::rpc_data();
+    let dir = support::Paths::new();
+    let tip = 41 + f["headers"].as_array().unwrap().len() as u32;
+    let offline = fixture_state(None, u32::MAX);
+    let state = fixture_state(Some(&dir), u32::MAX);
+    let log = Log { level: Level::Warn };
+    let mut sub = Subscription::default();
+    let mut ids = std::collections::BTreeSet::new();
+    for block in include_str!("../../../docs/rpc-api.md")
+        .split("```jsonl\n")
+        .skip(1)
+    {
+        for raw in block.split_once("```").unwrap().0.lines() {
+            let req: Value = serde_json::from_str(raw).unwrap();
+            if req.get("method").is_none() && req.get("command").is_none() {
+                continue;
+            }
+            let id = req["id"].as_str().unwrap();
+            assert!(ids.insert(id.to_owned()));
+            let ws = req.get("command").is_some();
+            let request = |s: &Shared, subscription: &mut Subscription| -> Value {
+                let v: Value = serde_json::from_slice(&response(
+                    s,
+                    raw.as_bytes(),
+                    ws.then_some(subscription),
+                    log,
+                ))
+                .unwrap();
+                assert_eq!(v["id"], id);
+                if ws {
+                    assert_eq!(v["type"], "response")
+                }
+                v
+            };
+            let empty = request(&offline, &mut Subscription::default());
+            let status = if ws { &empty } else { &empty["result"] };
+            match id {
+                "ping" | "info" | "state" => assert_eq!(status["status"], "success"),
+                "unsupported" => assert_eq!(status["error"], "unknownCmd"),
+                _ => assert_eq!(status["error"], "noNetwork", "{id}"),
+            }
+            let reply = request(&state, &mut sub);
+            let result = &reply["result"];
+            let status = if ws { &reply } else { result };
+            if !matches!(id, "bad" | "unsupported") {
+                assert_eq!(status["status"], "success", "{id}")
+            }
+            let tx = &f["headers"][2]["raw"][0];
+            match id {
+                "ping" => assert_eq!(result, &json!({"status":"success"})),
+                "info" => assert_eq!(result["info"]["complete_ledgers"], format!("42-{tip}")),
+                "state" => assert_eq!(result["state"]["validated_ledger"]["seq"], tip),
+                "closed" | "latest" => assert_eq!(result["ledger_index"], tip),
+                "ids" => assert_eq!(result["ledger"]["transactions"][0], tx["hash"]),
+                "pairs" => assert_eq!(&result["ledger"]["transactions"][0], tx),
+                "expanded" => assert_eq!(result["ledger"]["transactions"][0]["hash"], tx["hash"]),
+                "tx" => assert_eq!(result["meta_blob"], tx["meta_blob"]),
+                "entry" => assert_eq!(result["tx"], tx["tx_blob"]),
+                "start" => {
+                    assert_eq!(sub.cursor, tip);
+                    assert!(sub.binary && sub.ledger && sub.tx);
+                }
+                "stop" => assert!(!sub.tx && !sub.ledger),
+                "bad" => assert_eq!(status["error"], "invalidParams"),
+                "unsupported" => assert_eq!(status["error"], "unknownCmd"),
+                _ => panic!("missing expectation for request {id}"),
+            }
+        }
+    }
+    assert_eq!(ids.len(), 14);
+}
+pub(crate) mod account;
+pub(crate) mod expand;
+pub(crate) mod server;

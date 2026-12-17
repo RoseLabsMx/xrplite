@@ -1,0 +1,22 @@
+services:
+  xrplite:
+    build:
+      context: ..
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 2
+    mem_limit: 5g
+    pids_limit: 128
+    logging:
+      driver: local
+      options:
+        max-size: 20m
+        max-file: '5'
+    stop_grace_period: 2m
+    volumes:
+      - node:/var/lib/xrplite
+      - ./xrplite.cfg:/etc/xrplite/xrplite.cfg:ro
+volumes:
+  node: {}

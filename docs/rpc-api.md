@@ -1,0 +1,163 @@
+# Local HTTP and WebSocket API
+
+The [autonomous node](../README.md#quick-start) exposes both listeners in [the example configuration](../deploy/xrplite.cfg). The local `ledger_provenance` method accepts ledger selectors and returns `ledger_index`, `direct_quorum` and `supporting_sequence`. An ancestor is bound to its supporting descendant by verified parent links.
+
+| Method | Transport | Data needed |
+|---|---|---|
+| `ping`, `version` | HTTP, WS | None |
+| `server_info`, `server_state` | HTTP, WS | None. Coverage fields depend on the store |
+| `ledger_closed` | HTTP, WS | Fresh complete tip |
+| `ledger`, `ledger_header` | HTTP, WS | Retained ledger or fresh complete tip |
+| `tx`, `transaction_entry` | HTTP, WS | Retained transactions. Use `binary:true` for exact wire bytes |
+| `account_info`, `ledger_entry` | HTTP, WS | Optional verified AccountRoot proofs |
+| `subscribe`, `unsubscribe` | WS | Available coverage. Starting a subscription also requires a fresh tip |
+
+There are no fee, submission, signing, admin, SQL or attestation methods. Clients should check returned status and fields before advancing a cursor.
+
+The `version` method reports the supported range using semantic strings in v1 and numeric bounds in v2. `ledger_header` accepts the ledger selectors and returns both `ledger_data` and the decoded `ledger`. Inside decoded headers `ledger_index` is a string in v1 and a number in v2. Nonzero close times include ISO and human-readable forms. The top-level index is numeric. V2 JSON transaction subscriptions use `tx_json`, `meta` and a separate hash. Known xrpld errors include `error_code` and `error_message` in addition to the error token.
+
+## Connect
+
+- **HTTP** uses one HTTP/1.1 POST to `http://127.0.0.1:5005/` per connection. Send Content-Length. No chunked uploads, compression, Expect, Upgrade or Origin. The body accepts `method`, optional `id`, and `params` omitted, null, empty or a one-element array of options. No batching.
+- **WebSocket** uses `ws://127.0.0.1:6006/`. Send one JSON text object with `command`, optional `id` and options at the top level. Use a non-browser client without Origin. Match responses by `id` and process pushed events separately.
+- Both listeners require a loopback Host with the configured port. Use `127.0.0.1`, `[::1]` or `localhost`. No authentication or TLS is provided locally. The request limit is 8 KiB. HTTP headers have a separate 8 KiB limit. The default concurrent connection limit shared by both transports is four. Set `clients` to 1–16. The deployment example reserves 12 slots for ten clients and two monitoring connections. Store operations still share the writer lock.
+
+```sh
+curl -sS http://127.0.0.1:5005/ -H 'Content-Type: application/json' -d '{"method":"ping","id":1}'
+```
+
+HTTP success puts `status` inside `result`. A valid HTTP exchange can return HTTP 200 with a method error. WebSocket replies put `status` and `type:"response"` at the top level. Non-null IDs are echoed after successful request parsing. Examples of replies follow.
+
+```jsonl
+{"id":1,"result":{"status":"success"}}
+{"id":2,"result":{"status":"error","error":"noNetwork"}}
+{"id":3,"type":"response","status":"success","result":{}}
+{"id":4,"type":"response","status":"error","error":"notReady"}
+```
+
+## Health and coverage
+
+Each line in a request block is a separate request. The examples with ledger 44 and its transaction use the [synthetic fixture](../tests/fixtures/rpc.json). Substitute a sequence and transaction ID that your own store retains.
+
+```jsonl
+{"id":"ping","method":"ping"}
+{"id":"info","method":"server_info","params":null}
+{"id":"state","command":"server_state"}
+{"id":"closed","command":"ledger_closed"}
+```
+
+`ping` returns an empty result apart from HTTP status. The other health methods return `result.info` or `result.state` with `build_version`, `network_id`, `server_state`, `complete_ledgers` and `unanchored_peer_hint`. The optional hint value can be null. It has no authority.
+
+| `server_state` | Meaning |
+|---|---|
+| `connecting`, `waiting_for_lists`, `halted` | Inspect peer diversity, list freshness, coverage, disk health and the journal before relying on a tip. |
+| `syncing` | Awaiting first complete body, joining a gap, or lacking a current tip under local freshness checks. |
+| `tracking` | Complete through the supported tip with a close age of 0 through `max_age` seconds inclusive, default 30. Includes `validated_ledger` with `seq`, `hash` and `age` in seconds. |
+
+Optional `missing_ledgers` identifies a staged join gap. `backfill_target` is the next wanted predecessor and `advertised_sources` counts recent peer claims covering it. Neither peer claims nor missing claims establish availability.
+
+A range such as `"42-49"` is inclusive. `ledger_closed` returns `ledger_index`, `ledger_hash` and `ledger_time` in Ripple seconds. A recent close alone cannot prove network freshness. A local `validated:true` means the complete body matched and the header has direct local quorum support or verified ancestry from a supported descendant. XRPLite does not independently execute transactions. See [what the evidence establishes](trust-model.md#authorization).
+
+## Ledger reads
+
+```jsonl
+{"id":"latest","method":"ledger","params":[{"ledger_index":"validated"}]}
+{"id":"ids","command":"ledger","ledger_index":"44","transactions":true}
+{"id":"pairs","method":"ledger","params":[{"api_version":2,"ledger_index":44,"transactions":true,"expand":true,"binary":true}]}
+{"id":"expanded","method":"ledger","params":[{"ledger_index":"44","transactions":true,"expand":true,"owner_funds":false}]}
+```
+
+Use either `ledger_index` or `ledger_hash`. An omitted selector, `"closed"` or `"validated"` requires the fresh complete tip. A numeric index or decimal string selects retained history without the age check. A 64-digit hex hash searches all indexed retained bodies. There is no `"current"` open ledger. `api_version` accepts 1 (default) or 2. Boolean options default to false. `owner_funds:true` is unsupported.
+
+Success includes `ledger_index`, `ledger_hash`, `validated` and `ledger`. With `binary:false`, the ledger contains `closed`, `ledger_index`, `ledger_hash`, `parent_hash`, `parent_close_time`, `close_time`, `total_coins` as a decimal string, `close_time_resolution`, `close_flags`, `account_hash` and `transaction_hash`. Binary responses instead contain `closed` and `ledger_data`, the unprefixed 118-byte header as hex. Transaction selection is independent of the header encoding.
+
+| Options | `ledger.transactions` |
+|---|---|
+| `transactions:false` | Omitted. Requesting `expand:true` in this case is invalid |
+| `transactions:true`, `expand:false` | Array of transaction IDs |
+| `transactions:true`, `expand:true`, `binary:true` | Rows with `tx_blob` and either `meta` (v1) or `hash` and `meta_blob` (v2), all hex. Budget of 7 MiB counting raw transaction and metadata bytes plus 100 per row |
+| `transactions:true`, `expand:true`, `binary:false` | Expanded rows in transaction hash order. Use metadata TransactionIndex for execution order. V1 uses `hash` and `metaData`. V2 uses `hash`, `tx_json`, `meta`, ledger identity and ISO close time |
+
+Expanded replies use the structural protocol registry and exact amounts. The decoder handles STNumber decimal strings, XChainBridge doors and issues, and MPT issues. Successful MPTokenIssuanceCreate metadata includes `mpt_issuance_id` derived from the created issuance. Unsupported wire shapes fail the request. Complete JSON equivalence remains under differential review. The separate classic adapter remains offline.
+
+## Transaction reads
+
+```jsonl
+{"id":"tx","method":"tx","params":[{"transaction":"FE0C544B49E0AEFDBD2B6132AD14E753F34B7A726ED25F750C189BF02AFD842F","min_ledger":42,"max_ledger":44,"binary":true,"api_version":2}]}
+{"id":"entry","command":"transaction_entry","tx_hash":"FE0C544B49E0AEFDBD2B6132AD14E753F34B7A726ED25F750C189BF02AFD842F","ledger_index":44,"binary":true}
+```
+
+Alternatively, `tx` accepts `ctid` alone with optional `api_version` and `binary`. Use 16 uppercase hexadecimal characters. The encoded network must match the guarded policy. The encoded position must uniquely identify a committed metadata index within the exact selected body.
+
+Supply a 64-digit hex ID in `transaction` for `tx` or `tx_hash` for `transaction_entry`. The latter always selects one ledger with the selector rules above. For `tx`, use a single selector or an inclusive `min_ledger` and `max_ledger` range. Without a selector the index searches retained coverage newest first, checking at most 16 candidate bodies and 64 MiB of pairs against the full ID. The upper bound defaults to the last complete body, even when stale. The lower bound defaults to the first retained ledger. A miss with an implicit lower bound returns `unavailable`.
+
+Binary results include `hash`, `ledger_index`, `ledger_hash`, `validated` and either `tx` and `meta` (v1) or `tx_blob` and `meta_blob` (v2). For expanded JSON, v1 `tx` returns a flat transaction with `hash`, `meta`, `date`, `ledger_index` and `validated`. V1 `transaction_entry` wraps `tx_json` and `metadata`. V2 wraps `tx_json` and `meta` for both methods with the hash at result level.
+
+## WebSocket subscriptions
+
+```jsonl
+{"id":"start","command":"subscribe","streams":["ledger","transactions"],"binary":true}
+{"id":"stop","command":"unsubscribe","streams":["ledger","transactions"]}
+```
+
+Use a nonempty array containing `ledger`, `transactions` or both. The first subscription acknowledges the current tip with the same fields as `ledger_closed`. Notifications start at the next complete ledger. Unsubscribe returns an empty result. For transactions use `binary:true` or request expanded rows.
+
+- `type:"transaction"` includes `ledger_index`, `ledger_hash`, `validated:true` and `status:"closed"`. Binary events are a local extension carrying `hash`, `tx_blob` and `meta_blob`. Classic events carry `transaction` and `meta`.
+- `type:"ledgerClosed"` includes the three fields from `ledger_closed`. When both streams are active the transaction events for that ledger come first.
+
+Pending evidence or incomplete backfill can pause delivery. A gap, stale tip, unsupported projection, more than 4,096 transaction notifications for a ledger or a slow write can close the session. Connections last at most one hour or 4,096 incoming text and ping/pong messages. Track the last complete sequence, resubscribe and reconcile missed ledgers with explicit historical reads. There is no durable subscription cursor.
+
+## Errors
+
+```jsonl
+{"id":"unsupported","command":"submit"}
+{"id":"bad","method":"ledger","params":[{"expand":true}]}
+```
+
+| Error | Meaning |
+|---|---|
+| `unknownCmd` | Unknown method or an HTTP subscription attempt with available coverage |
+| `invalidParams` | Invalid JSON shape, unknown option, unsupported version or incompatible options |
+| `noNetwork` | No guarded store is configured |
+| `notReady` | No complete range, an outstanding trust record or failed latest-tip check |
+| `lgrNotFound` | Outside retained coverage or the bounded hash search |
+| `txnNotFound` | No match in the explicitly searched ledger or bounded interval |
+| `notSupported` | Requested expansion or stream encoding unavailable |
+| `tooBusy` | Response assembly or scan exceeded its budget |
+| `unavailable` | Implicit search miss, projection, storage or other unclassified failure |
+
+Checks run in order, so unavailable coverage can prevent later parameter checks. Transport errors and oversize requests may close the connection without any JSON reply. Never interpret a timeout, missing ledger or bounded search miss as global transaction absence.
+
+The example requests are exercised by `cargo test --offline --locked --bin xrplite rpc::documented_requests`. The test uses local synthetic data and also checks behavior without a store.
+
+
+## Optional account state
+
+Set `account_proofs=true` in `[node]` and reserve one more outgoing peer, at least three distinct IPs overall. Requests reveal a state path to the selected peer. One lookup can be in flight. After a cache miss wait at least one second between successful requests, ten seconds from the start of a failed attempt. High load can return `tooBusy`. The cache holds up to 64 exact ledger-hash and key pairs. The worker rechecks guarded coverage after network I/O.
+
+Use a classic address with the usual ledger selector. `account_info` supports `account` and returns `account_data`. `ledger_entry` supports `account_root` and returns `node` or `node_binary` with `binary:true`. No queue, signing lists or open ledger are supported. Only verified exclusion returns `actNotFound` (19) or `entryNotFound` (98). Missing witnesses return an availability error.
+
+```json
+{"method":"ledger_entry","params":[{"account_root":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh","ledger_index":109048300,"binary":true}]}
+```
+
+## Optional local metrics
+
+Set `prometheus=true` in `[node]` to enable `GET /metrics` on local HTTP listeners. The same loopback Host, Origin rejection and client limits apply. Use `xrplite_bodies_through`, `xrplite_first_retained`, `xrplite_pending_repairs`, `xrplite_join_pending` and `xrplite_available_bytes` to monitor progress. The gauges `xrplite_recent_peers` and `xrplite_peer_subnets` show recent activity. The counters `xrplite_peer_failures_total` and `xrplite_backfilled_total` count peer failures and successful historical commits since startup. Watch `xrplite_guard_available_bytes` for the guard volume and `xrplite_history_paused` for disk pauses. A priority gap join can continue when optional history has paused. Peer hints have no authority. Inspect `server_info` for a fresh validated tip.
+
+The node also exposes these process-local overlay metrics. They carry no endpoint labels.
+
+| Name | Meaning |
+|---|---|
+| `xrplite_peer_sessions` | Signed overlay sessions currently held by the node, including idle acquisition connections. A connection can be held until the next use detects a disconnect. |
+| `xrplite_overlay_received_bytes_total` | Bytes in fully read overlay frames, including six-byte frame headers. |
+| `xrplite_overlay_sent_bytes_total` | Bytes in fully written overlay frames, including headers. |
+| `xrplite_ledger_requests_total` | Outgoing GetLedger frames across all monitored routes, including history and state requests. |
+
+Byte counts exclude TCP, TLS, handshakes, incomplete frames and RPC. Session count can differ from recent activity because an old connection can close while its peer still appears in the activity window.
+
+## Proxy restrictions
+
+Each port defaults to loopback. To place a listener behind a private reverse proxy set its `ip` and `trusted_proxy` to distinct private IPv4 addresses in that port section. Only the exact proxy source IP is accepted. Forwarded headers have no authority. Set the upstream Host to localhost with the node port. Terminate TLS, authenticate clients, restrict routes including metrics and apply per-client limits at the proxy. Isolate the unencrypted internal link. Never publish the node socket directly.
+
+A shared limit allows 64 accepted connections and WebSocket messages combined per one-second window. Excess connections or sessions close. Limit concurrency independently with `clients` in [node].

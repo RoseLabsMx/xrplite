@@ -1,0 +1,11 @@
+# Roadmap
+
+XRPLite is experimental. Further work focuses on the read-only Mainnet node.
+
+* Measure notification and publication latency over wired and wireless networks with independent, colocated reference nodes.
+* Investigate long-lived acquisition sessions and bounded prefetch without increasing peer load or changing publication checks.
+* Qualify sustained synchronization, long retention windows, recovery under resource pressure and transaction lookup accuracy.
+* Expand differential coverage of protocol changes and RPC responses.
+* Complete independent security and licensing reviews before distributing release binaries or recommending production use.
+
+Signing, participation in consensus, transaction execution and full state replication remain outside scope.

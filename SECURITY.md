@@ -1,0 +1,9 @@
+# Security policy
+
+XRPLite is experimental. Security fixes target the main branch. There are no supported production releases.
+
+Use **Security → Report a vulnerability** on the hosting repository when private vulnerability reporting is available. Otherwise ask a maintainer for a private channel without disclosing details. Keep exploitable reports out of public issues and pull requests.
+
+Include the affected revision, platform, impact, a minimal reproduction using synthetic or public data, and any known mitigation. Redact credentials, peer identities, nonpublic network addresses and filesystem paths. Never send an overlay key, database or full node log.
+
+Treat acceptance of unsupported ledgers, inconsistent replay, resource exhaustion and unintended network exposure as security concerns. Keep RPC on loopback and isolate experimental state from production services.
