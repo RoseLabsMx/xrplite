@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* Add paired Mainnet observations, direct publication timings, peer pressure counters and Linux cgroup resource measurements.
+* Wake the idle writer on signed support and retain checked parent nodes across route changes. Keep subscriptions open through brief future close times without sending data early.
+* Permit live-only comparisons with `optional_history=false`. Required repairs and joins remain active.
+* Include metadata-derived compact transaction IDs in expanded ledger results.
+* Add an offline history packer and `check-bundle` comparison. Neither changes node coverage.
+
 * Keep checking the clock during slow acquisitions, recheck both publishers after clock faults and explain validator-list waits in RPC.
 * Follow XRP Ledger Mainnet with signed validator lists, quorum checks and transaction commitment verification.
 * Retain and backfill verified history with bounded storage, recovery checks and offline compaction.

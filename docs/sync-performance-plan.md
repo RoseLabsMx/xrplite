@@ -1,6 +1,8 @@
 # M26 implementation plan for live latency and historical throughput
 
-**Decision proposed for XRPLite at `f82a142`**
+**Initial proposal for XRPLite at `f82a142`**
+
+See the [M26 results](m26-results.md) for implemented changes, baseline data and remaining dependencies.
 
 Keep the autonomous overlay responsible for live evidence, bootstrap, joins, repairs and ordinary history. Use spare local capacity to reduce time spent waiting for proofs and the writer. For sustained 10 historical ledgers/s, add an optional, rate-limited source of complete, untrusted historical bodies. Qualify 15/s separately. No source of bodies can authorize a ledger.
 
