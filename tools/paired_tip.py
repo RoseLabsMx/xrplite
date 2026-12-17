@@ -142,6 +142,8 @@ def report(pairs, measures=(), max_age=30):
     rtts, ages, reported = ([], []), ([], []), ([], [])
     lag, offsets, skew = [], [], []
     outage = longest = 0
+    behind = None
+    recoveries = []
     for utc, a, b in pairs:
         counts["scheduled"] += 1
         ok = []
@@ -163,6 +165,9 @@ def report(pairs, measures=(), max_age=30):
             ok.append(row["ready"] and row["age"] <= max_age)
         if not ok[1]:
             counts["reference_unavailable"] += 1
+            if behind is not None:
+                counts["interrupted_recoveries"] += 1
+                behind = None
             outage = 0
             continue
         counts["reference_healthy"] += 1
@@ -177,6 +182,13 @@ def report(pairs, measures=(), max_age=30):
         if gap > .1:
             counts["skew_over_100ms"] += 1
             continue
+        at = max(a["end"], b["end"])
+        if a["seq"] < b["seq"]:
+            if behind is None:
+                behind = at
+        elif behind is not None:
+            recoveries.append(at-behind)
+            behind = None
         lag.append(b["seq"]-a["seq"])
         for i, row in enumerate((a, b)):
             reported[i].append(row["age"])
@@ -191,7 +203,10 @@ def report(pairs, measures=(), max_age=30):
     lo = max(next(iter(side)) for side in first)
     shared = sorted(n for n in first[1] if n > lo and n in first[0])
     delays = [first[0][n]-first[1][n] for n in shared]
+    if behind is not None:
+        counts["unfinished_recoveries"] += 1
     return dict(counts=dict(counts), max_unavailable_polls=longest,
+                regained_parity_s=stats(recoveries),
                 paired=len(lag), skew_ms=stats(skew), lag_counts=dict(sorted(Counter(lag).items())),
                 first_polled_delay_s=stats(delays), skipped_reference_sequences=sum(
                     n-m-1 for m, n in zip(first[1], list(first[1])[1:])),
@@ -275,6 +290,37 @@ def streams_report(streams, pairs):
                 unmatched_lite=len(a)-len(delays))
 
 
+def diagnostics(report):
+    # These are per-window observations, never an overall qualification.
+    counts = report["counts"]
+    healthy = counts["reference_healthy"]
+    ready = healthy - counts.get("local_unavailable", 0)
+    within = sum(v for k, v in report["lag_counts"].items() if k <= 1)
+    stream = report.get("streams", {})
+    closes = stream.get("reference_closes", 0)
+    missed = stream.get("unmatched_reference", 0)
+    issues = []
+    if counts["scheduled"] < 3600:
+        issues.append("short_window")
+    if healthy != counts["scheduled"]:
+        issues.append("reference_gaps")
+    if counts.get("skew_over_100ms") or counts.get("missing_headers"):
+        issues.append("incomplete_pairs")
+    if report["missed_metrics"] or not report["history"]:
+        issues.append("incomplete_metrics")
+    if not closes or not stream.get("delay_s"):
+        issues.append("missing_stream_pairs")
+    if any(stream.get(side, {}).get(key) for side in ("lite", "reference")
+           for key in ("errors", "skipped")):
+        issues.append("stream_interruption")
+    if missed:
+        issues.append("unmatched_reference_events")
+    return dict(fresh_pct=round(100*ready/healthy, 4),
+                within_one_pct=round(100*within/healthy, 4),
+                matched_stream_pct=round(100*(closes-missed)/closes, 4) if closes else None,
+                limitations=issues)
+
+
 def observe(lite, reference, seconds, sockets=()):
     stop = Event()
     queues = [Queue(maxsize=8192) for _ in sockets]
@@ -291,6 +337,7 @@ def observe(lite, reference, seconds, sockets=()):
         require(not any(q.full() for q in queues))
         events = [[q.get_nowait() for _ in range(q.qsize())] for q in queues]
         result["streams"] = streams_report(events, pairs)
+    result["diagnostics"] = diagnostics(result)
     return result
 
 

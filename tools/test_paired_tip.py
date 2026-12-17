@@ -20,6 +20,25 @@ class Paired(unittest.TestCase):
         self.assertEqual(result["lite"]["common_clock_age_s"]["median"], 1)
         self.assertEqual(result["reference"]["reported_age_s"]["min"], 1)
 
+    def test_recovery_and_unmatched(self):
+        from paired_tip import diagnostics
+        pairs = [(EPOCH+43, row(10, 0), row(10, 0)),
+                 (EPOCH+44, row(10, 1), row(11, 1)),
+                 (EPOCH+45, {}, row(11, 2)),
+                 (EPOCH+46, row(11, 3), row(11, 3))]
+        result = report(pairs)
+        self.assertEqual(result["regained_parity_s"]["median"], 2)
+        result["missed_metrics"] = 1
+        result["streams"] = dict(reference_closes=4, unmatched_reference=1,
+                                 lite=dict(errors=1), delay_s=dict(n=3))
+        d = diagnostics(result)
+        self.assertEqual(d["fresh_pct"], 75)
+        self.assertEqual(d["within_one_pct"], 75)
+        self.assertEqual(d["matched_stream_pct"], 75)
+        self.assertIn("stream_interruption", d["limitations"])
+        self.assertIn("short_window", d["limitations"])
+        self.assertIn("incomplete_metrics", d["limitations"])
+
     def test_missing_and_skewed(self):
         pairs = [(EPOCH+43, row(10, 0), row(10, 0)), (EPOCH+44, {}, row(11, 1)),
                  (EPOCH+45, row(11, 2, age=31), row(11, 2)),
