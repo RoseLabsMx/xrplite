@@ -146,7 +146,12 @@ fn details(h: &RawLedgerHeader, v2: bool) -> Result<Value> {
 fn expanded(st: &mut chain::Chain, seq: u32) -> Result<Vec<Value>> {
     expand::rows(&st.checked_body(seq)?.pairs()?)
 }
-fn transactions(st: &mut chain::Chain, n: u32, p: &Params) -> Result<Vec<Value>> {
+fn transactions(
+    st: &mut chain::Chain,
+    n: u32,
+    p: &Params,
+    ledger_response: bool,
+) -> Result<Vec<Value>> {
     if p.expand && !p.binary {
         let mut rows = expanded(st, n)?;
         rows.sort_unstable_by(|a, b| a["hash"].as_str().cmp(&b["hash"].as_str()));
@@ -163,6 +168,29 @@ fn transactions(st: &mut chain::Chain, n: u32, p: &Params) -> Result<Vec<Value>>
                 *row = json!({"tx_json":tx,"meta":meta,"hash":hash,"ledger_index":n,"ledger_hash":header.hash().to_string(),"validated":true,"close_time_iso":iso(header)?});
             }
         }
+        if ledger_response {
+            // expand::rows has already checked a unique, in-range position
+            // for each row. Hash sort order is unrelated to execution order.
+            let meta = if p.api_version == Some(2) {
+                "meta"
+            } else {
+                "metaData"
+            };
+            for row in &mut rows {
+                let index = u32::try_from(
+                    row[meta]["TransactionIndex"]
+                        .as_u64()
+                        .ok_or("unavailable")?,
+                )?;
+                row["ctid"] = xrplite::protocol::Ctid {
+                    sequence: n,
+                    index,
+                    network: 0,
+                }
+                .encode()?
+                .into();
+            }
+        }
         return Ok(rows);
     }
     let b = st.checked_body(n)?;
@@ -173,6 +201,8 @@ fn transactions(st: &mut chain::Chain, n: u32, p: &Params) -> Result<Vec<Value>>
         .map(|(tx, meta)| Ok((TransactionId::compute(tx)?.to_string(), tx, meta)))
         .collect::<Result<Vec<_>>>()?;
     pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let count = pairs.len();
+    let mut seen = std::collections::BTreeSet::new();
     pairs
         .into_iter()
         .map(|(hash, tx, meta)| {
@@ -181,11 +211,20 @@ fn transactions(st: &mut chain::Chain, n: u32, p: &Params) -> Result<Vec<Value>>
             }
             total += tx.len() + meta.len() + 100;
             require(total <= 7 << 20, "tooBusy")?;
-            Ok(if p.api_version == Some(2) {
+            let mut row = if p.api_version == Some(2) {
                 json!({"hash":hash,"tx_blob":hex(tx),"meta_blob":hex(meta)})
             } else {
                 json!({"tx_blob":hex(tx),"meta":hex(meta)})
-            })
+            };
+            if ledger_response {
+                let id = xrplite::protocol::Ctid::for_pair(n, 0, tx, meta)?;
+                require(
+                    (id.index as usize) < count && seen.insert(id.index),
+                    "unavailable",
+                )?;
+                row["ctid"] = id.encode()?.into();
+            }
+            Ok(row)
         })
         .collect()
 }
@@ -503,7 +542,7 @@ fn dispatch(
             };
             let hash = h.hash().to_string();
             if p.transactions {
-                body["transactions"] = Value::Array(transactions(st, n, &p)?)
+                body["transactions"] = Value::Array(transactions(st, n, &p, true)?)
             }
             Ok(json!({"ledger_index":n,"ledger_hash":hash,"validated":true,"ledger":body}))
         }
@@ -575,7 +614,7 @@ fn notifications_at(
             api_version: (sub.binary || sub.v2).then_some(2),
             ..Default::default()
         };
-        let rows = transactions(st, next, &p)?;
+        let rows = transactions(st, next, &p, false)?;
         require(rows.len() <= 4096, "tooBusy")?;
         for mut t in rows {
             let mut event = json!({"type":"transaction","ledger_index":next,"ledger_hash":hash,"validated":true,"status":"closed"});
@@ -980,7 +1019,11 @@ fn documented_requests() {
                 "state" => assert_eq!(result["state"]["validated_ledger"]["seq"], tip),
                 "closed" | "latest" => assert_eq!(result["ledger_index"], tip),
                 "ids" => assert_eq!(result["ledger"]["transactions"][0], tx["hash"]),
-                "pairs" => assert_eq!(&result["ledger"]["transactions"][0], tx),
+                "pairs" => {
+                    let mut expected = tx.clone();
+                    expected["ctid"] = "C000002C00000000".into();
+                    assert_eq!(result["ledger"]["transactions"][0], expected);
+                }
                 "expanded" => assert_eq!(result["ledger"]["transactions"][0]["hash"], tx["hash"]),
                 "tx" => assert_eq!(result["meta_blob"], tx["meta_blob"]),
                 "entry" => assert_eq!(result["tx"], tx["tx_blob"]),
@@ -1038,4 +1081,37 @@ fn future_close_preserves_cursor_without_publishing() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn compact_ids_follow_metadata_in_all_ledger_projections() {
+    let dir = support::Paths::new();
+    let (mut st, _) = chain::rpc_fixture(&dir);
+    let mut reference = Vec::new();
+    for (v, binary) in [(1, false), (2, false), (1, true), (2, true)] {
+        let rows = transactions(
+            &mut st,
+            43,
+            &Params {
+                expand: true,
+                binary,
+                api_version: Some(v),
+                ..Params::default()
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 83);
+        if reference.is_empty() {
+            for row in &rows {
+                let i = row["metaData"]["TransactionIndex"].as_u64().unwrap();
+                reference.push(format!("C000002B{i:04X}0000"));
+            }
+            assert!(reference.windows(2).any(|w| w[0] > w[1]));
+        }
+        for (row, expected) in rows.iter().zip(&reference) {
+            assert_eq!(row["ctid"], expected.as_str());
+            assert!(row["tx_json"].get("ctid").is_none());
+        }
+    }
 }

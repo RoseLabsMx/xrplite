@@ -77,8 +77,8 @@ Success includes `ledger_index`, `ledger_hash`, `validated` and `ledger`. With `
 |---|---|
 | `transactions:false` | Omitted. Requesting `expand:true` in this case is invalid |
 | `transactions:true`, `expand:false` | Array of transaction IDs |
-| `transactions:true`, `expand:true`, `binary:true` | Rows with `tx_blob` and either `meta` (v1) or `hash` and `meta_blob` (v2), all hex. Budget of 7 MiB counting raw transaction and metadata bytes plus 100 per row |
-| `transactions:true`, `expand:true`, `binary:false` | Expanded rows in transaction hash order. Use metadata TransactionIndex for execution order. V1 uses `hash` and `metaData`. V2 uses `hash`, `tx_json`, `meta`, ledger identity and ISO close time |
+| `transactions:true`, `expand:true`, `binary:true` | Rows with `ctid`, `tx_blob` and either `meta` (v1) or `hash` and `meta_blob` (v2), all hex. Budget of 7 MiB counting raw transaction and metadata bytes plus 100 per row |
+| `transactions:true`, `expand:true`, `binary:false` | Expanded rows in transaction hash order. Each includes a top-level `ctid` derived from the ledger sequence, committed metadata TransactionIndex and Mainnet ID. Use TransactionIndex for execution order. V1 uses `hash` and `metaData`. V2 uses `hash`, `tx_json`, `meta`, ledger identity and ISO close time |
 
 Expanded replies use the structural protocol registry and exact amounts. The decoder handles STNumber decimal strings, XChainBridge doors and issues, and MPT issues. Successful MPTokenIssuanceCreate metadata includes `mpt_issuance_id` derived from the created issuance. Unsupported wire shapes fail the request. Complete JSON equivalence remains under differential review. The separate classic adapter remains offline.
 
