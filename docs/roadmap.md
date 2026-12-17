@@ -1,6 +1,6 @@
 # Roadmap
 
-XRPLite is experimental. Further work focuses on the read-only Mainnet node.
+XRPLite is experimental. Further work focuses on the read-only Mainnet node. The [M26 implementation plan](sync-performance-plan.md) covers paired tip measurements, safe historical acquisition and qualification on a two-CPU host.
 
 * Evaluate [backfill throughput](testing.md#backfill-qualification) at 10 ledgers/s, preferably 15, conditional on peer safety. Current public overlay budgets rule out these rates for nonempty ledgers. Investigate consented bulk delivery with independent verification before considering higher throughput.
 * Measure notification and publication latency over wired and wireless networks with independent, colocated reference nodes.

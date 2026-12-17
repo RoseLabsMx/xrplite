@@ -19,7 +19,7 @@ brew install pkg-config cmake openssl@3
 export OPENSSL_DIR="$(brew --prefix openssl@3)"
 ```
 
-From the checkout, run `cargo build --locked --release` and `target/release/xrplite version`. Use the [quick start](../README.md#quick-start) for a local trial. The local profile uses eight slots and retains at least one day and 25,000 ledgers. The server profile uses 20 slots, 15 days and 360,000 ledgers. Both bind HTTP and WebSocket to loopback.
+From the checkout, run `cargo build --locked --release` and `target/release/xrplite version`. Use the [quick start](../README.md#quick-start) for a local trial. The local profile uses eight slots and retains at least one day and 25,000 ledgers. The server profile uses 20 slots, 15 days and 360,000 ledgers. Both bind HTTP RPC and metrics to `0.0.0.0:5005` and WebSocket to `0.0.0.0:6006`. Restrict network access before startup. To keep a native install local, set `ip=127.0.0.1` in both port sections.
 
 ## Linux service
 
@@ -47,7 +47,14 @@ docker build -t xrplite:local .
 docker run --rm --network none xrplite:local check --config /etc/xrplite/xrplite.cfg
 ```
 
-On Linux, run the sample with host networking for access to the loopback listeners. Use either Compose or the standalone container. Do not run both on the same ports or share a writable store.
+Use either Compose or the standalone container. Both examples use bridge networking. Keep `ip=0.0.0.0` in both port sections inside the container. Do not run both examples on the same ports or share a writable store.
+
+| Client | HTTP RPC | Metrics | WebSocket |
+|---|---|---|---|
+| Same Compose network | `http://xrplite:5005/` | `http://xrplite:5005/metrics` | `ws://xrplite:6006/` |
+| Docker host | `http://127.0.0.1:5105/` | `http://127.0.0.1:5105/metrics` | `ws://127.0.0.1:6106/` |
+
+Remote clients use the Docker host's reachable name and published ports. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/) can expose both services externally. Restrict inbound access and protect public traffic with TLS, authentication and rate limits. To restrict published ports to the host, use `127.0.0.1:5105:5005` and `127.0.0.1:6106:6006`. Other containers sharing the network can still connect directly.
 
 ```sh
 docker compose -f deploy/compose.yaml config --quiet
@@ -56,9 +63,14 @@ docker compose -f deploy/compose.yaml logs -f
 ```
 
 ```sh
-docker run --name xrplite --network host --read-only --cap-drop ALL \
+docker run --name xrplite -p 5105:5005 -p 6106:6006 --read-only --cap-drop ALL \
   --security-opt no-new-privileges --stop-timeout 120 \
   --mount type=volume,source=xrplite-data,target=/var/lib/xrplite xrplite:local
 ```
 
-Compose mounts the server sample read-only and stores data in a named volume. Stop with `docker compose -f deploy/compose.yaml down` to retain the volume. The standalone example uses a separate volume. Port publishing alone cannot reach a listener bound to container loopback. Prefer the native build on macOS. Do not expose the unauthenticated listeners to the Internet.
+Compose mounts the server sample read-only and stores data in a named volume. Stop with `docker compose -f deploy/compose.yaml down` to retain the volume. The standalone example uses a separate volume. Check from the Docker host with these commands.
+
+```sh
+curl -fsS http://127.0.0.1:5105/ -H 'Content-Type: application/json' -d '{"method":"ping"}'
+curl -fsS http://127.0.0.1:5105/metrics
+```

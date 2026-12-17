@@ -1,4 +1,4 @@
-# Local HTTP and WebSocket API
+# HTTP and WebSocket API
 
 The [autonomous node](../README.md#quick-start) exposes both listeners in [the example configuration](../deploy/xrplite.cfg). The local `ledger_provenance` method accepts ledger selectors and returns `ledger_index`, `direct_quorum` and `supporting_sequence`. An ancestor is bound to its supporting descendant by verified parent links.
 
@@ -20,7 +20,7 @@ The `version` method reports the supported range using semantic strings in v1 an
 
 - **HTTP** uses one HTTP/1.1 POST to `http://127.0.0.1:5005/` per connection. Send Content-Length. No chunked uploads, compression, Expect, Upgrade or Origin. The body accepts `method`, optional `id`, and `params` omitted, null, empty or a one-element array of options. No batching.
 - **WebSocket** uses `ws://127.0.0.1:6006/`. Send one JSON text object with `command`, optional `id` and options at the top level. Use a non-browser client without Origin. Match responses by `id` and process pushed events separately.
-- Both listeners require a loopback Host with the configured port. Use `127.0.0.1`, `[::1]` or `localhost`. No authentication or TLS is provided locally. The request limit is 8 KiB. HTTP headers have a separate 8 KiB limit. The default concurrent connection limit shared by both transports is four. Set `clients` to 1–16. The deployment example reserves 12 slots for ten clients and two monitoring connections. Store operations still share the writer lock.
+- Both transports require one Host header and reject Origin. A listener bound to `0.0.0.0` accepts remote IPv4 clients and a hostname or IP address with an optional port, including a Docker service name or remapped host port. A loopback or trusted-proxy listener requires `127.0.0.1`, `[::1]` or `localhost` with the configured port. There is no authentication or TLS. The request limit is 8 KiB. HTTP headers have a separate 8 KiB limit. The default concurrent connection limit shared by both transports is four. Set `clients` to 1–16. The deployment example reserves 12 slots for ten clients and two monitoring connections. Store operations still share the writer lock.
 
 ```sh
 curl -sS http://127.0.0.1:5005/ -H 'Content-Type: application/json' -d '{"method":"ping","id":1}'
@@ -143,9 +143,9 @@ Use a classic address with the usual ledger selector. `account_info` supports `a
 {"method":"ledger_entry","params":[{"account_root":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh","ledger_index":109048300,"binary":true}]}
 ```
 
-## Optional local metrics
+## Optional metrics
 
-Set `prometheus=true` in `[node]` to enable `GET /metrics` on local HTTP listeners. The same loopback Host, Origin rejection and client limits apply. Use `xrplite_bodies_through`, `xrplite_first_retained`, `xrplite_pending_repairs`, `xrplite_join_pending` and `xrplite_available_bytes` to monitor progress. The gauges `xrplite_recent_peers` and `xrplite_peer_subnets` show recent activity. The counters `xrplite_peer_failures_total` and `xrplite_backfilled_total` count peer failures and successful historical commits since startup. Watch `xrplite_guard_available_bytes` for the guard volume and `xrplite_history_paused` for disk pauses. A priority gap join can continue when optional history has paused. Peer hints have no authority. Inspect `server_info` for a fresh validated tip.
+Set `prometheus=true` in `[node]` to enable `GET /metrics` on every HTTP listener. Metrics share the RPC bind address, Host checks, Origin rejection and client limits. Both example profiles enable metrics. Set `prometheus=false` to disable the endpoint. Use `xrplite_bodies_through`, `xrplite_first_retained`, `xrplite_pending_repairs`, `xrplite_join_pending` and `xrplite_available_bytes` to monitor progress. The gauges `xrplite_recent_peers` and `xrplite_peer_subnets` show recent activity. The counters `xrplite_peer_failures_total` and `xrplite_backfilled_total` count peer failures and successful historical commits since startup. Watch `xrplite_guard_available_bytes` for the guard volume and `xrplite_history_paused` for disk pauses. A priority gap join can continue when optional history has paused. Peer hints have no authority. Inspect `server_info` for a fresh validated tip.
 
 `xrplite_lists_ready` reports current list eligibility independently of peer diversity and tip freshness. `xrplite_clock_resets_total` counts failed clock checks since startup. `xrplite_list_refresh_age_seconds` is omitted if no nonnegative age is available.
 
@@ -189,6 +189,6 @@ Unavailable values are omitted. Process and capacity sampling runs outside the s
 
 ## Proxy restrictions
 
-Each port defaults to loopback. To place a listener behind a private reverse proxy set its `ip` and `trusted_proxy` to distinct private IPv4 addresses in that port section. Only the exact proxy source IP is accepted. Forwarded headers have no authority. Set the upstream Host to localhost with the node port. Terminate TLS, authenticate clients, restrict routes including metrics and apply per-client limits at the proxy. Isolate the unencrypted internal link. Never publish the node socket directly.
+Each port defaults to all IPv4 interfaces. Set `ip=127.0.0.1` explicitly for local clients only. To place a listener behind a private reverse proxy set its `ip` and `trusted_proxy` to distinct private IPv4 addresses in that port section. Only the exact proxy source IP is accepted. Forwarded headers have no authority. Set the upstream Host to localhost with the node port. Terminate TLS, authenticate clients, restrict routes including metrics and apply per-client limits at the proxy. Isolate the unencrypted internal link. Keep the restricted upstream socket private.
 
 A shared limit allows 64 accepted connections and WebSocket messages combined per one-second window. Excess connections or sessions close. Limit concurrency independently with `clients` in [node].

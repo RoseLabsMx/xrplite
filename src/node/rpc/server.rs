@@ -1,4 +1,4 @@
-//! Local, non-browser clients only. One POST per connection. Bounded WS sessions.
+//! Non-browser clients only. One POST per connection. Bounded WS sessions.
 use crate::*;
 use log::{Level, Log};
 use peer::Timed;
@@ -16,7 +16,42 @@ use tungstenite::{
     protocol::WebSocketConfig,
 };
 use worker::Shared;
-fn local(host: &str, port: u16) -> bool {
+fn wildcard(bind: SocketAddr) -> bool {
+    bind.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+}
+fn valid_host(host: &str, bind: SocketAddr) -> bool {
+    if wildcard(bind) {
+        // Docker can translate both the name and the port. Host is never
+        // used to authorize a client or to resolve an outbound destination.
+        let name = match host.rsplit_once(':') {
+            Some((name, port)) if !host.ends_with(']') => {
+                if !port.bytes().all(|b| b.is_ascii_digit())
+                    || !matches!(port.parse::<u16>(), Ok(1..))
+                {
+                    return false;
+                }
+                name
+            }
+            _ => host,
+        };
+        if let Some(ip) = name.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return ip.parse::<std::net::Ipv6Addr>().is_ok();
+        }
+        return name.len() <= 254
+            && name
+                .strip_suffix('.')
+                .unwrap_or(name)
+                .split('.')
+                .all(|label| {
+                    (1..=63).contains(&label.len())
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                });
+    }
+    let port = bind.port();
     [
         format!("127.0.0.1:{port}"),
         format!("[::1]:{port}"),
@@ -105,7 +140,7 @@ fn metrics(state: &Shared) -> Result<String> {
     }
     Ok(out)
 }
-fn http(mut stream: Timed, state: &Shared, port: u16, log: Log) -> Result<()> {
+fn http(mut stream: Timed, state: &Shared, bind: SocketAddr, log: Log) -> Result<()> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         require(head.len() < 8192, "header limit")?;
@@ -137,7 +172,7 @@ fn http(mut stream: Timed, state: &Shared, port: u16, log: Log) -> Result<()> {
             }
             "host" => {
                 require(
-                    !host && local(std::str::from_utf8(field.value)?, port),
+                    !host && valid_host(std::str::from_utf8(field.value)?, bind),
                     "invalid host",
                 )?;
                 host = true
@@ -175,7 +210,7 @@ fn http(mut stream: Timed, state: &Shared, port: u16, log: Log) -> Result<()> {
 fn ws(
     stream: Timed,
     state: &Shared,
-    port: u16,
+    bind: SocketAddr,
     stop: &AtomicBool,
     log: Log,
     budget: &std::sync::Mutex<Budget>,
@@ -195,7 +230,7 @@ fn ws(
                 || !headers
                     .get("host")
                     .and_then(|v| v.to_str().ok())
-                    .is_some_and(|h| local(h, port))
+                    .is_some_and(|h| valid_host(h, bind))
             {
                 let mut deny = tungstenite::http::Response::new(None);
                 *deny.status_mut() = tungstenite::http::StatusCode::FORBIDDEN;
@@ -251,14 +286,18 @@ pub fn validate(addr: SocketAddr, proxy: Option<Ipv4Addr>) -> Result<()> {
             (IpAddr::V4(bind), Some(peer)) => {
                 bind.is_private() && peer.is_private() && bind != peer
             }
-            (bind, None) => bind.is_loopback(),
+            (ip, None) => ip.is_loopback() || wildcard(addr),
             _ => false,
         },
-        "use loopback or private IPv4 with a trusted proxy",
+        "invalid listener",
     )
 }
-fn allowed(remote: IpAddr, proxy: Option<Ipv4Addr>) -> bool {
-    proxy.map_or_else(|| remote.is_loopback(), |ip| remote == IpAddr::V4(ip))
+fn allowed(bind: SocketAddr, remote: IpAddr, proxy: Option<Ipv4Addr>) -> bool {
+    match proxy {
+        Some(ip) => remote == IpAddr::V4(ip),
+        None if wildcard(bind) => remote.is_ipv4(),
+        None => remote.is_loopback(),
+    }
 }
 struct Budget(Instant, u32);
 impl Budget {
@@ -314,7 +353,9 @@ pub fn serve(
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(e) => return Err(e.into()),
             };
-            if !allowed(remote.ip(), *proxy)
+            // Accepted sockets can have a concrete local IP even on a wildcard listener.
+            let bind = l.local_addr()?;
+            if !allowed(bind, remote.ip(), *proxy)
                 || active.load(Ordering::Relaxed) >= max
                 || !budget.lock().map_err(|_| "RPC budget")?.take()
             {
@@ -325,20 +366,19 @@ pub fn serve(
             // below requires blocking mode even on short writes.
             tcp.set_nonblocking(false)?;
             idle = false;
-            let port = l.local_addr()?.port();
             let is_ws = *is_ws;
             let (s, flag, a) = (state.clone(), stop.clone(), active.clone());
             let failed = failed.clone();
             let budget = budget.clone();
             a.fetch_add(1, Ordering::Relaxed);
             thread::Builder::new()
-                .name("local-rpc".into())
+                .name("rpc-client".into())
                 .spawn(move || {
                     let stream = Timed(tcp, Instant::now() + Duration::from_secs(5));
                     let result = if is_ws {
-                        ws(stream, &s, port, &flag, log, &budget)
+                        ws(stream, &s, bind, &flag, log, &budget)
                     } else {
-                        http(stream, &s, port, log)
+                        http(stream, &s, bind, log)
                     };
                     if result.is_err() {
                         failed.fetch_add(1, Ordering::Relaxed);
@@ -365,8 +405,44 @@ mod tests {
         assert!(validate(a, None).is_err());
         assert!(validate("0.0.0.0:5005".parse().unwrap(), proxy).is_err());
         assert!(validate(a, Some("1.1.1.1".parse().unwrap())).is_err());
-        assert!(allowed("192.168.1.9".parse().unwrap(), proxy));
-        assert!(!allowed("192.168.1.10".parse().unwrap(), proxy));
+        assert!(allowed(a, "192.168.1.9".parse().unwrap(), proxy));
+        assert!(!allowed(a, "192.168.1.10".parse().unwrap(), proxy));
+        let any = "0.0.0.0:5005".parse().unwrap();
+        let local = "127.0.0.1:5005".parse().unwrap();
+        assert!(validate(any, None).is_ok());
+        for remote in ["192.0.2.1", "172.18.0.2"] {
+            let ip = remote.parse().unwrap();
+            assert!(allowed(any, ip, None));
+            assert!(!allowed(local, ip, None));
+        }
+        for host in [
+            "xrplite:5005",
+            "localhost:5105",
+            "rpc.example.org",
+            "192.0.2.1:5105",
+            "[::1]:5105",
+        ] {
+            assert!(valid_host(host, any));
+            assert!(!valid_host(host, local));
+            assert!(!valid_host(host, a));
+        }
+        for host in [
+            "",
+            ":5105",
+            "a..b",
+            "a:b:80",
+            "x:",
+            "x:0",
+            "x:+1",
+            "x:65536",
+            "x:80/path",
+            "a@b",
+            "a,b",
+            "x y",
+            "[bad]",
+        ] {
+            assert!(!valid_host(host, any), "{host}");
+        }
         let mut b = Budget(Instant::now(), 0);
         for _ in 0..64 {
             assert!(b.take());
@@ -375,10 +451,25 @@ mod tests {
     }
     #[test]
     fn transports() {
-        assert!(bind("0.0.0.0:0".parse().unwrap(), None).is_err());
-        let bind_local = || bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
-        let (http, ws) = (bind_local(), bind_local());
-        let (a, b) = (http.local_addr().unwrap(), ws.local_addr().unwrap());
+        check_transports("127.0.0.1:0".parse().unwrap());
+    }
+    #[test]
+    fn docker_transports() {
+        check_transports("0.0.0.0:0".parse().unwrap());
+    }
+    fn check_transports(addr: SocketAddr) {
+        let (http, ws) = (bind(addr, None).unwrap(), bind(addr, None).unwrap());
+        let target =
+            |l: &TcpListener| SocketAddr::from(([127, 0, 0, 1], l.local_addr().unwrap().port()));
+        let (a, b) = (target(&http), target(&ws));
+        let (http_host, ws_host) = if wildcard(addr) {
+            (
+                "rpc.example.org:5105".to_owned(),
+                "localhost:6106".to_owned(),
+            )
+        } else {
+            (a.to_string(), b.to_string())
+        };
         let state = Arc::new(Mutex::new(worker::State {
             metrics: false,
             accounts: None,
@@ -417,7 +508,7 @@ mod tests {
         let req = r#"{"method":"server_info","params":null}"#;
         write!(
             s,
-            "POST / HTTP/1.1\r\nHost: {a}\r\nContent-Length: {}\r\n\r\n{req}",
+            "POST / HTTP/1.1\r\nHost: {http_host}\r\nContent-Length: {}\r\n\r\n{req}",
             req.len()
         )
         .unwrap();
@@ -427,13 +518,31 @@ mod tests {
         assert!(!body.contains("validated_ledger"));
         let mut m = TcpStream::connect(a).unwrap();
         m.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        write!(m, "GET /metrics HTTP/1.1\r\nHost: {a}\r\n\r\n").unwrap();
+        let scrape_host = if wildcard(addr) {
+            "xrplite:5005"
+        } else {
+            &http_host
+        };
+        write!(m, "GET /metrics HTTP/1.1\r\nHost: {scrape_host}\r\n\r\n").unwrap();
         let mut reply = String::new();
         m.read_to_string(&mut reply).unwrap();
         assert!(reply.contains("xrplite_unanchored_hint 100"));
         assert!(!reply.contains("xrplite_bodies_through"));
+        for extra in ["Origin: https://example.org", "Host: other.example.org"] {
+            let mut client = TcpStream::connect(a).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            write!(
+                client,
+                "GET /metrics HTTP/1.1\r\nHost: {scrape_host}\r\n{extra}\r\n\r\n"
+            )
+            .unwrap();
+            assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
+        }
         let (mut ws, _) =
-            tungstenite::client(format!("ws://{b}/"), TcpStream::connect(b).unwrap()).unwrap();
+            tungstenite::client(format!("ws://{ws_host}/"), TcpStream::connect(b).unwrap())
+                .unwrap();
         for (cmd, status) in [
             ("ping", "success"),
             ("submit", "error"),

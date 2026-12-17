@@ -161,7 +161,7 @@ fn parse(
         "invalid node settings",
     )?;
     let mut listeners = Vec::new();
-    let mut bound = BTreeSet::new();
+    let mut bound = BTreeSet::<SocketAddr>::new();
     for key in groups.remove("server").unwrap_or_default() {
         require(
             key.starts_with("port_") && listeners.len() < 4,
@@ -170,7 +170,7 @@ fn parse(
         let mut opts = options(groups.remove(key.as_str()).ok_or("unknown port section")?)?;
         let ip = opts
             .remove("ip")
-            .unwrap_or_else(|| "127.0.0.1".into())
+            .unwrap_or_else(|| "0.0.0.0".into())
             .parse()?;
         let addr = SocketAddr::new(ip, field(&mut opts, "port")?.parse()?);
         let ws = match field(&mut opts, "protocol")?.as_str() {
@@ -183,8 +183,14 @@ fn parse(
             .map(|v| v.parse())
             .transpose()?;
         server::validate(addr, proxy)?;
+        let overlaps = bound.iter().any(|other| {
+            other.port() == addr.port()
+                && other.is_ipv4()
+                && addr.is_ipv4()
+                && (other.ip().is_unspecified() || addr.ip().is_unspecified())
+        });
         require(
-            opts.is_empty() && addr.port() != 0 && bound.insert(addr),
+            opts.is_empty() && addr.port() != 0 && !overlaps && bound.insert(addr),
             "invalid listener",
         )?;
         listeners.push((addr, ws, proxy))
@@ -343,6 +349,23 @@ fn load(file: &Path) -> Result<(Settings, policy::Policy)> {
     let cfg = parse(g, opts, &settings)?;
     Ok((cfg, settings))
 }
+#[test]
+fn default_rpc_listeners() {
+    let dir = crate::support::Paths::new();
+    let file = dir.0.with_file_name("node.cfg");
+    let sample = include_str!("../../deploy/local.cfg");
+    for config in [sample.to_owned(), sample.replace("ip=0.0.0.0", "")] {
+        std::fs::write(&file, config).unwrap();
+        let (cfg, _) = load(&file).unwrap();
+        assert_eq!(
+            cfg.listeners,
+            [
+                ("0.0.0.0:5005".parse().unwrap(), false, None),
+                ("0.0.0.0:6006".parse().unwrap(), true, None),
+            ]
+        );
+    }
+}
 pub fn node(op: &str, file: &Path) -> Result<()> {
     let (cfg, p) = load(file)?;
     if op == "check" {
@@ -372,6 +395,21 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
     let mut listeners = Vec::new();
     for (a, ws, proxy) in cfg.listeners {
         listeners.push((server::bind(a, proxy)?, ws, proxy));
+        if a.ip().is_unspecified() {
+            let service = match (ws, cfg.metrics) {
+                (true, _) => "WebSocket RPC",
+                (false, true) => "HTTP RPC and /metrics",
+                (false, false) => "HTTP RPC",
+            };
+            log.event(
+                Level::Warn,
+                "Server",
+                format_args!(
+                    "{service} listening on all IPv4 interfaces on port {} without authentication or TLS",
+                    a.port()
+                ),
+            );
+        }
     }
     let route = |peers, fallback| Routes {
         network: 0,

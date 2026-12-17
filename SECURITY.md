@@ -6,4 +6,4 @@ Use **Security → Report a vulnerability** on the hosting repository when priva
 
 Include the affected revision, platform, impact, a minimal reproduction using synthetic or public data, and any known mitigation. Redact credentials, peer identities, nonpublic network addresses and filesystem paths. Never send an overlay key, database or full node log.
 
-Treat acceptance of unsupported ledgers, inconsistent replay, resource exhaustion and unintended network exposure as security concerns. Keep RPC on loopback and isolate experimental state from production services.
+Treat acceptance of unsupported ledgers, inconsistent replay, resource exhaustion and unintended network exposure as security concerns. The default IPv4 listeners accept unauthenticated clients, including metrics requests when enabled. Restrict network access, use a protected gateway for public traffic and isolate experimental state from production services. For host-only use see [listener settings](docs/configuration.md#sections) and [Docker port publishing](docs/installation.md#docker-and-compose).

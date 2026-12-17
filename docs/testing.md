@@ -1,6 +1,6 @@
 # Testing
 
-Run from the repository root with the pinned Rust toolchain. Install Python 3.12 or newer and OpenSSL 3 or newer. Fetching dependencies requires network access. The following tests then run offline with local loopback sockets.
+Run from the repository root with the pinned Rust toolchain. Install Python 3.12 or newer and OpenSSL 3 or newer. Fetching dependencies requires network access. The following tests run offline. RPC tests briefly bind loopback and all IPv4 interfaces on ephemeral ports with synthetic state. Test clients connect over loopback.
 
 ```sh
 cargo fetch --locked
@@ -67,7 +67,7 @@ To isolate local persistence cost, run `cargo test --offline --locked --release 
 
 ### Existing Linux host
 
-Run from the matching source tree on a host already tracking with the updated binary, loopback HTTP and metrics enabled. Both example configurations enable metrics. Use a period with optional work outstanding. The following reads local health, provenance and metrics roughly every 30 seconds for an hour. It starts no node and creates no public traffic. Keep raw output private.
+Run from the matching source tree on a host already tracking with the updated binary, HTTP and metrics reachable on loopback. For Compose, substitute port 5105 for 5005 in the host commands. Both example configurations enable metrics. Use a period with optional work outstanding. The following reads local health, provenance and metrics roughly every 30 seconds for an hour. It starts no node and creates no public traffic. Keep raw output private.
 
 ```sh
 umask 077

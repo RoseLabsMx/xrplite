@@ -40,4 +40,4 @@ journalctl -u xrplite -o cat -f
 curl -fsS http://127.0.0.1:5005/metrics
 ```
 
-[Metric definitions](rpc-api.md#optional-local-metrics) describe the optional endpoint. Keep logs and captures private and use rotation. Logs and counters cannot establish ledger authority.
+[Metric definitions](rpc-api.md#optional-metrics) describe the optional endpoint. Keep logs and captures private and use rotation. Logs and counters cannot establish ledger authority.

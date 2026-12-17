@@ -31,7 +31,11 @@ fn only_autonomous_service() {
             .success()
     );
     assert!(!check("init"));
-    let proxy = cfg.replace("ip=127.0.0.1", "ip=192.168.1.8\ntrusted_proxy=192.168.1.9");
+    for ip in ["", "ip=127.0.0.1", "ip=::1"] {
+        fs::write(&file, cfg.replace("ip=0.0.0.0", ip)).unwrap();
+        assert!(check("check"));
+    }
+    let proxy = cfg.replace("ip=0.0.0.0", "ip=192.168.1.8\ntrusted_proxy=192.168.1.9");
     fs::write(&file, &proxy).unwrap();
     assert!(check("check"));
     assert!(!work.join("db").exists());
@@ -80,7 +84,9 @@ fn only_autonomous_service() {
     for bad in [
         format!("{cfg}\n[validators_file]\nvalidators.txt"),
         proxy.replace("192.168.1.9", "1.1.1.1"),
-        cfg.replace("127.0.0.1", "0.0.0.0"),
+        cfg.replace("ip=0.0.0.0", "ip=::"),
+        cfg.replace("ip=0.0.0.0\nport=6006", "ip=127.0.0.1\nport=5005"),
+        proxy.replace("ip=192.168.1.8", "ip=0.0.0.0"),
         cfg.replace("main", "testnet"),
         cfg.replace("floor=21", "floor=1"),
         cfg.replace("rounds=2", "rounds=1"),

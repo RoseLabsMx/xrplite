@@ -1,6 +1,6 @@
 # XRPLite
 
-XRPLite is a lightweight, non-validating XRP Ledger node written in Rust. It follows Mainnet over the peer network, verifies signed validator support and ledger contents, and serves retained history over local HTTP and WebSocket APIs.
+XRPLite is a lightweight, non-validating XRP Ledger node written in Rust. It follows Mainnet over the peer network, verifies signed validator support and ledger contents, and serves retained history over HTTP and WebSocket APIs.
 
 **Experimental.** Suitable for evaluation. Independent security review and sustained Mainnet qualification remain open.
 
@@ -13,6 +13,8 @@ It relies on validator agreement for transaction execution. It does not execute 
 ## Quick start
 
 Use Linux or macOS with Rust, a C toolchain, CMake, pkg-config and OpenSSL. See [installation](docs/installation.md) for setup and deployment.
+
+**Network access** — Both samples listen on all IPv4 interfaces. HTTP RPC and `/metrics` use port 5005 and WebSocket uses 6006. There is no authentication or TLS. Restrict inbound access before starting. For local-only access, set `ip=127.0.0.1` in both port sections. [Compose](docs/installation.md#docker-and-compose) publishes host ports 5105 and 6106.
 
 ```sh
 cargo build --locked --release

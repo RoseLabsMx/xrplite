@@ -15,7 +15,9 @@ Run `xrplite check --config FILE` after editing. This parses the settings and ch
 | `peers_max` | 2–50 outbound slots. Default 50. Account proofs reserve one slot and require at least three. The `outbound` node option is an alternative spelling. |
 | `ledger_history` | Count floor, 1–1,000,000. Default 360,000. Both history floors must be met. |
 | `fallback` | Up to two optional HTTPS or WSS root URLs. No query, fragment or user info. |
-| `server` | Up to four listener section names beginning with `port_`. Each needs a distinct address, nonzero `port` and `protocol=http` or `protocol=ws`. `ip` defaults to `127.0.0.1`. See [proxy restrictions](rpc-api.md#proxy-restrictions). |
+| `server` | Up to four listener section names beginning with `port_`. Each needs a distinct address, nonzero `port` and `protocol=http` or `protocol=ws`. `ip` defaults to `0.0.0.0` (all IPv4 interfaces). Set `127.0.0.1` or `::1` for loopback only. See [proxy restrictions](rpc-api.md#proxy-restrictions). |
+
+**Upgrades** — A port section without `ip` now permits remote IPv4 clients. An explicit loopback address stays local. HTTP RPC and enabled metrics share the same access settings. Neither transport provides authentication or TLS.
 
 Paths must not contain parent traversal or symlink components. Keep the node, guard and configuration directories under your control.
 

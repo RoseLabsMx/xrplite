@@ -49,6 +49,7 @@ prometheus=true
 [server]
 port_metrics
 [port_metrics]
+ip=127.0.0.1
 port={port}
 protocol=http
 """)
