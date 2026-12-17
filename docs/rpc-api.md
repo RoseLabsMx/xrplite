@@ -107,7 +107,7 @@ Use a nonempty array containing `ledger`, `transactions` or both. The first subs
 - `type:"transaction"` includes `ledger_index`, `ledger_hash`, `validated:true` and `status:"closed"`. Binary events are a local extension carrying `hash`, `tx_blob` and `meta_blob`. Classic events carry `transaction` and `meta`.
 - `type:"ledgerClosed"` includes the three fields from `ledger_closed`. When both streams are active the transaction events for that ledger come first.
 
-Pending evidence or incomplete backfill can pause delivery. A gap, stale tip, unsupported projection, more than 4,096 transaction notifications for a ledger or a slow write can close the session. Connections last at most one hour or 4,096 incoming text and ping/pong messages. Track the last complete sequence, resubscribe and reconcile missed ledgers with explicit historical reads. There is no durable subscription cursor.
+Pending evidence or incomplete backfill can pause delivery. If a verified close is up to five seconds ahead of the local clock, existing subscriptions hold their cursors and recheck readiness on the next cycle. No events, new subscriptions or latest reads are allowed on that future tip. A gap, stale tip, unsupported projection, more than 4,096 transaction notifications for a ledger or a slow write can close the session. Connections last at most one hour or 4,096 incoming text and ping/pong messages. Track the last complete sequence, resubscribe and reconcile missed ledgers with explicit historical reads. There is no durable subscription cursor.
 
 ## Errors
 

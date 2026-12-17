@@ -68,13 +68,22 @@ fn available(s: &mut State) -> Result<(&mut chain::Chain, RangeInclusive<u32>)> 
     Err("noNetwork".into())
 }
 fn fresh(st: &chain::Chain, n: u32, age: u32) -> Result<()> {
-    let time = st.header(n)?.close_time();
+    require(tip_due(st, n, age, now()?)?, "notReady")
+}
+// A future close never satisfies a latest read. An existing subscription can
+// retain its cursor briefly while waiting for the clock to reach that close.
+fn tip_due(st: &chain::Chain, n: u32, age: u32, at: u32) -> Result<bool> {
     require(
-        (st.ready && st.pending.is_none())
-            && st.tip()?.0 == n
-            && now()?.checked_sub(time).is_some_and(|d| d <= age),
+        st.ready && st.pending.is_none() && st.tip()?.0 == n,
         "notReady",
-    )
+    )?;
+    let close = st.header(n)?.close_time();
+    if close > at {
+        require(close - at <= 5, "notReady")?;
+        return Ok(false);
+    }
+    require(at - close <= age, "notReady")?;
+    Ok(true)
 }
 fn lookup(st: &chain::Chain, r: &RangeInclusive<u32>, p: &Params, age: u32) -> Result<u32> {
     let last = *r.end();
@@ -535,6 +544,13 @@ fn dispatch(
     }
 }
 pub fn notifications(s: &Shared, sub: &mut Subscription) -> Result<Vec<Value>> {
+    notifications_at(s, sub, now)
+}
+fn notifications_at(
+    s: &Shared,
+    sub: &mut Subscription,
+    clock: impl FnOnce() -> Result<u32>,
+) -> Result<Vec<Value>> {
     if !sub.ledger && !sub.tx {
         return Ok(vec![]);
     }
@@ -542,8 +558,7 @@ pub fn notifications(s: &Shared, sub: &mut Subscription) -> Result<Vec<Value>> {
     let age = state.max_age;
     let (st, r) = available(&mut state)?;
     let n = *r.end();
-    fresh(st, n, age)?;
-    if n == sub.cursor {
+    if !tip_due(st, n, age, clock()?)? || n == sub.cursor {
         return Ok(vec![]);
     }
     let next = sub.cursor.checked_add(1).ok_or("gap")?;
@@ -984,3 +999,42 @@ fn documented_requests() {
 pub(crate) mod account;
 pub(crate) mod expand;
 pub(crate) mod server;
+
+#[test]
+fn future_close_preserves_cursor_without_publishing() {
+    let dir = support::Paths::new();
+    let state = fixture_state(Some(&dir), 30);
+    let (n, close) = {
+        let mut guard = lock(&state).unwrap();
+        let (st, range) = available(&mut guard).unwrap();
+        let n = *range.end();
+        (n, st.header(n).unwrap().close_time())
+    };
+    let mut sub = Subscription {
+        ledger: true,
+        cursor: n - 1,
+        ..Default::default()
+    };
+    for ahead in [5, 2, 1] {
+        assert!(
+            notifications_at(&state, &mut sub, || Ok(close - ahead))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(sub.cursor, n - 1);
+    }
+    assert!(notifications_at(&state, &mut sub, || Ok(close - 6)).is_err());
+    assert!(notifications_at(&state, &mut sub, || Ok(close + 31)).is_err());
+    lock(&state).unwrap().native.as_mut().unwrap().pending = Some(n + 1);
+    assert!(notifications_at(&state, &mut sub, || Ok(close - 1)).is_err());
+    lock(&state).unwrap().native.as_mut().unwrap().pending = None;
+    let events = notifications_at(&state, &mut sub, || Ok(close)).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["ledger_index"], n);
+    assert_eq!(sub.cursor, n);
+    assert!(
+        notifications_at(&state, &mut sub, || Ok(close + 1))
+            .unwrap()
+            .is_empty()
+    );
+}
