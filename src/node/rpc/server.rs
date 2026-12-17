@@ -134,6 +134,7 @@ fn metrics(state: &Shared) -> Result<String> {
     }
     if let Some(t) = traffic {
         t.acquisition.render(&mut out)?;
+        t.latency.render(&mut out)?;
         if let Ok(periodic) = t.periodic.lock() {
             out.push_str(&periodic);
         }
@@ -576,6 +577,16 @@ fn bounded_acquisition_scrape() {
     use telemetry::acquisition::Work;
     let dir = crate::support::Paths::new();
     let (st, c) = chain::rpc_fixture(&dir);
+    let at = Instant::now();
+    c.traffic.latency.record(telemetry::latency::Publication {
+        support: Some(at),
+        selection: at,
+        network: [Duration::ZERO; 4],
+        locks: Duration::ZERO,
+        commit: Duration::ZERO,
+        prune: Duration::ZERO,
+        released: at,
+    });
     let a = &c.traffic.acquisition;
     let history = a.get(Work::History);
     let _ = history.attempt::<()>(|| Err("arbitrary remote text".into()));
@@ -593,6 +604,7 @@ fn bounded_acquisition_scrape() {
     }));
     let scrape = metrics(&state).unwrap();
     assert!(!scrape.contains("arbitrary"));
+    assert!(scrape.contains("xrplite_direct_support_to_unlock_ms_p95 0\n"));
     assert!(scrape.contains("xrplite_history_errors_total{reason=\"other\"} 1\n"));
     assert!(scrape.contains("xrplite_history_failed_batches_total 1\n"));
     assert!(scrape.contains("xrplite_history_batch_ms_total 123\n"));

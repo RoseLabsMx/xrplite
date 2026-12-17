@@ -440,10 +440,16 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                         .collect::<Result<Vec<_>>>()
                 })?;
                 timing.enter(anchor::Phase::Commit);
+                let locking = Instant::now();
                 let mut state = lock(s)?;
                 let st = state.chain()?;
                 let mut c = collect()?;
+                let locked = Instant::now();
+                let support = bodies
+                    .first()
+                    .and_then(|a| c.announced(timing.seq, a.body.header.hash()));
                 st.commit(&mut c, &bodies)?;
+                let committed = Instant::now();
                 counts
                     .committed
                     .fetch_add(bodies.len() as u64, Ordering::Relaxed);
@@ -451,6 +457,18 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 let (through, pending) = (st.through, st.pending.is_some());
                 drop(c);
                 drop(state);
+                let released = Instant::now();
+                if !first && !pending && timing.seq == through {
+                    traffic.latency.record(telemetry::latency::Publication {
+                        support: support.filter(|t| *t <= started),
+                        selection: started,
+                        network: timing.network(),
+                        locks: locked - locking,
+                        commit: committed - locked,
+                        prune: released - committed,
+                        released,
+                    });
+                }
                 r.log.event(
                     log::Level::Debug,
                     "InboundLedger",

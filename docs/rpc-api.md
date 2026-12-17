@@ -187,6 +187,12 @@ For each of `history` (optional ancestors), `join` (required gap), `live` (inclu
 
 Unavailable values are omitted. Process and capacity sampling runs outside the store lock. None of these metrics includes peer addresses or identities.
 
+### Live publication timing
+
+The last 256 contiguous single-successor commits form a process-local window. `xrplite_direct_samples` counts entries. `xrplite_direct_support_samples` counts ones with the matching preliminary support timestamp before selection. Bootstrap, multi-ledger anchors, history and pending joins do not populate the window.
+
+Read `xrplite_direct_<phase>_ms_p50`, `_p95` and `_p99` as nearest-rank milliseconds. Empty distributions are omitted. The support subset measures `support_to_unlock` from preliminary vote support to release of the store lock after durable commit and pruning. It includes earlier attempts and waits after support. `before_attempt` ends just after selecting the successful attempt. Neither measures WebSocket delivery. All samples contribute to `connect`, `header`, `proofs`, `body`, `locks`, `commit` and `prune`. These describe the successful attempt, including request pacing in fetch phases and both state and collector waits in locks. Commit excludes lock waits and pruning here. Avoid summing percentiles. Metrics are diagnostic and cannot authorize publication.
+
 ## Proxy restrictions
 
 Each port defaults to all IPv4 interfaces. Set `ip=127.0.0.1` explicitly for local clients only. To place a listener behind a private reverse proxy set its `ip` and `trusted_proxy` to distinct private IPv4 addresses in that port section. Only the exact proxy source IP is accepted. Forwarded headers have no authority. Set the upstream Host to localhost with the node port. Terminate TLS, authenticate clients, restrict routes including metrics and apply per-client limits at the proxy. Isolate the unencrypted internal link. Keep the restricted upstream socket private.

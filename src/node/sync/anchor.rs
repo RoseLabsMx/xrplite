@@ -86,6 +86,10 @@ impl Attempt {
             times: [Duration::ZERO; 5],
         }
     }
+    pub fn network(&self) -> [Duration; 4] {
+        let [connect, header, proofs, body, _] = self.times;
+        [connect, header, proofs, body]
+    }
     pub fn enter(&mut self, phase: Phase) {
         let now = Instant::now();
         self.times[self.phase as usize] += now.duration_since(self.since);

@@ -12,7 +12,7 @@ use xrplite::{
 pub type Shared = Arc<Mutex<Collector>>;
 struct Round {
     by_master: BTreeMap<PublicKey, (Validation, u32)>,
-    announced: bool,
+    announced: Option<(LedgerHash, Instant)>,
 }
 pub struct Collector {
     pub history: History,
@@ -238,6 +238,10 @@ impl Collector {
             _ => self.quarantine(),
         }
     }
+    pub fn announced(&self, seq: u32, hash: LedgerHash) -> Option<Instant> {
+        let (supported, at) = self.rounds.get(&seq)?.announced?;
+        (supported == hash).then_some(at)
+    }
     pub fn vote(&mut self, v: Validation, seen: u32) {
         if self.blocked || v.signing_time() > seen || !v.current(seen, seen) {
             return;
@@ -254,7 +258,7 @@ impl Collector {
         }
         let r = self.rounds.entry(seq).or_insert_with(|| Round {
             by_master: BTreeMap::new(),
-            announced: false,
+            announced: None,
         });
         if let Some((prior, _)) = r.by_master.get(&master) {
             if prior.ledger_hash() != v.ledger_hash() {
@@ -283,7 +287,7 @@ impl Collector {
         }
         let hash = v.ledger_hash();
         r.by_master.insert(master, (v, seen));
-        if !r.announced
+        if r.announced.is_none()
             && let Some((count, required)) = self.support(seq, hash, seen)
         {
             self.log.event(
@@ -294,7 +298,7 @@ impl Collector {
                 ),
             );
             if let Some(round) = self.rounds.get_mut(&seq) {
-                round.announced = true;
+                round.announced = Some((hash, Instant::now()));
             }
         }
     }
@@ -478,7 +482,10 @@ fn live_support_expires_and_deduplicates() {
     assert!(c.support(42, hash, 992).is_none());
     c.refreshed = true;
     c.vote(vote(), 992);
+    let observed = c.announced(42, hash).unwrap();
     c.vote(vote(), 993);
+    assert_eq!(c.announced(42, hash), Some(observed));
+    assert_eq!(c.announced(43, hash), None);
     assert_eq!(c.support(42, hash, 993), Some((1, 1)));
     assert_eq!(c.waiting(41, 993), 1);
     assert_eq!(c.waiting(42, 993), 0);
