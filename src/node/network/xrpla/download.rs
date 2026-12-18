@@ -126,6 +126,9 @@ pub(super) struct Download {
     refresh: Option<Instant>,
     directory: Option<(u32, Vec<Segment>)>,
     partial: Option<(Segment, Vec<u8>)>,
+    // Retain the original compressed input if a checkpoint cancels a decode
+    // after the first range of the immediate predecessor has started.
+    interrupted: Option<(Segment, Vec<u8>)>,
     rows: Vec<acquire::Ledger>,
 }
 impl Download {
@@ -253,22 +256,7 @@ impl Download {
             (s.size - offset).min(CHUNK),
         )?))
     }
-    fn cached(
-        &mut self,
-        n: u32,
-        hash: LedgerHash,
-        mut active: impl FnMut() -> bool,
-    ) -> Result<Option<acquire::Ledger>> {
-        if let Some((s, raw)) = &self.partial
-            && raw.len() == s.size as usize
-        {
-            if n >= s.first && n - s.first < s.count {
-                self.rows = codec::unpack(raw, s, &mut active)?;
-                self.partial = None;
-            } else if self.rows.is_empty() || n < s.first {
-                self.partial = None;
-            }
-        }
+    fn cached(&mut self, n: u32, hash: LedgerHash) -> Result<Option<acquire::Ledger>> {
         while self
             .rows
             .last()
@@ -364,9 +352,93 @@ impl Request {
 }
 impl Provider {
     pub(crate) fn decoding(&self, n: u32) -> bool {
-        self.download.partial.as_ref().is_some_and(|(s, v)| {
-            v.len() == s.size as usize && n >= s.first && n - s.first < s.count
-        })
+        self.download
+            .interrupted
+            .iter()
+            .chain(&self.download.partial)
+            .any(|(s, v)| v.len() == s.size as usize && n >= s.first && n - s.first < s.count)
+    }
+    fn prefetch(&mut self, next: u32, stats: &Acquisition) -> Result<()> {
+        if let Some(req) = self.download.request(next)?
+            && self.budget.reserve(Instant::now())
+        {
+            self.diag.stage = if self.download.partial.is_some() {
+                "segment prefetch"
+            } else {
+                "directory prefetch"
+            };
+            self.dispatch(req, next, stats)?;
+        }
+        Ok(())
+    }
+    fn decode(
+        &mut self,
+        n: u32,
+        stats: &Acquisition,
+        mut active: impl FnMut() -> bool,
+    ) -> Result<()> {
+        // A changed target may have crossed the interrupted segment.
+        if self
+            .download
+            .interrupted
+            .as_ref()
+            .is_some_and(|(s, _)| n < s.first || n - s.first >= s.count)
+        {
+            self.download.interrupted = None;
+        }
+        if !self.decoding(n) {
+            return Ok(());
+        }
+        let (segment, raw) = self
+            .download
+            .interrupted
+            .take()
+            .or_else(|| self.download.partial.take())
+            .ok_or("missing compressed input")?;
+        let start = Instant::now();
+        let mut next = segment.first.checked_sub(1).filter(|&next| {
+            self.pending.0.is_empty()
+                && self.download.partial.is_none()
+                && next >= self.prefetch_floor
+                && self.budget.failures == 0
+                && self
+                    .download
+                    .catalog
+                    .as_ref()
+                    .and_then(|c| c.covering(next))
+                    .is_some()
+        });
+        let mut error = None;
+        let rows = codec::unpack(&raw, &segment, || {
+            // The codec checks the segment and section digests before the
+            // first checkpoint. Only overlap one normally paced request.
+            if !active() {
+                return false;
+            }
+            if Instant::now() >= self.budget.next
+                && let Some(seq) = next.take()
+                && let Err(e) = self.prefetch(seq, stats)
+            {
+                error = Some(e);
+                return false;
+            }
+            true
+        });
+        if let Some(e) = error {
+            return Err(e);
+        }
+        self.diag.stage = "segment verification";
+        match rows {
+            Ok(rows) => {
+                self.diag.decoded(start.elapsed());
+                self.download.rows = rows;
+                Ok(())
+            }
+            Err(e) => {
+                self.download.interrupted = Some((segment, raw));
+                Err(e)
+            }
+        }
     }
     pub(crate) fn pause(&mut self, reason: &str) {
         self.budget.serial();
@@ -375,6 +447,7 @@ impl Provider {
                 job.discard = true;
             }
             self.download.partial = None;
+            self.download.interrupted = None;
             self.download.rows = Vec::new();
         }
     }
@@ -461,7 +534,9 @@ impl Provider {
                     // Retiring a prefetched fragment must not discard the
                     // previously decoded and independently checked segment.
                     let rows = std::mem::take(&mut self.download.rows);
+                    let interrupted = self.download.interrupted.take();
                     self.download.reset();
+                    self.download.interrupted = interrupted;
                     self.download.rows = rows;
                     self.budget.next = self
                         .budget
@@ -495,7 +570,23 @@ impl Provider {
             .is_some_and(|job| job.task.is_finished())
         {
             let job = self.pending.0.pop_front().ok_or("missing download")?;
-            return self.finish(job, &key, stats);
+            let prefetched = job.n < n;
+            let step = self.finish(job, &key, stats)?;
+            // A refused older range must not send the current cached ledger
+            // back to ordinary peers. Re-enter through the usual target checks.
+            if prefetched
+                && matches!(step, Step::Fallback)
+                && !self.budget.disabled
+                && (self.decoding(n)
+                    || self
+                        .download
+                        .rows
+                        .last()
+                        .is_some_and(|l| l.header.sequence() == n))
+            {
+                return Ok(Step::Wait(1));
+            }
+            return Ok(step);
         }
         if self.pending.0.len() == 1
             && self.budget.width() == 2
@@ -513,27 +604,16 @@ impl Provider {
             self.diag.stage = "overlapping segment range";
             self.dispatch(req, n, stats)?;
         }
-        let decoding = self.decoding(n);
-        let start = Instant::now();
         self.diag.stage = "segment verification";
-        if let Some(body) = self.download.cached(n, hash, &mut active)? {
-            if decoding {
-                self.diag.decoded(start.elapsed());
-            }
+        self.decode(n, stats, &mut active)?;
+        if let Some(body) = self.download.cached(n, hash)? {
             if self.pending.0.is_empty()
                 && Instant::now() >= self.budget.next
                 && self.budget.failures == 0
                 && let Some(next) = self.download.ahead(self.prefetch_floor)
                 && active()
-                && let Some(req) = self.download.request(next)?
-                && self.budget.reserve(Instant::now())
             {
-                self.diag.stage = if self.download.partial.is_some() {
-                    "segment prefetch"
-                } else {
-                    "directory prefetch"
-                };
-                self.dispatch(req, next, stats)?;
+                self.prefetch(next, stats)?;
             }
             self.diag.stage = "cached segment";
             return Ok(Step::Ready(body));
@@ -629,6 +709,30 @@ mod tests {
         assert_eq!(stats.archive_starts.load(Relaxed), 0);
     }
     #[test]
+    fn busy_prefetch_does_not_trigger_redundant_peer_fetch() {
+        let mut p = provider();
+        let stats = Acquisition::default();
+        let mut raw = [0; 118];
+        raw[..4].copy_from_slice(&8u32.to_be_bytes());
+        let header = xrplite::RawLedgerHeader::try_from(&raw[..]).unwrap();
+        let hash = header.hash();
+        p.download.rows.push(acquire::Ledger {
+            header,
+            rows: vec![],
+        });
+        let refused = job(7, || Reply::Refused(503, Some(60)));
+        let start = Instant::now();
+        while !refused.task.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        p.pending.0.push_back(refused);
+        assert!(matches!(p.step(8, hash, &stats, || true), Step::Wait(_)));
+        assert!(matches!(p.step(8, hash, &stats, || true), Step::Ready(_)));
+        assert!(p.budget.next >= start + Duration::from_secs(60));
+        assert_eq!(stats.archive_starts.load(Relaxed), 0);
+    }
+    #[test]
     fn failed_range_invalidates_queued_suffix_without_losing_retry_after() {
         let mut p = provider();
         let stats = Acquisition::default();
@@ -696,12 +800,12 @@ mod tests {
             vec![0; 4],
         ));
         for _ in 0..2 {
-            let body = d.cached(9, target, || true).unwrap().unwrap();
+            let body = d.cached(9, target).unwrap().unwrap();
             assert_eq!(body.header.hash(), target);
             assert_eq!(d.rows.len(), 2);
             assert_eq!(d.partial.as_ref().unwrap().1.len(), 4);
         }
-        assert!(d.cached(8, target, || true).is_err());
+        assert!(d.cached(8, target).is_err());
     }
     #[test]
     fn fragment_rollover_and_restart() {
@@ -770,8 +874,10 @@ mod tests {
         d.accept(&key, 7, vec![0; CHUNK as usize]).unwrap();
         assert!(d.following(7).unwrap().is_none());
         d.accept(&key, 7, vec![0; 100]).unwrap();
-        let h = xrplite::RawLedgerHeader::try_from(&[0; 118][..]).unwrap();
-        assert!(d.cached(7, h.hash(), || true).is_err());
+        let mut p = provider();
+        p.download = d;
+        assert!(p.decode(7, &Acquisition::default(), || true).is_err());
+        let mut d = p.download;
         d.reset();
         assert!(d.partial.is_none());
         assert_eq!(

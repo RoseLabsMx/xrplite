@@ -139,3 +139,46 @@ fn xrph_reordered_ranges() {
     assert!(p.budget.disabled);
     assert_eq!(stats.archive_commits.load(Relaxed), 0);
 }
+
+#[test]
+#[ignore = "signed fixture through tools/check_xrph.py"]
+fn xrph_decode_overlap_survives_cancellation() {
+    let root = PathBuf::from(std::env::var("XRPH_FIXTURES").unwrap());
+    let paths = support::Paths::new();
+    std::fs::create_dir(&paths.0).unwrap();
+    let mut p = Provider::synthetic(paths.0.clone(), &root);
+    let stats = Acquisition::default();
+    let mut ledgers =
+        crate::network::xrpla::sample_segment(&std::fs::read(root.join("window")).unwrap())
+            .unwrap();
+    ledgers.pop();
+    let hash = ledgers.pop().unwrap().header.hash();
+    let started = Instant::now();
+    while !p.decoding(355) {
+        assert!(started.elapsed() < Duration::from_secs(12));
+        assert!(matches!(p.step(355, hash, &stats, || true), Step::Wait(_)));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(stats.archive_starts.load(Relaxed), 5);
+    // Make the existing byte debt expire before the first checkpoint.
+    std::thread::sleep(p.budget.next.saturating_duration_since(Instant::now()));
+    let step = p.step(355, hash, &stats, || {
+        stats.archive_starts.load(Relaxed) == 5
+    });
+    assert!(matches!(step, Step::Wait(_)));
+    assert!(p.download.interrupted.is_some());
+    assert_eq!(stats.archive_starts.load(Relaxed), 6);
+    assert_eq!(p.pending.0.len(), 1);
+    while !p.pending.0.is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(16));
+        std::thread::sleep(Duration::from_millis(10));
+        if p.pending.0[0].task.is_finished() {
+            assert!(matches!(p.step(355, hash, &stats, || true), Step::Wait(_)));
+        }
+    }
+    assert!(matches!(p.step(355, hash, &stats, || true), Step::Ready(_)));
+    assert!(p.decoding(285));
+    assert_eq!(stats.archive_starts.load(Relaxed), 6);
+    assert_eq!(stats.archive_commits.load(Relaxed), 0);
+    assert_eq!(stats.source_failures.load(Relaxed), 0);
+}

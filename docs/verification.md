@@ -69,3 +69,7 @@ A large segment can take longer than the idle time between two ledger closes. At
 The Network summary splits cumulative route failures by live acquisition (including parent probes), observation, body acquisition (including joins and repairs), early preparation, idle processing and other work. Busy replies are a subset across roles. A failure counts an operation and can recur on the same endpoint. Live socket timeouts are a subset of live failures. The InboundLedger warning identifies the phase.
 
 After normal cooldown a live timeout lowers preference among otherwise usable replacement routes for up to 60 seconds or until live success. An eligible sole route remains usable. Both HTTP 429 and 503 impose at least 30 seconds of cooldown. Normal deadlines, limits and the single sequential alternate rule still apply.
+
+### Overlapping archive work
+
+After compressed segment and section digests pass, an eligible decoder checkpoint may start the first request for the immediate predecessor while local verification continues. It uses the same retention floor, byte debt, concurrency limit and provider cooldown as ordinary prefetch. The history worker accepts replies in order. Cancellation preserves the compressed input for another eligibility check. Memory pressure discards both buffers. Temporary refusal of an older range leaves current cached work available under the usual verification and commit rules.
