@@ -9,7 +9,11 @@ use xrplite::RawLedgerHeader;
 const RECORD: usize = 16 << 20;
 const SECTION: usize = 128 << 20;
 const EXPANDED: usize = 384 << 20;
+// Canonical records include state patches streamed into the digest. Only
+// transaction and metadata bytes are retained past the current ledger.
+const CANONICAL: u64 = 512 << 20;
 const ITEMS: usize = 2_000_000;
+const ATOMS: usize = 4_000_000;
 fn at<T>(v: &[T], i: usize) -> Result<&T> {
     v.get(i).ok_or_else(|| "dictionary index".into())
 }
@@ -54,11 +58,19 @@ impl<'a> Cursor<'a> {
     }
 }
 
+// Store offsets into the bounded dictionary so 4M atoms fit the same
+// space as the previous 2M (usize, slice) entries on 64-bit hosts.
+struct Atom {
+    field: u32,
+    start: u32,
+    end: u32,
+}
 struct Dict<'a> {
+    raw: &'a [u8],
     fields: Vec<&'a [u8]>,
     values: Vec<&'a [u8]>,
     hashes: Vec<Hash>,
-    atoms: Vec<(usize, &'a [u8])>,
+    atoms: Vec<Atom>,
     shapes: Vec<Vec<usize>>,
 }
 fn recipe(
@@ -152,8 +164,13 @@ impl<'a> Dict<'a> {
             .iter()
             .map(|raw| recipe(&mut Cursor(raw), &values, txs, headers, 0, &recipes))
             .collect::<Result<Vec<_>>>()?;
-        let mut atoms = vec![];
-        for _ in 0..r.id()? {
+        let count = r.var()?;
+        require(count <= ATOMS as u64, "atom table limit")?;
+        let count = count as usize;
+        require(count <= r.0.len() / 3, "atom table truncated")?;
+        let mut atoms = Vec::new();
+        atoms.try_reserve_exact(count)?;
+        for _ in 0..count {
             let hid = r.id()?;
             at(&fields, hid)?;
             let start = r.0;
@@ -167,7 +184,11 @@ impl<'a> Dict<'a> {
             for _ in 0..extra {
                 r.id()?;
             }
-            atoms.push((hid, &start[..start.len() - r.0.len()]));
+            atoms.push(Atom {
+                field: hid.try_into()?,
+                start: (raw.len() - start.len()).try_into()?,
+                end: (raw.len() - r.0.len()).try_into()?,
+            });
         }
         let mut shapes = vec![];
         let mut left = ITEMS;
@@ -184,6 +205,7 @@ impl<'a> Dict<'a> {
         }
         r.end()?;
         Ok(Self {
+            raw,
             fields,
             values,
             hashes,
@@ -192,9 +214,13 @@ impl<'a> Dict<'a> {
         })
     }
     fn atom(&self, id: usize, out: &mut Output) -> Result<()> {
-        let &(field, raw) = at(&self.atoms, id)?;
-        out.add(at(&self.fields, field)?)?;
-        let mut r = Cursor(raw);
+        let atom = at(&self.atoms, id)?;
+        out.add(at(&self.fields, atom.field as usize)?)?;
+        let mut r = Cursor(
+            self.raw
+                .get(atom.start as usize..atom.end as usize)
+                .ok_or("atom offset")?,
+        );
         let tag = r.limit(4)?;
         let i = r.id()?;
         match tag {
@@ -250,9 +276,9 @@ impl<'a> Dict<'a> {
         }
         for (j, &field) in shape.iter().enumerate() {
             if mask[j / 8] & (1 << (j % 8)) != 0 {
-                let id = r.id()?;
+                let id = r.limit(ATOMS - 1)?;
                 require(
-                    at(&self.atoms, id)?.0 == field && cache.len() < ITEMS,
+                    at(&self.atoms, id)?.field as usize == field && cache.len() < ITEMS,
                     "view reference",
                 )?;
                 cache.insert((key, field), id);
@@ -271,7 +297,7 @@ impl<'a> Dict<'a> {
         require(depth <= 64, "metadata depth")?;
         let tag = r.byte()?;
         if tag == 0 {
-            return self.atom(r.id()?, out);
+            return self.atom(r.limit(ATOMS - 1)?, out);
         }
         out.add(at(&self.fields, r.id()?)?)?;
         let end = r.blob()?;
@@ -310,7 +336,7 @@ struct Output {
 impl Output {
     fn new(remaining: usize) -> Self {
         Self {
-            data: vec![],
+            data: Vec::with_capacity(remaining),
             remaining,
         }
     }
@@ -344,7 +370,10 @@ impl Records {
             .offset
             .checked_add(data.len() as u64)
             .ok_or("offset overflow")?;
-        require(self.offset <= EXPANDED as u64, "canonical segment size")?;
+        require(
+            self.offset <= CANONICAL.saturating_sub(self.index.len() as u64),
+            "canonical segment size",
+        )?;
         self.digest.update(data);
         Ok(())
     }
@@ -443,6 +472,7 @@ pub(super) fn unpack(
     }
     r.end()?;
     let read = |i: usize| section(frames[i].0, frames[i].1);
+    let mut retained = EXPANDED;
     let mut ledgers: Vec<acquire::Ledger> = vec![];
     let mut txs = vec![];
     let mut headers = vec![];
@@ -461,6 +491,9 @@ pub(super) fn unpack(
             for _ in 0..r.limit(65536)? {
                 require(txs.len() - before < page.txs as usize, "extra transaction")?;
                 let tx = r.blob()?;
+                retained = retained
+                    .checked_sub(tx.len())
+                    .ok_or("retained segment size")?;
                 txs.push(half(b"TXN\0", tx));
                 rows.push((tx.to_vec(), Vec::new()));
             }
@@ -490,6 +523,7 @@ pub(super) fn unpack(
                 let len = r.limit(RECORD.min(room))?;
                 require(len > 0 && l.rows[idx].1.is_empty(), "metadata permutation")?;
                 room -= len;
+                retained = retained.checked_sub(len).ok_or("retained segment size")?;
                 let mut out = Output::new(len);
                 match r.byte()? {
                     0 => out.add(r.blob()?)?,
@@ -612,4 +646,91 @@ fn frame_limits() {
     assert!(section(&encoded, 1024).is_err());
     assert!(Cursor(&[128, 0]).var().is_err());
     assert!(Dict::parse(b"XHD2\0\0\x01\x09\0\x01\0\0", &[], &[]).is_err());
+}
+
+#[test]
+#[ignore = "optional offline replay of the pinned 109058086 archive regression"]
+fn public_archive_segment_109058086() {
+    use super::archive::digest;
+    let file = std::fs::File::open(std::env::var_os("XRPLA_SEGMENT").unwrap()).unwrap();
+    let mut raw = Vec::new();
+    file.take(73_571_202).read_to_end(&mut raw).unwrap();
+    let segment = Segment {
+        first: 109057141,
+        count: 2259,
+        hash: digest("421a7f929bfb7246b90c0bcd371ac4dd837dbc1eee947638db11febe74df3f5e").unwrap(),
+        size: 73571201,
+        offset: 0,
+    };
+    let start = Instant::now();
+    let ledgers = unpack(&raw, &segment, || true).unwrap();
+    assert_eq!(ledgers.len(), 2259);
+    assert_eq!(ledgers.iter().map(|l| l.rows.len()).sum::<usize>(), 323844);
+    let index = (109058086 - segment.first) as usize;
+    assert_eq!(ledgers[index].header.sequence(), 109058086);
+    let l = &ledgers[index];
+    assert_eq!(l.rows.len(), 113);
+    let mut h = Sha256::new();
+    h.update(l.header.sequence().to_le_bytes());
+    h.update(118u32.to_le_bytes());
+    h.update(l.header.wire_bytes());
+    h.update((l.rows.len() as u32).to_le_bytes());
+    for (tx, meta) in &l.rows {
+        for part in [tx, meta] {
+            h.update((part.len() as u32).to_le_bytes());
+            h.update(part);
+        }
+    }
+    let actual: Hash = h.finalize().into();
+    assert_eq!(
+        actual,
+        digest("ba6a78b3f3389ca4abe55087a0646e6dfe79b47aca471fab9986c5bf8145c808").unwrap()
+    );
+    eprintln!(
+        "Verified {} ledgers in {:?}",
+        ledgers.len(),
+        start.elapsed()
+    );
+}
+
+#[test]
+fn large_atom_dictionary_supports_both_reference_forms() {
+    // 2,083,596 atoms occurred in the segment covering ledger 109058086.
+    let mut bytes = b"XHD2\x01\x01h\x01\x01v\x00".to_vec();
+    let prefix = bytes.len();
+    bytes.extend([140, 150, 127]);
+    assert!(Dict::parse(&bytes, &[], &[]).is_err());
+    bytes.resize(bytes.len() + 3 * 2_083_596, 0);
+    bytes.extend([1, 1, 0]); // one shape containing field zero
+    let dict = Dict::parse(&bytes, &[], &[]).unwrap();
+    assert_eq!(dict.atoms.len(), 2_083_596);
+    assert_eq!(std::mem::size_of::<Atom>(), 12);
+    let mut out = Output::new(4);
+    let mut cache = Cache::new();
+    dict.node(&mut Cursor(&[0, 139, 150, 127]), &mut cache, &mut out, 0)
+        .unwrap();
+    dict.view(&mut Cursor(&[0, 1, 139, 150, 127]), 0, &mut cache, &mut out)
+        .unwrap();
+    assert_eq!(out.finish().unwrap(), b"hvhv");
+    assert!(dict.atom(2_083_596, &mut Output::new(2)).is_err());
+    bytes.truncate(prefix);
+    bytes.extend([129, 146, 244, 1]); // 4,000,001
+    assert_eq!(
+        Dict::parse(&bytes, &[], &[]).err().unwrap().to_string(),
+        "atom table limit"
+    );
+}
+
+#[test]
+fn canonical_budget_counts_index_and_streamed_patches() {
+    let mut records = Records {
+        offset: 503_197_883,
+        ..Default::default()
+    };
+    records.start(109058086);
+    records.add(&[0]).unwrap();
+    records.offset = (512 << 20) - 13;
+    records.add(&[0]).unwrap();
+    assert!(records.add(&[0]).is_err());
+    assert_eq!(EXPANDED, 384 << 20);
 }

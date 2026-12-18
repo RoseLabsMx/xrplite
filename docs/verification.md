@@ -53,3 +53,11 @@ cd82a9665dd45ea9642b8f161f0a79bad279170cf04c51248ef0f5203eb55791  tools/history_
 a344f658367b7119f9b15d7665a394b63e3b8d14b041c41e098e6eadd7e51bfb  tools/field_codec.py
 e28daa0f593e1b0079767c240ed5b6439f77edc23552d261d7217e06326b7c71  tools/fast_archive.py
 ~~~
+
+### Large XRPH v2 segment regression
+
+The pinned publisher uses a [480 MiB grouping budget](https://github.com/first-ledger/xrpla/blob/e87e975f4ddbde89012d7f7f26d72d3c275c5ad6/tools/piece_publisher.py#L55-L60). The [reference codec](https://github.com/first-ledger/xrpla/blob/e87e975f4ddbde89012d7f7f26d72d3c275c5ad6/tools/history_codec.py#L16-L24) bounds the canonical stream at 512 MiB and dictionary counts at four million. XRPLite uses compact offsets for atom references. Other dictionary tables and the per-page cache retain their existing limits.
+
+The signed Mainnet generation 5094 directory identified a 73,571,201-byte segment from ledger 109057141 through 109059399. Its SHA-256 is `421a7f929bfb7246b90c0bcd371ac4dd837dbc1eee947638db11febe74df3f5e`. The prior reader rejected 2,083,596 atoms, then rejected 503,197,883 canonical bytes including the index. Retained transaction and metadata bytes totaled 316,684,718. The regression checks all 2,259 headers and 323,844 transaction pairs using the normal decoder. For ledger 109058086 the independent Python reference verified the page digest. SHA-256 over its little-endian sequence, length-prefixed header, transaction count and length-prefixed transaction and metadata pairs through the last metadata byte is `ba6a78b3f3389ca4abe55087a0646e6dfe79b47aca471fab9986c5bf8145c808`. The patch count and patches are excluded from this secondary comparison. The input is not distributed.
+
+To repeat with an authorized local copy, set `XRPLA_SEGMENT` to the segment file and run `cargo test --offline --locked --release --bin xrplite public_archive_segment_109058086 -- --ignored --nocapture`. This test makes no network requests and never imports the ledger into a node. Successful decoding confers no authority to fill a ledger.

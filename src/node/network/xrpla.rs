@@ -284,6 +284,27 @@ impl Provider {
                                 Some("compressed segment exceeds memory limit")
                             }
                             "directory digest" => Some("directory digest mismatch"),
+                            "atom table limit" => Some("dictionary exceeds 4 million atoms"),
+                            "atom table truncated" => Some("truncated dictionary atom table"),
+                            "canonical segment size" => Some("canonical stream exceeds 512 MiB"),
+                            "retained segment size" => {
+                                Some("transaction and metadata payloads exceed 384 MiB")
+                            }
+                            "section bound" => Some("invalid compressed or expanded section size"),
+                            "segment digest" | "segment trailer" | "section digest" => {
+                                Some("segment or section digest mismatch")
+                            }
+                            "canonical archive checksum" => {
+                                Some("reconstructed canonical checksum mismatch")
+                            }
+                            "invalid parent link" => Some("invalid parent link inside segment"),
+                            "invalid predecessor body" => {
+                                Some("transaction verification failed inside segment")
+                            }
+                            "archive count" => {
+                                Some("archive count or reference exceeds decoder bound")
+                            }
+                            "dictionary index" => Some("invalid dictionary reference"),
                             _ if e.is::<ed25519_dalek::SignatureError>() => {
                                 Some("signature rejected, check publisher key")
                             }
