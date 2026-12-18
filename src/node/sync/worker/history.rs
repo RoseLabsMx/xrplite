@@ -672,7 +672,7 @@ pub(super) fn backfill(
                     continue;
                 }
                 let session = r.session.as_mut().ok_or("lost warm route")?;
-                let result = counts.attempt(|| pack_on(session, target, stats,|| !stop.load(Ordering::Acquire) && matches!(plan(s,&live,&mut false),Ok(Some(p)) if p.child==target.child && p.work==work)));
+                let result = counts.attempt(|| pack_on(session, target, stats, current));
                 session.request_result(result.is_ok());
                 counts.finish(started.elapsed(), result.is_err());
                 match result {
@@ -682,17 +682,23 @@ pub(super) fn backfill(
                         for l in pack.bodies {
                             let hash = l.header.hash();
                             let seq = l.header.sequence();
-                            staged.push(
-                                child,
-                                l,
-                                if pack.mixed && seq == target.n {
-                                    &stats.mixed_commits
-                                } else {
-                                    &stats.pack_commits
-                                },
-                                Instant::now(),
-                                &stats.staged_peak,
-                            )?;
+                            if staged
+                                .push(
+                                    child,
+                                    l,
+                                    if pack.mixed && seq == target.n {
+                                        &stats.mixed_commits
+                                    } else {
+                                        &stats.pack_commits
+                                    },
+                                    Instant::now(),
+                                    &stats.staged_peak,
+                                )
+                                .is_err()
+                            {
+                                stats.source_failures.fetch_add(1, Relaxed);
+                                break;
+                            }
                             child = hash;
                         }
                     }

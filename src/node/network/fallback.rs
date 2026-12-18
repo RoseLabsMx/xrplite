@@ -51,8 +51,16 @@ struct Response<'a> {
     #[serde(rename = "warning")]
     _warning: Option<serde::de::IgnoredAny>,
 }
+#[cfg(test)]
 pub(super) fn normalize(b: &[u8], seq: u32) -> Result<Vec<u8>> {
+    normalize_response(b, seq, false)
+}
+fn normalize_response(b: &[u8], seq: u32, accelerated: bool) -> Result<Vec<u8>> {
     let r: Response = serde_json::from_slice(b)?;
+    require(
+        !accelerated || r._warning.is_none(),
+        "provider load warning",
+    )?;
     require(
         r.api_version.is_none_or(|v| v == 2)
             && r.id == seq
@@ -99,14 +107,14 @@ pub(super) fn connect(uri: &Uri) -> Result<Socket> {
 }
 fn ws(uri: &Uri, seq: u32) -> Result<Vec<u8>> {
     let mut socket = connect(uri)?;
-    exchange(&mut socket, seq)
+    exchange(&mut socket, seq, false)
 }
-pub(super) fn exchange(socket: &mut Socket, seq: u32) -> Result<Vec<u8>> {
+pub(super) fn exchange(socket: &mut Socket, seq: u32, accelerated: bool) -> Result<Vec<u8>> {
     socket.get_mut().sock.1 = Instant::now() + Duration::from_secs(20);
     socket.send(Message::text(format!(r#"{{"command":"ledger","id":{seq},"ledger_index":{seq},"transactions":true,"expand":true,"binary":true,"api_version":2}}"#)))?;
     for _ in 0..8 {
         match socket.read()? {
-            Message::Text(t) => return normalize(t.as_bytes(), seq),
+            Message::Text(t) => return normalize_response(t.as_bytes(), seq, accelerated),
             Message::Ping(_) | Message::Pong(_) => continue,
             _ => return Err("unexpected WS frame".into()),
         }
@@ -155,6 +163,9 @@ mod tests {
             r#"{"id":101,"api_version":2,"type":"response","status":"success","result":{"#,
             1,
         );
+        let warning = ws.replacen('{', r#"{"warning":"load","#, 1);
+        assert!(normalize_response(warning.as_bytes(), 101, true).is_err());
+        assert!(normalize_response(warning.as_bytes(), 101, false).is_ok());
         let b = normalize(ws.as_bytes(), 101).unwrap();
         assert!(compare_body(&b, 101).is_ok());
         assert!(normalize(ws.as_bytes(), 102).is_err());

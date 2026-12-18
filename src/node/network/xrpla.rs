@@ -231,7 +231,7 @@ impl Provider {
             if self.socket.is_none() {
                 self.socket = Some(Box::new(fallback::connect(uri)?));
             }
-            return fallback::exchange(self.socket.as_mut().ok_or("no socket")?, n);
+            return fallback::exchange(self.socket.as_mut().ok_or("no socket")?, n, true);
         }
         if self.agent.is_none() {
             self.agent = Some(fallback::https(uri)?);
