@@ -33,6 +33,7 @@ def main(root):
             (work / file).write_bytes(source)
         sys.path.insert(0, folder)
         import history_codec
+        records = []
         for seq in (109037289, 109053423):
             lines = Path(f"tests/fixtures/{seq}.txt").read_text().splitlines()
             header = bytes.fromhex(lines[0].split()[0])
@@ -41,14 +42,27 @@ def main(root):
                 for field in row.split()[:2]:
                     raw = bytes.fromhex(field)
                     record.extend(struct.pack("<I", len(raw)) + raw)
+            records.append(record)
             rows = [(seq, bytes(record), [(bytes(32), b"")])]
             segment, _ = history_codec.encode(rows, Frames())
             restored = history_codec.Archive(segment, Frames()).restore()
             if history_codec.body_from_records(restored) != history_codec.original_body(rows):
                 raise ValueError("reference mismatch")
             (work / str(seq)).write_bytes(segment)
-        subprocess.run(["cargo", "test", "--offline", "--locked", "--bin", "xrplite",
-                        "xrph_reference", "--", "--ignored"], check=True,
+        parent = bytes(32)
+        chain = []
+        for seq in range(256, 357):
+            row = bytearray(records[seq % 2])
+            struct.pack_into("<I", row, 0, seq)
+            row[20:52] = parent
+            struct.pack_into(">I", row, 8, seq)
+            struct.pack_into(">II", row, 116, seq * 4 - 4, seq * 4)
+            parent = hashlib.sha512(b"LWR\0" + row[8:126]).digest()[:32]
+            chain.append((seq, bytes(row), []))
+        segment, _ = history_codec.encode(chain, Frames(), page_ledgers=16, level=3)
+        (work / "window").write_bytes(segment)
+        subprocess.run(["cargo", "test", "--release", "--offline", "--locked", "--bin", "xrplite",
+                        "xrph_", "--", "--ignored", "--nocapture", "--test-threads=1"], check=True,
                        env=dict(os.environ, XRPH_FIXTURES=folder))
 
 

@@ -1115,3 +1115,84 @@ fn history_pipeline_cost() {
     drop((st, collector));
     assert!(matches!(Chain::open(policy, log), Err(e) if e.to_string() == "wrong history target"));
 }
+
+#[test]
+#[ignore = "run through tools/check_xrph.py with independent multi-page segments"]
+fn xrph_durable_rates() {
+    let root = std::env::var("XRPH_FIXTURES").unwrap();
+    let raw = std::fs::read(Path::new(&root).join("window")).unwrap();
+    for rate in [2u32, 5, 10] {
+        let dir = support::Paths::new();
+        let policy = policy::Policy {
+            root: dir.0.clone(),
+            guard: dir.1.clone(),
+            count: 360000,
+            days: 15,
+            floor: 21,
+            rounds: 2,
+            freshness: 900,
+        };
+        let log = log::Log {
+            level: log::Level::Warn,
+        };
+        let (mut st, mut collector) = Chain::open(policy.clone(), log).unwrap();
+        let started = Instant::now();
+        let mut bodies = network::xrpla::sample_segment(&raw).unwrap();
+        let decode = started.elapsed();
+        let tip = bodies.pop().unwrap();
+        let mut entry = vec![];
+        st.write_body(&tip, &mut entry).unwrap();
+        st.sync_root().unwrap();
+        st.insert(st.read_entry(&mut entry.as_slice()).unwrap())
+            .unwrap();
+        st.through = tip.header.sequence();
+        let mut times = vec![];
+        let first = Instant::now();
+        for i in 0..rate * 10 {
+            let t = Instant::now();
+            let l = bodies.pop().unwrap();
+            assert_eq!(st.target(), Some((l.header.sequence(), l.header.hash())));
+            st.fill(&mut collector, &l).unwrap();
+            times.push(t.elapsed());
+            let interval = Duration::from_secs(1) / rate;
+            std::thread::sleep(interval.saturating_sub(t.elapsed()));
+            assert_eq!(st.filled, u64::from(i + 1));
+        }
+        let elapsed = first.elapsed();
+        let total = started.elapsed();
+        times.sort_unstable();
+        for seq in 356 - rate * 10..356 {
+            let body = st.checked_body(seq).unwrap();
+            let reference = if seq % 2 == 0 {
+                public_body()
+            } else {
+                fixture_body(include_str!("../../../tests/fixtures/109053423.txt"))
+            };
+            assert_eq!(
+                body.bytes(),
+                Body::encode(&reference.header, &reference.pairs())
+                    .unwrap()
+                    .bytes()
+            );
+            assert_eq!(
+                st.ledger_sequence(st.header(seq).unwrap().hash()).unwrap(),
+                Some(seq)
+            );
+            assert_eq!(st.support(seq).unwrap(), 356);
+        }
+        eprintln!(
+            "XRPH {rate}/s target, {} bytes, {:?} decode, {} durable fills, {:.3}/s paced, {:.3}/s including decode and setup, p95 {:?}",
+            raw.len(),
+            decode,
+            st.filled,
+            st.filled as f64 / elapsed.as_secs_f64(),
+            st.filled as f64 / total.as_secs_f64(),
+            times[(times.len() * 95).div_ceil(100) - 1]
+        );
+        drop((st, collector));
+        assert!(
+            Chain::open(policy, log).is_err(),
+            "synthetic anchor must fail replay"
+        );
+    }
+}

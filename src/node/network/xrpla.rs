@@ -410,3 +410,15 @@ fn mock_rpc_capacity() {
 mod archive;
 mod codec;
 mod download;
+
+#[cfg(test)]
+pub(crate) fn sample_segment(raw: &[u8]) -> Result<Vec<acquire::Ledger>> {
+    let s = archive::Segment {
+        first: 256,
+        count: 101,
+        hash: archive::sha(raw),
+        size: raw.len() as u64,
+        offset: 0,
+    };
+    codec::unpack(raw, &s, || true)
+}
