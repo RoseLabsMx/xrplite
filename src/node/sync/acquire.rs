@@ -6,7 +6,6 @@ use xrplite::{
     RawLedgerHeader, TransactionLeaf,
     quorum::{ParentProofs, expand_inner},
 };
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod pack;
 type Hash = [u8; 32];
 type Id = [u8; 33];

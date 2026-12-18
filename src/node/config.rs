@@ -14,6 +14,7 @@ struct Settings {
     metrics: bool,
     early_header: bool,
     early_body: bool,
+    history_fetch_packs: bool,
     optional_history: bool,
     report_seconds: u64,
     account_proofs: bool,
@@ -162,6 +163,9 @@ fn parse(
         !early_body || early_header,
         "early_body requires early_header",
     )?;
+    let history_fetch_packs = node
+        .remove("history_fetch_packs")
+        .map_or(Ok(false), |v| v.parse::<bool>())?;
     let optional_history = node
         .remove("optional_history")
         .map_or(Ok(true), |v| v.parse::<bool>())?;
@@ -226,6 +230,7 @@ fn parse(
         metrics,
         early_header,
         early_body,
+        history_fetch_packs,
         optional_history,
         account_proofs,
         publishers,
@@ -546,6 +551,7 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
                             route(peers, cfg.fallback),
                             stop.clone(),
                             cfg.outbound - usize::from(cfg.account_proofs),
+                            cfg.history_fetch_packs,
                         );
                     }
                 }

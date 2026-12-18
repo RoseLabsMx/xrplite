@@ -565,7 +565,7 @@ impl Session {
         Ok(())
     }
     pub fn send(&mut self, t: u16, data: &[u8]) -> Result<()> {
-        if t == 31 {
+        if matches!(t, 31 | 42) {
             if self.work.is_some_and(Work::historical) {
                 static NEXT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
                 let mut next = NEXT.lock().map_err(|_| "history budget")?;
@@ -600,7 +600,7 @@ impl Session {
         transport(self.stream.write_all(&buf).map_err(Into::into))?;
         if let Some(conn) = &self.connection {
             conn.0.sent.fetch_add(buf.len() as u64, Relaxed);
-            if t == 31 {
+            if matches!(t, 31 | 42) {
                 if self.work == Some(Work::History) {
                     conn.0.acquisition.peer_starts.fetch_add(1, Relaxed);
                 }

@@ -145,7 +145,6 @@ impl<'a> Window<'a> {
                 .map(|(a, b)| a.capacity() + b.capacity())
                 .sum::<usize>()
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     fn push(
         &mut self,
         child: LedgerHash,
@@ -429,11 +428,69 @@ pub(super) fn commit(
     Ok(true)
 }
 
+// One history coordinator per process. Reserve an entire 8 MiB frame
+// per minute, even on timeout. IP cooldown survives socket rotation.
+#[derive(Default)]
+struct Heavy {
+    next: Option<Instant>,
+    peers: std::collections::HashMap<std::net::IpAddr, Instant>,
+}
+impl Heavy {
+    fn reserve(&mut self, addr: SocketAddr, now: Instant) -> bool {
+        if self.next.is_some_and(|t| now < t) {
+            return false;
+        }
+        self.peers.retain(|_, due| *due > now);
+        if self.peers.contains_key(&addr.ip()) {
+            return false;
+        }
+        self.peers.insert(addr.ip(), now + Duration::from_secs(300));
+        self.next = Some(now + Duration::from_secs(60));
+        true
+    }
+}
+fn pack_on(
+    session: &mut wire::Session,
+    p: Plan,
+    stats: &telemetry::acquisition::Acquisition,
+) -> Result<acquire::pack::Pack> {
+    session.work = Some(Work::History);
+    session.send(42, &acquire::pack::query(p.child.as_bytes()))?;
+    stats.pack_starts.fetch_add(1, Relaxed);
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (t, raw) = session.next_before(until)?;
+        if t == 42 {
+            stats.pack_bytes.fetch_add(raw.len() as u64, Relaxed);
+            let result = acquire::pack::bodies(&raw, p.child.as_bytes(), p.n, p.hash);
+            if result.is_err() {
+                stats.discarded_bytes.fetch_add(raw.len() as u64, Relaxed);
+            }
+            return result;
+        }
+    }
+}
+#[test]
+fn heavy_cooldown_survives_socket_rotation() {
+    let mut heavy = Heavy::default();
+    let start = Instant::now();
+    let mut a: SocketAddr = "192.0.2.1:51235".parse().unwrap();
+    assert!(heavy.reserve(a, start));
+    a.set_port(2459);
+    assert!(!heavy.reserve(a, start + Duration::from_secs(61)));
+    assert!(heavy.reserve(a, start + Duration::from_secs(300)));
+    assert!(!heavy.reserve(
+        "192.0.2.2:51235".parse().unwrap(),
+        start + Duration::from_secs(301)
+    ));
+}
+
 pub(super) fn backfill(
     s: &Shared,
     routes: &mut [Routes],
     stop: &AtomicBool,
     discovery: &Discovery,
+    packs: bool,
 ) -> Result<()> {
     let live = routes.first().map(|r| r.live.clone()).ok_or("collector")?;
     let traffic = live.lock().map_err(|_| "collector")?.traffic.clone();
@@ -444,6 +501,7 @@ pub(super) fn backfill(
     let mut previous = Work::History;
     let mut cache = Vec::<acquire::Ledger>::new();
     let mut staged = Window::default();
+    let mut heavy = Heavy::default();
     while !stop.load(Ordering::Acquire) {
         let mut priority = false;
         let Some(
@@ -503,6 +561,66 @@ pub(super) fn backfill(
             }
             staged.0.clear();
             continue;
+        }
+        if packs && work == Work::History && cache.is_empty() && pace.failures == 0 {
+            let chosen = {
+                let c = live.lock().map_err(|_| "collector")?;
+                routes.iter_mut().find_map(|r| {
+                    let session = r.session.as_mut()?;
+                    let addr = session.stream.get_ref().0.peer_addr().ok()?;
+                    let now = Instant::now();
+                    (session.deadline.saturating_duration_since(now) > Duration::from_secs(10)
+                        && c.peers.recently_serves(addr, n)
+                        && c.peers.recently_serves(addr, n.checked_add(1)?)
+                        && heavy.reserve(addr, now))
+                    .then_some((r, addr))
+                })
+            };
+            if let Some((r, addr)) = chosen {
+                if stop.load(Ordering::Acquire)
+                    || !matches!(plan(s,&live,&mut false)?,Some(p) if p.child==target.child && p.work==work)
+                {
+                    continue;
+                }
+                let session = r.session.as_mut().ok_or("lost warm route")?;
+                let result = counts.attempt(|| pack_on(session, target, stats));
+                session.request_result(result.is_ok());
+                counts.finish(started.elapsed(), result.is_err());
+                match result {
+                    Ok(pack) => {
+                        stats.state_bytes.fetch_add(pack.state_bytes, Relaxed);
+                        let mut child = target.child;
+                        for l in pack.bodies {
+                            let hash = l.header.hash();
+                            staged.push(
+                                child,
+                                l,
+                                &stats.pack_commits,
+                                Instant::now(),
+                                &stats.staged_peak,
+                            )?;
+                            child = hash;
+                        }
+                    }
+                    Err(_) => {
+                        r.session = None;
+                        live.lock().map_err(|_| "collector")?.peers.outcome(
+                            addr,
+                            false,
+                            started.elapsed(),
+                        );
+                        stats.source_failures.fetch_add(1, Relaxed);
+                        stats.history_progress(false, Instant::now());
+                        let delay = pace.retry(0, true, random.hash_one(started));
+                        wait(counts, delay, true, stop, || {
+                            lock(s).is_ok_and(|state| {
+                                state.native.as_ref().is_some_and(|st| st.pending.is_some())
+                            })
+                        });
+                    }
+                }
+                continue;
+            }
         }
         let mut size = width(routes.len(), pace.wins, n, floor);
         for l in &cache {

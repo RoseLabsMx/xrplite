@@ -806,7 +806,13 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
     }
     Ok(())
 }
-pub fn autonomous(s: Shared, mut r: Routes, stop: Arc<AtomicBool>, limit: usize) -> Result<()> {
+pub fn autonomous(
+    s: Shared,
+    mut r: Routes,
+    stop: Arc<AtomicBool>,
+    limit: usize,
+    packs: bool,
+) -> Result<()> {
     // With enough seeds keep a spare address in each acquisition route.
     // Peer advertisements can fill remaining observation slots.
     let target = if r.peers.len() >= 6 {
@@ -842,6 +848,13 @@ pub fn autonomous(s: Shared, mut r: Routes, stop: Arc<AtomicBool>, limit: usize)
             session: None,
         };
         let lanes = workers.len().saturating_sub(2).min(3);
+        if lanes == 0 && packs {
+            r.log.event(
+                Warn,
+                "Backfill",
+                format_args!("Acceleration inactive without a dedicated history lane"),
+            );
+        }
         let history = if lanes > 0 {
             let mut routes = (0..lanes)
                 .map(|i| Routes {
@@ -858,7 +871,7 @@ pub fn autonomous(s: Shared, mut r: Routes, stop: Arc<AtomicBool>, limit: usize)
             let state = s.clone();
             let flag = stop.clone();
             Some(scope.spawn(move || {
-                let result = backfill(&state, &mut routes, &flag, discovery);
+                let result = backfill(&state, &mut routes, &flag, discovery, packs);
                 flag.store(true, Ordering::Release);
                 result
             }))
