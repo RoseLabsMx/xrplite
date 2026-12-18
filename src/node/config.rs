@@ -598,3 +598,28 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
     log.event(Level::Info, "Application", format_args!("Stopped XRPLite"));
     Ok(())
 }
+
+#[test]
+fn history_source_selection() {
+    let dir = crate::support::Paths::new();
+    let path = dir.0.with_file_name("source.cfg");
+    let defaults = include_str!("../../deploy/local.cfg");
+    std::fs::write(&path, defaults).unwrap();
+    let (original, _) = load(&path).unwrap();
+    assert!(original.xrpla.is_none() && !original.history_fetch_packs);
+    let enabled = defaults.replace("history_fetch_packs=false", "history_fetch_packs=true");
+    let provider = format!(
+        "{enabled}\n[xrpla]\nmode=rpc\nurl=https://example.org/\nrequests_per_second=1\nbytes_per_second=1048576\nin_flight=1\n"
+    );
+    std::fs::write(&path, &provider).unwrap();
+    let (cfg, _) = load(&path).unwrap();
+    assert!(cfg.history_fetch_packs && cfg.xrpla.is_some());
+    for invalid in [
+        provider.replace("mode=rpc", "mode=archive"),
+        provider.replace("in_flight=1", "in_flight=2"),
+        provider.replace("requests_per_second=1", "requests_per_second=0"),
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        assert!(load(&path).is_err());
+    }
+}

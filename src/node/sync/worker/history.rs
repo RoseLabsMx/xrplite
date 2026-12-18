@@ -176,7 +176,7 @@ impl<'a> Window<'a> {
         peak.fetch_max(size as u64, Relaxed);
         Ok(())
     }
-    fn take(&mut self, p: Plan, at: Instant) -> Option<(acquire::Ledger, &'a Counter)> {
+    fn take(&mut self, p: Plan, at: Instant) -> Option<(acquire::Ledger, &'a Counter, Instant)> {
         let (child, l, source, expiry) = self.0.pop_front()?;
         if at >= expiry
             || p.work != Work::History
@@ -187,7 +187,24 @@ impl<'a> Window<'a> {
             self.0.clear();
             return None;
         }
-        Some((l, source))
+        Some((l, source, expiry))
+    }
+    fn admit(
+        &mut self,
+        p: Plan,
+        now: Instant,
+        commit: impl FnOnce(&acquire::Ledger) -> Result<bool>,
+    ) -> Result<Option<bool>> {
+        let Some((body, source, expiry)) = self.take(p, now) else {
+            return Ok(None);
+        };
+        let ok = commit(&body)?;
+        if ok {
+            source.fetch_add(1, Relaxed);
+        } else {
+            self.0.push_front((p.child, body, source, expiry));
+        }
+        Ok(Some(ok))
     }
 }
 
@@ -380,6 +397,16 @@ pub(super) fn commit(
     body: &acquire::Ledger,
     work: Work,
 ) -> Result<bool> {
+    admit(s, live, stop, body, work, None)
+}
+fn admit(
+    s: &Shared,
+    live: &live::Shared,
+    stop: &AtomicBool,
+    body: &acquire::Ledger,
+    work: Work,
+    child: Option<LedgerHash>,
+) -> Result<bool> {
     let mut state = lock(s)?;
     let optional = state.optional_history;
     let st = state.chain()?;
@@ -391,6 +418,13 @@ pub(super) fn commit(
         || !st.can_fill()
         || join != (work == Work::Join)
         || st.target() != Some((body.header.sequence(), body.header.hash()))
+        || child.is_some_and(|expected| {
+            body.header
+                .sequence()
+                .checked_add(1)
+                .and_then(|n| st.header(n).ok())
+                .is_none_or(|h| h.hash() != expected)
+        })
         || !allowed(
             join,
             c.waiting(st.through, at),
@@ -564,27 +598,36 @@ pub(super) fn backfill(
                 continue;
             }
         }
-        if let Some((body, source)) = staged.take(target, Instant::now()) {
-            if commit(s, &live, stop, &body, work)? {
-                source.fetch_add(1, Relaxed);
+        if let Some(ok) = staged.admit(target, Instant::now(), |body| {
+            admit(s, &live, stop, body, work, Some(target.child))
+        })? {
+            if ok {
                 pace.retry(1, false, 0);
-                continue;
+            } else {
+                pause(50, stop, || false);
             }
-            staged.0.clear();
             continue;
         }
+        let current = || {
+            !stop.load(Ordering::Acquire)
+                && matches!(plan(s,&live,&mut false), Ok(Some(p)) if p.child==target.child && p.work==work)
+        };
         if work == Work::History
             && cache.is_empty()
             && let Some(provider) = provider.as_mut()
         {
             use network::xrpla::Step;
-            match provider.step(n, hash, stats,|| !stop.load(Ordering::Acquire) && matches!(plan(s,&live,&mut false),Ok(Some(p)) if p.child==target.child && p.work==work)) {
+            match provider.step(n, hash, stats, current) {
                 Step::Ready(body) => {
                     if staged
                         .push(
                             target.child,
                             body,
-                            if provider.archive(){&stats.archive_commits}else{&stats.rpc_commits},
+                            if provider.archive() {
+                                &stats.archive_commits
+                            } else {
+                                &stats.rpc_commits
+                            },
                             Instant::now(),
                             &stats.staged_peak,
                         )
@@ -678,9 +721,11 @@ pub(super) fn backfill(
             size = size.min((n - l.header.sequence()) as usize);
         }
         let mut delegate = false;
+        let uncovered;
         {
             let mut c = live.lock().map_err(|_| "collector")?;
             let at = Instant::now();
+            uncovered = work == Work::History && c.peers.providers(n) == 0;
             routes.sort_by_key(|r| c.peers.history_rank(&r.peers, n, at));
             if work == Work::History && c.peers.history_rank(&routes[0].peers, n, at) != 0 {
                 delegate = c.peers.providers(n) > 0;
@@ -770,6 +815,11 @@ pub(super) fn backfill(
                 && lock(s)
                     .is_ok_and(|state| state.native.as_ref().is_some_and(|st| st.pending.is_some()))
         });
+        if uncovered {
+            stats
+                .no_coverage_ms
+                .fetch_add(started.elapsed().as_millis() as u64, Relaxed);
+        }
     }
     Ok(())
 }
@@ -954,7 +1004,11 @@ mod tests {
                 .is_err()
         );
         w.push(p.hash, a, &counter, t, &counter).unwrap();
-        assert!(w.take(p, t).is_some());
+        assert_eq!(w.admit(p, t, |_| Ok(false)).unwrap(), Some(false));
+        assert_eq!(w.0.len(), 2);
+        let before = counter.load(Relaxed);
+        assert_eq!(w.admit(p, t, |_| Ok(true)).unwrap(), Some(true));
+        assert_eq!(counter.load(Relaxed), before + 1);
         assert!(w.take(p, t).is_none());
         w.push(
             child,

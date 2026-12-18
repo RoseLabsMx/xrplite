@@ -238,9 +238,14 @@ impl Download {
             .last()
             .is_some_and(|body| body.header.sequence() == n)
         {
-            let body = self.rows.pop().ok_or("segment exhausted")?;
+            // Keep the record in the segment until the guarded target advances.
+            // A cancelled or expired staging attempt can then be rechecked locally.
+            let body = self.rows.last().ok_or("segment exhausted")?;
             body.header.check_hash(hash)?;
-            return Ok(Some(body));
+            return Ok(Some(acquire::Ledger {
+                header: xrplite::RawLedgerHeader::try_from(body.header.wire_bytes().as_slice())?,
+                rows: body.rows.clone(),
+            }));
         }
         self.rows.clear();
         Ok(None)
@@ -280,6 +285,10 @@ impl Provider {
                 .failed(Instant::now(), after, matches!(code, 300..=399 | 401 | 403));
             if matches!(code, 404 | 416) {
                 self.download.reset();
+                self.budget.next = self
+                    .budget
+                    .next
+                    .max(Instant::now() + Duration::from_secs(60));
             }
             return Err("archive unavailable".into());
         }
@@ -374,6 +383,25 @@ mod tests {
         h.insert("content-range", "bytes 7-9/20".parse().unwrap());
         h.append("content-length", "3".parse().unwrap());
         assert!(req.validate(206, &h).is_err());
+    }
+    #[test]
+    fn retry_same_target_after_preemption() {
+        let mut d = Download::default();
+        for n in 8u32..=11 {
+            let mut raw = [0; 118];
+            raw[..4].copy_from_slice(&n.to_be_bytes());
+            d.rows.push(acquire::Ledger {
+                header: xrplite::RawLedgerHeader::try_from(raw.as_slice()).unwrap(),
+                rows: vec![],
+            });
+        }
+        let target = d.rows[1].header.hash();
+        for _ in 0..2 {
+            let body = d.cached(9, target, || true).unwrap().unwrap();
+            assert_eq!(body.header.hash(), target);
+            assert_eq!(d.rows.len(), 2);
+        }
+        assert!(d.cached(8, target, || true).is_err());
     }
     #[test]
     fn fragment_rollover_and_restart() {

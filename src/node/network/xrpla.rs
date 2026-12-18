@@ -221,6 +221,7 @@ impl Provider {
     }
     pub fn quarantine(&mut self) {
         self.budget.disabled = true;
+        self.download = download::Download::default();
         self.agent = None;
         self.socket = None;
     }
@@ -277,7 +278,6 @@ impl Provider {
                 Err(_) if cancelled => Step::Wait(50),
                 Err(_) => {
                     self.quarantine();
-                    self.download = download::Download::default();
                     stats.source_failures.fetch_add(1, Relaxed);
                     Step::Fallback
                 }
