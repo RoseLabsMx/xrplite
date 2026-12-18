@@ -146,3 +146,7 @@ The paired and offline reports include a source breakdown when all BF1 counters 
 ### Fetch-pack trial status
 
 BF2 measured 59.03 durable synthetic fills/s for 256 bodies, p50 16.83 ms, p95 19.79 ms and a separate 3,687.41 verified reads/s on local macOS. BF6 reconstructed both public trees and recovered each after removing one leaf using one missing-node request. This is offline evidence only. No controlled xrpld sender was available for CPU, read amplification, egress, refusal or latency measurements. Keep public use disabled. The experimental worker allows one pack per minute globally and one per five minutes per IP, reserves a full 8 MiB reply, and permits at most one paced supplement for the first missing ledger. Repeat on controlled peers at matched offered load before drawing throughput conclusions.
+
+### BF9 RPC capacity
+
+Run `cargo test --release --offline --locked --bin xrplite mock_rpc_capacity -- --ignored --nocapture`. The local clocked mock replays the same 189,251-byte binary JSON response 20 times per latency, using the real single-flight limiter and full response verifier. A macOS sample at a 15 requests/s cap measured 14.11 checked/s with zero delay, 14.50 at 50 ms and 4.86 at 200 ms. Scheduling noise affects these short runs. No TLS, network, durability or live traffic is included. This does not qualify 10 durable fills/s or authorize remote testing. Keep one request in flight.

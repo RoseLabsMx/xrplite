@@ -348,3 +348,28 @@ fn correlated_transports() {
         .is_err()
     );
 }
+
+#[test]
+#[ignore = "local serial RPC response and verification capacity"]
+fn mock_rpc_capacity() {
+    let (raw, hash) = fixture();
+    for latency in [0, 50, 200] {
+        let config = Config::parse("rpc", "https://example.org/", 15, 64 << 20, None, &[]).unwrap();
+        let start = Instant::now();
+        let mut b = Budget::new(start);
+        for _ in 0..20 {
+            std::thread::sleep(b.next.saturating_duration_since(Instant::now()));
+            let t = Instant::now();
+            assert!(b.reserve(&config, t));
+            std::thread::sleep(Duration::from_millis(latency));
+            b.charge(&config, t, raw.len());
+            assert_eq!(checked(&raw, 109037289, hash).unwrap().rows.len(), 83);
+        }
+        std::thread::sleep(b.next.saturating_duration_since(Instant::now()));
+        eprintln!(
+            "RPC mock {} bytes, {latency} ms simulated response, {:.2} checked/s",
+            raw.len(),
+            20.0 / start.elapsed().as_secs_f64()
+        );
+    }
+}
