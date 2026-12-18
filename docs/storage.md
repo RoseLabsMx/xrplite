@@ -30,3 +30,11 @@ Do not edit the guard, delete it to bypass an error, or share a store between pr
 ## Grouped validation persistence
 
 Up to 64 verified deliveries already waiting for the collector share a single journal sync and guard replacement. There is no batching timer. The collector resolves membership under its lock, retains conflicting hashes and writes separate ordered vote frames with one observation time. It processes votes and wakes the writer only after the entire group is durable. A failed write halts collection. Replay uses the same individual evidence records and digest chain. Interruption before guard replacement leaves the old guarded prefix authoritative.
+
+## Measuring restart
+
+At info level, Storage reports the time to authenticate the journal, replay decisions and rebuild indexes, followed by retained body count and logical bytes. It reports scan progress about every 15 seconds and ends with scan time, repair count and total recovery time. Publisher refresh and network catch-up follow recovery. Measure time to a fresh validated response separately.
+
+Both journal passes use buffered reads and restore the logical cursor before discarding an unguarded suffix. At most two readers scan distinct segments in file offset order, reuse bounded buffers and compare every retained body with its guarded digest. A mismatch still requires full body and index verification or repair. Coverage stays unavailable during recovery. No new database format or migration is required.
+
+Run `cargo test --release --offline --locked --bin xrplite startup_scan_cost -- --ignored --nocapture` to compare scan orders on identical synced 512 MiB synthetic files. This measures warm reads and digest checks. A cold restart also depends on storage throughput, journal length and accumulated signature work.

@@ -7,10 +7,11 @@ impl Chain {
         let segments: Vec<_> = self.ends.keys().copied().collect();
         let next = AtomicUsize::new(0);
         let done = AtomicUsize::new(0);
+        let start = Instant::now();
+        let reported = AtomicUsize::new(0);
         let scan = || {
             let mut damaged = Vec::new();
             let mut buffer = Vec::new();
-            let mut report = Instant::now();
             while let Some(&segment) = segments.get(next.fetch_add(1, Relaxed)) {
                 let base = segment * 256;
                 let mut entries: Vec<_> = self.entries.range(base..=base + 255).collect();
@@ -44,7 +45,8 @@ impl Chain {
                     }
                 }
                 done.fetch_add(entries.len(), Relaxed);
-                if report.elapsed() >= Duration::from_secs(15) {
+                let interval = (start.elapsed().as_secs() / 15) as usize;
+                if reported.fetch_max(interval, Relaxed) < interval {
                     log.event(
                         log::Level::Info,
                         "Storage",
@@ -54,14 +56,13 @@ impl Chain {
                             self.entries.len()
                         ),
                     );
-                    report = Instant::now();
                 }
             }
             damaged
         };
         let damaged = std::thread::scope(|scope| -> Result<_> {
             let other = if segments.len() > 1 {
-                std::thread::Builder::new().spawn_scoped(scope, &scan).ok()
+                std::thread::Builder::new().spawn_scoped(scope, scan).ok()
             } else {
                 None
             };
@@ -77,5 +78,104 @@ impl Chain {
         )?;
         self.repair.extend(damaged);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const LOG: log::Log = log::Log {
+        level: log::Level::Warn,
+    };
+
+    // Exercise only the guarded digest fast path. No synthetic trust decisions.
+    fn fixture(paths: &support::Paths, groups: u32, size: usize) -> (Chain, Collector) {
+        let (mut chain, c) = Chain::open(
+            policy::Policy {
+                root: paths.0.clone(),
+                guard: paths.1.clone(),
+                count: 360000,
+                days: 15,
+                freshness: 900,
+                floor: 21,
+                rounds: 2,
+            },
+            LOG,
+        )
+        .unwrap();
+        let mut raw = vec![0; size];
+        for group in 1..=groups {
+            let mut f = File::create(chain.segment(group * 256)).unwrap();
+            for i in 0..256 {
+                let n = group * 256 + 255 - i;
+                raw[..4].copy_from_slice(&n.to_be_bytes());
+                f.write_all(&raw).unwrap();
+                let mut header = [0; 118];
+                header[..4].copy_from_slice(&n.to_be_bytes());
+                chain
+                    .insert(Entry {
+                        h: Header::try_from(&header[..]).unwrap(),
+                        offset: u64::from(i) * size as u64,
+                        size,
+                        support: n,
+                        ids: vec![],
+                        checksum: [0; 32],
+                        body_digest: sha2::Sha256::digest(&raw).into(),
+                    })
+                    .unwrap();
+            }
+            f.sync_all().unwrap();
+        }
+        chain.sync_root().unwrap();
+        (chain, c)
+    }
+
+    #[test]
+    fn reversed_and_truncated_segments() {
+        let d = support::Paths::new();
+        let (mut s, _c) = fixture(&d, 3, 128);
+        s.verify_retained(LOG).unwrap();
+        assert!(s.repair.is_empty());
+        for n in [256, 512, 768] {
+            OpenOptions::new()
+                .write(true)
+                .open(s.segment(n))
+                .unwrap()
+                .set_len(255 * 128 + 1)
+                .unwrap();
+        }
+        s.verify_retained(LOG).unwrap();
+        assert_eq!(s.repair.into_iter().collect::<Vec<_>>(), [256, 512, 768]);
+    }
+
+    #[test]
+    #[ignore = "512 MiB disposable retained body read comparison"]
+    fn startup_scan_cost() {
+        let d = support::Paths::new();
+        let (mut s, _c) = fixture(&d, 16, 128 << 10);
+        for sequential in [true, false, false, true, true, false] {
+            let start = Instant::now();
+            if sequential {
+                // Original sequence-order scan on the identical synced files.
+                let mut file = None;
+                for (&n, e) in &s.entries {
+                    if n % 256 == 0 {
+                        file = Some(File::open(s.segment(n)).unwrap());
+                    }
+                    let f = file.as_mut().unwrap();
+                    let mut raw = vec![0; e.size];
+                    f.seek(SeekFrom::Start(e.offset)).unwrap();
+                    f.read_exact(&mut raw).unwrap();
+                    assert_eq!(sha2::Sha256::digest(&raw)[..], e.body_digest);
+                }
+            } else {
+                s.verify_retained(LOG).unwrap();
+                assert!(s.repair.is_empty());
+            }
+            eprintln!(
+                "512 MiB, sequence order {sequential}, {} ms",
+                start.elapsed().as_millis()
+            );
+        }
     }
 }
