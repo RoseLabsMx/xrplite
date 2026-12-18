@@ -352,6 +352,14 @@ pub(super) fn commit(
         traffic.notifications.publish();
     }
     if work == Work::History {
+        traffic.acquisition.useful_bytes.fetch_add(
+            118 + body
+                .rows
+                .iter()
+                .map(|(a, b)| (a.len() + b.len()) as u64)
+                .sum::<u64>(),
+            Relaxed,
+        );
         traffic.acquisition.history_progress(true, Instant::now());
     }
     Ok(true)

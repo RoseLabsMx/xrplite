@@ -3,6 +3,7 @@ import argparse
 import json
 from statistics import median
 
+from history_cost import COST_KEYS, breakdown
 from check_node import unique
 from qualification_report import lines, samples
 
@@ -31,7 +32,9 @@ def report(source):
             break
         m = {k.removeprefix("xrplite_"): v for k, v in row["metrics"].items()}
         if last is not None:
-            for key in keys + io_keys:
+            for key in keys + io_keys + COST_KEYS:
+                if key in COST_KEYS and key not in first and key not in m:
+                    continue
                 if key in io_keys and (key not in last or key not in m):
                     continue
                 if m[key] < last[key]:
@@ -46,13 +49,13 @@ def report(source):
             peak_cpu = max(peak_cpu or 0, m["process_cpu_millicores"])
         free = min(free if free is not None else m["available_bytes"], m["available_bytes"])
     seconds = end - start
-    delta = {k: last[k] - first[k] for k in keys}
+    delta = {k: last[k] - first[k] for k in keys + COST_KEYS if k in first}
     commits = delta["history_committed_total"]
     batches = delta["history_batches_total"]
     requests = delta["history_peer_success_total"] + delta["history_peer_failure_total"]
     for key in io_keys:
         delta[key] = last[key] - first[key] if key in first and key in last else None
-    return dict(seconds=seconds, samples=len(ages), deltas=delta,
+    return dict(sources=breakdown(delta), seconds=seconds, samples=len(ages), deltas=delta,
                 history_ledgers_per_second=commits / seconds,
                 peer_requests_per_commit=requests / commits if commits else None,
                 mean_batch_ms=delta["history_batch_ms_total"] / batches if batches else None,

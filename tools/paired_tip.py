@@ -21,14 +21,16 @@ COUNTERS = ("history_committed_total", "history_failed_batches_total",
             "history_peer_success_total", "history_peer_failure_total",
             "live_committed_total", "join_committed_total", "repair_committed_total",
             "overlay_received_bytes_total", "overlay_sent_bytes_total")
-OPTIONAL = ("early_header_enabled", "early_header_attempts_total", "early_header_reused_total",
+from history_cost import COST_KEYS, breakdown
+
+OPTIONAL = COST_KEYS + ("early_header_enabled", "early_header_attempts_total", "early_header_reused_total",
             "vote_frames_total", "vote_cache_hits_total", "vote_lock_ns_total",
             "vote_verify_ns_total", "vote_collect_ns_total", "optional_history_enabled", "live_probes_total", "live_probe_ms_total", "live_pacing_us_total",
             "vote_write_us_total", "vote_writes_total", "process_read_bytes_total",
             "process_write_bytes_total", "cgroup_memory_high_total", "cgroup_oom_kill_total",
             "cgroup_cpu_throttled_us_total",
             'history_errors_total{reason="busy"}', 'live_errors_total{reason="busy"}')
-GAUGES = ("process_resident_bytes", "process_cpu_millicores", "cgroup_memory_current_bytes",
+GAUGES = ("history_staged_peak_bytes", "process_resident_bytes", "process_cpu_millicores", "cgroup_memory_current_bytes",
           "cgroup_memory_peak_bytes", "cgroup_inactive_file_bytes", "history_stalled_ms",
           "history_paused", "peer_sessions", "cgroup_memory_limit_bytes",
           "cgroup_cpu_limit_millicores")
@@ -138,7 +140,7 @@ def history(samples):
     commits = delta["history_committed_total"]
     requests = delta["history_peer_success_total"] + delta["history_peer_failure_total"]
     gauges = {k: stats([m[k] for _, m in samples if k in m]) for k in GAUGES}
-    return dict(seconds=round(end-start, 3), samples=len(samples), delta=delta,
+    return dict(sources=breakdown(delta), seconds=round(end-start, 3), samples=len(samples), delta=delta,
                 gauges={k: v for k, v in gauges.items() if v},
                 final_direct_window={k: v for k, v in last.items() if k in DIRECT},
                 requests_per_commit=round(requests/commits, 3) if commits else None,

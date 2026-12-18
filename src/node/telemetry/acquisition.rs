@@ -142,6 +142,25 @@ impl Counts {
 
 #[derive(Default)]
 pub struct Acquisition {
+    pub staged_peak: AtomicU64,
+    pub peer_starts: AtomicU64,
+    pub peer_bytes: AtomicU64,
+    pub useful_bytes: AtomicU64,
+    pub pack_starts: AtomicU64,
+    pub pack_bytes: AtomicU64,
+    pub state_bytes: AtomicU64,
+    pub discarded_bytes: AtomicU64,
+    pub pack_commits: AtomicU64,
+    pub mixed_commits: AtomicU64,
+    pub rpc_starts: AtomicU64,
+    pub rpc_bytes: AtomicU64,
+    pub rpc_commits: AtomicU64,
+    pub archive_starts: AtomicU64,
+    pub archive_bytes: AtomicU64,
+    pub archive_commits: AtomicU64,
+    pub source_failures: AtomicU64,
+    pub no_coverage_ms: AtomicU64,
+    pub supplements: AtomicU64,
     work: [Counts; 4],
     pub discovered: AtomicU64,
     pub delegated: AtomicU64,
@@ -181,6 +200,24 @@ impl Acquisition {
     }
     pub fn render(&self, out: &mut String) -> std::fmt::Result {
         for (name, value) in [
+            ("history_peer_starts", &self.peer_starts),
+            ("history_peer_bytes", &self.peer_bytes),
+            ("history_useful_bytes", &self.useful_bytes),
+            ("history_pack_starts", &self.pack_starts),
+            ("history_pack_bytes", &self.pack_bytes),
+            ("history_state_bytes", &self.state_bytes),
+            ("history_discarded_bytes", &self.discarded_bytes),
+            ("history_pack_commits", &self.pack_commits),
+            ("history_mixed_commits", &self.mixed_commits),
+            ("history_rpc_starts", &self.rpc_starts),
+            ("history_rpc_bytes", &self.rpc_bytes),
+            ("history_rpc_commits", &self.rpc_commits),
+            ("history_archive_starts", &self.archive_starts),
+            ("history_archive_bytes", &self.archive_bytes),
+            ("history_archive_commits", &self.archive_commits),
+            ("history_source_failures", &self.source_failures),
+            ("history_no_coverage_ms", &self.no_coverage_ms),
+            ("history_supplements", &self.supplements),
             ("history_discovered", &self.discovered),
             ("history_delegated", &self.delegated),
             ("live_probes", &self.probes),
@@ -192,6 +229,11 @@ impl Acquisition {
         ] {
             writeln!(out, "xrplite_{name}_total {}", value.load(Relaxed))?;
         }
+        writeln!(
+            out,
+            "xrplite_history_staged_peak_bytes {}",
+            self.staged_peak.load(Relaxed)
+        )?;
         for work in [Work::History, Work::Join, Work::Live, Work::Repair] {
             let c = self.get(work);
             let key = work.name();

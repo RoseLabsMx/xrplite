@@ -589,6 +589,9 @@ impl Session {
         if let Some(conn) = &self.connection {
             conn.0.sent.fetch_add(buf.len() as u64, Relaxed);
             if t == 31 {
+                if self.work == Some(Work::History) {
+                    conn.0.acquisition.peer_starts.fetch_add(1, Relaxed);
+                }
                 conn.0.requests.fetch_add(1, Relaxed);
             }
         }
@@ -617,6 +620,12 @@ impl Session {
         )?;
         let (t, b) = transport(self.frame.read(&mut self.stream, &mut self.left))?;
         if let Some(conn) = &self.connection {
+            if self.work == Some(Work::History) && matches!(t, 32 | 42) {
+                conn.0
+                    .acquisition
+                    .peer_bytes
+                    .fetch_add((b.len() + 6) as u64, Relaxed);
+            }
             conn.0.received.fetch_add((b.len() + 6) as u64, Relaxed);
         }
         self.stats.frames += 1;
