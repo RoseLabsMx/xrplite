@@ -333,6 +333,24 @@ impl ProofCache {
             self.0.insert(h.state_root(), n);
         }
     }
+    pub fn cached_registry(
+        &mut self,
+        parent: &RawLedgerHeader,
+    ) -> Result<BTreeSet<xrplite::evidence::PublicKey>> {
+        // Refuse a network miss without evicting useful checked branches.
+        let mut local = |key| {
+            walk_nodes(parent, &mut self.0, key, &mut |_| {
+                Err("uncached branch".into())
+            })
+        };
+        let negative = local(digest(b"", b"\0N"))?;
+        let amendments = local(digest(b"", b"\0f"))?;
+        Ok(ParentProofs {
+            negative_unl: &refs(&negative),
+            amendments: &refs(&amendments),
+        }
+        .registry(parent)?)
+    }
     pub fn paths(&mut self, session: &mut Session, parent: &RawLedgerHeader) -> Result<Paths> {
         self.resolve(parent, |id| state_nodes(session, parent, id))
     }
@@ -507,6 +525,16 @@ fn writer_rechecks_cached_proofs_on_a_new_route() {
         })
         .unwrap();
     assert_eq!(cold, 1);
+    assert!(cache.cached_registry(&header("divergent")).is_err());
+    // This synthetic policy is independently pinned and lacks current
+    // Mainnet rules. Both paths must resolve, then registry must reject it.
+    assert!(matches!(
+        cache
+            .cached_registry(&parent)
+            .unwrap_err()
+            .downcast_ref::<xrplite::quorum::Error>(),
+        Some(xrplite::quorum::Error::Rules)
+    ));
     let second = cache
         .resolve(&parent, |_| Err("unexpected network request".into()))
         .unwrap();

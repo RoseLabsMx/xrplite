@@ -305,9 +305,8 @@ impl Collector {
         }
         let hash = v.ledger_hash();
         r.by_master.insert(master, (v, seen));
-        if r.announced.is_none()
-            && let Some((count, required)) = self.support(seq, hash, seen)
-        {
+        let pending = r.announced.is_none() && r.by_master.len() >= self.floor;
+        if pending && let Some((count, required)) = self.support(seq, hash, seen) {
             let observed = Instant::now();
             self.log.event(
                 log::Level::Debug,
@@ -322,6 +321,13 @@ impl Collector {
                     let _ = writer.try_send(());
                 }
             }
+        } else if pending
+            && let Some(writer) = &self.writer
+            && self.tally(seq, hash, seen, None).is_some()
+        {
+            // Each additional unique master can complete a reduced, parent-
+            // authenticated quorum. Never announce full support at this gate.
+            let _ = writer.try_send(());
         }
     }
     // Scheduling only. Recheck current eligibility instead of using stale
