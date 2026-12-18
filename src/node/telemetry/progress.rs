@@ -13,6 +13,9 @@ pub struct Point {
 }
 impl Point {
     pub fn read(st: &chain::Chain, committed: u64) -> Option<Self> {
+        if st.pending.is_some() {
+            return None;
+        }
         let first = *st.coverage().ok()??.start();
         let confirmed = st.through.saturating_sub(2);
         let count = confirmed.saturating_sub(first);
@@ -32,6 +35,13 @@ impl Point {
             target: st.policy.count,
             days: st.policy.days,
         })
+    }
+    pub(super) fn complete(self) -> bool {
+        self.count >= self.target
+            && self
+                .days
+                .checked_mul(86400)
+                .is_some_and(|goal| self.span > goal)
     }
     fn eta(self, old: Self) -> Option<u64> {
         let elapsed = self.at.duration_since(old.at).as_secs_f64();

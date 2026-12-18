@@ -1,4 +1,5 @@
 //! Diagnostic samples only. No network calls or process sampling under locks.
+mod completion;
 use crate::*;
 use log::{Level::Info, Log};
 use std::sync::{
@@ -130,14 +131,18 @@ fn sample(
     ])
 }
 pub fn watch(s: worker::Shared, stop: Arc<AtomicBool>, log: Log, seconds: u64, provider: bool) {
-    let Some(traffic) = worker::lock(&s).ok().and_then(|state| {
+    let Some((traffic, root)) = worker::lock(&s).ok().and_then(|state| {
         if log.level < Info && !state.metrics && !provider {
             return None;
         }
-        Some(state.authority.as_ref()?.lock().ok()?.traffic.clone())
+        Some((
+            state.authority.as_ref()?.lock().ok()?.traffic.clone(),
+            state.native.as_ref()?.policy.root.clone(),
+        ))
     }) else {
         return;
     };
+    let mut completion = completion::Completion::default();
     let mut prev = (Instant::now(), 0);
     let mut window = Window::default();
     let mut sampler = Sampler::default();
@@ -158,6 +163,9 @@ pub fn watch(s: worker::Shared, stop: Arc<AtomicBool>, log: Log, seconds: u64, p
             let mut out = String::new();
             eta = window.update(point, &mut out);
             usage = sampler.sample();
+            if log.level >= Info {
+                completion.report(point, usage.rss, &root, log);
+            }
             if provider {
                 let pressure = usage.pressure().or_else(|| {
                     if traffic.latency.recent_stall(Instant::now()) {

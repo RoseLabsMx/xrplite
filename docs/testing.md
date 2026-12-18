@@ -176,3 +176,9 @@ python3 -B tools/backfill_plot.py loaded.json backfill.svg
 ```
 
 The optional speed gate checks the actual durable count over the measured interval, requires a complete metrics window and retains all live gates. Repeat for three pairs. Results still require review of source permissions, sender cost, resource pressure and a cold fill. A short sample cannot substitute for an hour.
+
+### Completing a retention run
+
+At info level the first five-second sample with both retention floors met, no pending join and healthy coverage writes a one-time Backfill summary. It measures time and optional commits from the first available coverage sample in this process. A restart with full coverage reports that fact separately. Record the first sample count to distinguish resumed history from an empty start. Timing excludes initial bootstrap and cannot reconstruct earlier runs.
+
+RSS values are initial, peak and final samples from the status thread. The journal and segment total sums logical lengths of observations and ledger files outside the writer lock. It can race a new append and excludes guard, identity, publisher files and filesystem overhead. Use the existing continuous monitor to check availability and live lag throughout the interval.

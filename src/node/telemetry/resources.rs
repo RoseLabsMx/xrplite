@@ -3,7 +3,7 @@ use std::fmt::Write;
 
 #[derive(Default)]
 pub struct Usage {
-    rss: Option<u64>,
+    pub(super) rss: Option<u64>,
     cpu_millicores: Option<u64>,
     read: Option<u64>,
     written: Option<u64>,
