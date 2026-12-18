@@ -354,6 +354,8 @@ pub fn transport<T>(r: Result<T>) -> Result<T> {
 pub struct Traffic {
     signatures: Signatures,
     pending_votes: std::sync::Mutex<Vec<(Validation, Vec<u8>)>>,
+    pub early_body_attempts: AtomicU64,
+    pub early_body_reused: AtomicU64,
     pub early_attempts: AtomicU64,
     pub early_reused: AtomicU64,
     pub vote_frames: AtomicU64,
@@ -509,6 +511,13 @@ impl Session {
             ..Stats::default()
         };
         self.left = 96 * 1024 * 1024;
+    }
+    pub fn pacing_ready(&self) -> bool {
+        Instant::now() >= self.next_request
+    }
+    pub fn begin_early_body(&mut self) {
+        self.deadline = Instant::now() + Duration::from_millis(750);
+        self.stream.get_mut().1 = self.deadline;
     }
     pub fn begin_live(&mut self) {
         self.work = Some(Work::Live);

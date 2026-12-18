@@ -13,6 +13,7 @@ use worker::{Routes, State};
 struct Settings {
     metrics: bool,
     early_header: bool,
+    early_body: bool,
     optional_history: bool,
     report_seconds: u64,
     account_proofs: bool,
@@ -154,6 +155,13 @@ fn parse(
     let early_header = node
         .remove("early_header")
         .map_or(Ok(false), |v| v.parse::<bool>())?;
+    let early_body = node
+        .remove("early_body")
+        .map_or(Ok(false), |v| v.parse::<bool>())?;
+    require(
+        !early_body || early_header,
+        "early_body requires early_header",
+    )?;
     let optional_history = node
         .remove("optional_history")
         .map_or(Ok(true), |v| v.parse::<bool>())?;
@@ -217,6 +225,7 @@ fn parse(
         report_seconds,
         metrics,
         early_header,
+        early_body,
         optional_history,
         account_proofs,
         publishers,
@@ -383,6 +392,15 @@ fn early_header_switch() {
     let dir = crate::support::Paths::new();
     let file = dir.0.with_file_name("node.cfg");
     let sample = include_str!("../../deploy/local.cfg");
+    let body = sample.replace("early_body=false", "early_body=true");
+    std::fs::write(&file, &body).unwrap();
+    assert!(load(&file).is_err());
+    std::fs::write(
+        &file,
+        body.replace("early_header=false", "early_header=true"),
+    )
+    .unwrap();
+    assert!(load(&file).unwrap().0.early_body);
     for value in ["true", "false", "bad"] {
         std::fs::write(
             &file,
@@ -435,6 +453,7 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
     }
     let (chain, mut c) = chain::Chain::open(p.clone(), log)?;
     c.early_header = cfg.early_header;
+    c.early_body = cfg.early_body;
     let live = Arc::new(Mutex::new(c));
     let key = peer::identity(Some(&p.root.join("identity")))?;
     let sites = cfg.publishers;

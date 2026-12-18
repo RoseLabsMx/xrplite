@@ -29,6 +29,7 @@ Paths must not contain parent traversal or symlink components. Keep the node, gu
 | `log` | warn | fatal, error, warn, info, debug or trace |
 | `report_seconds` | 30 | Periodic status interval, 5–3600 seconds |
 | `prometheus` | false | Enable `GET /metrics` on HTTP listeners |
+| `early_body` | false | Requires `early_header=true`. Allow one early transaction tree request at most every 30 seconds. Restart to change. |
 | `early_header` | false | Experimental single early successor header on a warm live connection. See [safeguards](m27.md). Restart to change. |
 | `optional_history` | true | Schedule older history. Set false for live-only measurements. Required joins, repairs and both retention floors remain active. Restart to change. |
 | `account_proofs` | false | Enable verified AccountRoot requests when a peer supplies proofs |

@@ -419,13 +419,19 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                             && batch.is_none()
                             && failures == 0
                             && skip_peer.is_none()
-                            && staging.attempted != Some(n)
                             && let Some(session) =
                                 r.session.as_ref().filter(|s| s.work == Some(Work::Live))
                             && let Ok(addr) = session.stream.get_ref().0.peer_addr()
                             && c.peers.recently_serves(addr, n)
                         {
-                            early = Some((n, hash, addr, parent.hash()));
+                            let body = staging.attempted == Some(n);
+                            if !body
+                                || (c.early_body
+                                    && session.pacing_ready()
+                                    && staging.can_prepare(Instant::now()))
+                            {
+                                early = Some((n, hash, addr, parent.hash(), body));
+                            }
                         }
                     }
                     if batch.is_none()
@@ -486,11 +492,32 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             && repair.is_none()
             && !join
             && probe.is_none()
-            && let Some((n, hash, addr, parent)) = early
+            && let Some((n, hash, addr, parent, body)) = early
             && let Some(session) = r.session.as_mut()
         {
-            staging.attempted = Some(n);
             let start = Instant::now();
+            if body {
+                // Selection just rechecked signed support, route coverage and
+                // absence of higher priority work. Discard mismatched slots.
+                if let Some((_, b)) = &mut staging.ready
+                    && b.header.parent_hash() == parent
+                {
+                    staging.body_after = Some(start + Duration::from_secs(30));
+                    traffic.early_body_attempts.fetch_add(1, Ordering::Relaxed);
+                    session.begin_early_body();
+                    if b.prepare(session).is_err() {
+                        staging.body_after = Some(start + Duration::from_secs(60));
+                        r.session = None;
+                        collect()?.peers.outcome(addr, false, start.elapsed());
+                    } else {
+                        session.begin_live();
+                    }
+                } else {
+                    staging.ready = None;
+                }
+                continue;
+            }
+            staging.attempted = Some(n);
             traffic.early_attempts.fetch_add(1, Ordering::Relaxed);
             session.begin_live();
             match acquire::base(session, n) {
@@ -538,6 +565,9 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                         .enumerate()
                         .map(|(i, (n, h))| {
                             let prepared = staging.take((n, h));
+                            if prepared.as_ref().is_some_and(acquire::Base::prepared) {
+                                traffic.early_body_reused.fetch_add(1, Ordering::Relaxed);
+                            }
                             if prepared.is_some() {
                                 traffic.early_reused.fetch_add(1, Ordering::Relaxed);
                             }

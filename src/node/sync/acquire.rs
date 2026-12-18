@@ -124,6 +124,7 @@ pub fn header(session: &mut Session, seq: u32) -> Result<RawLedgerHeader> {
 #[derive(Default)]
 pub struct Staging {
     pub attempted: Option<u32>,
+    pub body_after: Option<Instant>,
     pub ready: Option<(Instant, Base)>,
 }
 impl Staging {
@@ -134,6 +135,15 @@ impl Staging {
         {
             self.ready = None;
         }
+    }
+    pub fn can_prepare(&self, now: Instant) -> bool {
+        self.body_after.is_none_or(|until| now >= until)
+            && self.ready.as_ref().is_some_and(|(start, b)| {
+                now.saturating_duration_since(*start) < Duration::from_secs(3)
+                    && b.prepared.is_none()
+                    && *b.header.transaction_root().as_bytes() != [0; 32]
+                    && b.tx.as_ref().and_then(|n| n.last()) != Some(&4)
+            })
     }
     pub fn take(&mut self, key: (u32, xrplite::LedgerHash)) -> Option<Base> {
         self.retain(Some(key), Instant::now());
@@ -150,10 +160,15 @@ fn staging_is_exact_and_expires() {
         .unwrap(),
         state: None,
         tx: None,
+        prepared: None,
     };
     let key = (109037289, make().header.hash());
     let now = Instant::now();
     s.ready = Some((now, make()));
+    assert!(s.can_prepare(now));
+    assert!(!s.can_prepare(now + Duration::from_secs(3)));
+    s.body_after = Some(now + Duration::from_secs(30));
+    assert!(!s.can_prepare(now));
     assert!(s.take((key.0 + 1, key.1)).is_none());
     s.ready = Some((now, make()));
     s.retain(Some(key), now + Duration::from_secs(4));
@@ -166,6 +181,7 @@ pub struct Base {
     pub header: RawLedgerHeader,
     pub state: Option<Vec<u8>>,
     tx: Option<Vec<u8>>,
+    prepared: Option<Vec<Vec<u8>>>,
 }
 fn checked(node: Option<&Vec<u8>>, kind: u32, root: Hash) -> Option<Vec<u8>> {
     let node = node?;
@@ -182,6 +198,7 @@ pub fn base(session: &mut Session, seq: u32) -> Result<Base> {
         "header mismatch",
     )?;
     Ok(Base {
+        prepared: None,
         state: checked(nodes.get(1), 2, h.state_root()),
         tx: checked(nodes.get(2), 1, *h.transaction_root().as_bytes()),
         header: h,
@@ -291,9 +308,63 @@ pub fn ledger(session: &mut Session, seq: u32) -> Result<Ledger> {
 pub fn body(session: &mut Session, data: Base) -> Result<Ledger> {
     let seq = data.header.sequence();
     let hash = *data.header.hash().as_bytes();
-    rows(data.header, data.tx, |ids| {
-        Ok(request(session, 1, seq, Some(hash), ids)?.1)
-    })
+    data.finish(|ids| Ok(request(session, 1, seq, Some(hash), ids)?.1))
+}
+impl Base {
+    pub fn prepared(&self) -> bool {
+        self.prepared.is_some()
+    }
+    pub fn prepare(&mut self, session: &mut Session) -> Result<()> {
+        let seq = self.header.sequence();
+        let hash = *self.header.hash().as_bytes();
+        self.prepare_with(|ids| Ok(request(session, 1, seq, Some(hash), ids)?.1))
+    }
+    // Exactly the first missing frontier of rows(). Keep only one bounded
+    // response. Full traversal and canonical checks still run at admission.
+    fn prepare_with(&mut self, fetch: impl FnOnce(&[Id]) -> Result<Vec<Vec<u8>>>) -> Result<()> {
+        let root = *self.header.transaction_root().as_bytes();
+        require(
+            self.prepared.is_none() && root != [0; 32],
+            "no early transaction request",
+        )?;
+        let mut ids = Vec::new();
+        let mut first = None;
+        if let Some(seed) = &self.tx {
+            let (&tag, data) = seed.split_last().ok_or("missing root")?;
+            for (slot, &hash) in expand_inner(tag, data)?
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                if hash != [0; 32] {
+                    ids.push(child([0; 33], slot)?);
+                    first.get_or_insert(hash);
+                }
+            }
+        } else {
+            ids.push([0; 33]);
+            first = Some(root);
+        }
+        let expected = first.ok_or("empty branch")?;
+        let nodes = fetch(&ids)?;
+        require(nodes.len() <= 65536, "early node count")?;
+        let mut left = 8usize * 1024 * 1024;
+        let mut found = false;
+        for node in &nodes {
+            left = left.checked_sub(node.len()).ok_or("early node bytes")?;
+            found |= node_hash(1, node)? == expected;
+        }
+        require(found, "missing early branch")?;
+        self.prepared = Some(nodes);
+        Ok(())
+    }
+    fn finish(mut self, mut fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>) -> Result<Ledger> {
+        rows(self.header, self.tx, |ids| match self.prepared.take() {
+            Some(nodes) => Ok(nodes),
+            None => fetch(ids),
+        })
+    }
 }
 pub struct Paths(pub Vec<Vec<u8>>, pub Vec<Vec<u8>>);
 pub fn refs(nodes: &[Vec<u8>]) -> Vec<&[u8]> {
@@ -533,6 +604,47 @@ fn public_ledger() {
     assert_eq!(ledger.rows.len(), 83);
     let seed = checked(nodes.last(), 1, *h().transaction_root().as_bytes()).unwrap();
     assert!(checked(nodes.first(), 1, *h().transaction_root().as_bytes()).is_none());
+    for tx in [None, Some(seed.clone())] {
+        let mut b = Base {
+            header: h(),
+            state: None,
+            tx,
+            prepared: None,
+        };
+        let seeded = b.tx.is_some();
+        b.prepare_with(|ids| {
+            assert!(!ids.is_empty());
+            assert!(ids.iter().all(|id| id[32] == u8::from(seeded)));
+            if seeded {
+                Ok(nodes[..nodes.len() - 1].to_vec())
+            } else {
+                Ok(vec![nodes.last().unwrap().clone()])
+            }
+        })
+        .unwrap();
+        assert!(
+            b.prepare_with(|_| panic!("second speculative request"))
+                .is_err()
+        );
+        let mut calls = 0;
+        let done = b
+            .finish(|ids| {
+                calls += 1;
+                assert!(ids.iter().all(|id| id[32] == 1));
+                Ok(nodes[..nodes.len() - 1].to_vec())
+            })
+            .unwrap();
+        assert_eq!(calls, usize::from(!seeded));
+        assert_eq!(done.rows, ledger.rows);
+    }
+    let mut bad = Base {
+        header: h(),
+        state: None,
+        tx: None,
+        prepared: None,
+    };
+    assert!(bad.prepare_with(|_| Ok(vec![nodes[0].clone()])).is_err());
+    assert!(!bad.prepared());
     let seeded = rows(h(), Some(seed), |ids| {
         assert!(ids.iter().all(|id| id[32] == 1));
         Ok(nodes[..nodes.len() - 1].to_vec())

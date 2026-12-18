@@ -16,6 +16,7 @@ struct Round {
 }
 pub struct Collector {
     pub early_header: bool,
+    pub early_body: bool,
     pub history: History,
     rounds: BTreeMap<u32, Round>,
     writer: Option<std::sync::mpsc::SyncSender<()>>,
@@ -44,6 +45,7 @@ impl Collector {
             history,
             rounds: BTreeMap::new(),
             early_header: false,
+            early_body: false,
             writer: None,
             peers: Default::default(),
             traffic: Default::default(),

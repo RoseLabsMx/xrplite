@@ -93,6 +93,17 @@ fn metrics(state: &Shared) -> Result<String> {
             c.traffic.early_reused.load(Ordering::Relaxed)
         )?;
         use std::sync::atomic::Ordering::Relaxed;
+        writeln!(out, "xrplite_early_body_enabled {}", u8::from(c.early_body))?;
+        writeln!(
+            out,
+            "xrplite_early_body_attempts_total {}",
+            c.traffic.early_body_attempts.load(Relaxed)
+        )?;
+        writeln!(
+            out,
+            "xrplite_early_body_reused_total {}",
+            c.traffic.early_body_reused.load(Relaxed)
+        )?;
         writeln!(
             out,
             "xrplite_peer_sessions {}",
