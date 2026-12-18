@@ -58,6 +58,8 @@ Each line in a request block is a separate request. The examples with ledger 44 
 
 In `waiting_for_lists`, both health methods include [`list_wait_reason`](operations.md#diagnosing-a-list-wait), `list_refresh_age` (seconds since the last recorded complete refresh, or null if unknown or in the future) and `list_max_age` (seconds). A recent refresh alone cannot clear a clock fault.
 
+When a guarded close is ahead of the local clock, `complete_ledgers` ends at the last due body. If that prefix exists, `deferred_ledgers` reports the number of later bodies withheld. Latest reads can continue on the immediately preceding ledger for up to five seconds of clock lead only when both ledgers have direct support, their parent link matches, the predecessor is still fresh, and all normal readiness checks pass. Its age uses its own signing median. A gap, stale predecessor, two future closes or a longer lead prevents this fallback. Explicit selectors and transaction scans also exclude future closes.
+
 Optional `missing_ledgers` identifies a staged join gap. `backfill_target` is the next wanted predecessor and `advertised_sources` counts recent peer claims covering it. Neither peer claims nor missing claims establish availability.
 
 A range such as `"42-49"` is inclusive. `ledger_closed` returns `ledger_index`, `ledger_hash` and `ledger_time` in Ripple seconds. A recent close alone cannot prove network freshness. A local `validated:true` means the complete body matched and the header has direct local quorum support or verified ancestry from a supported descendant. XRPLite does not independently execute transactions. See [what the evidence establishes](trust-model.md#authorization).
@@ -109,7 +111,7 @@ Use a nonempty array containing `ledger`, `transactions` or both. The first subs
 - `type:"transaction"` includes `ledger_index`, `ledger_hash`, `validated:true` and `status:"closed"`. Binary events are a local extension carrying `hash`, `tx_blob` and `meta_blob`. Classic events carry `transaction` and `meta`.
 - `type:"ledgerClosed"` includes the three fields from `ledger_closed`. When both streams are active the transaction events for that ledger come first.
 
-Pending evidence or incomplete backfill can pause delivery. If a verified close is up to five seconds ahead of the local clock, existing subscriptions hold their cursors and recheck readiness on the next cycle. No events, new subscriptions or latest reads are allowed on that future tip. A gap, stale tip, unsupported projection, more than 4,096 transaction notifications for a ledger or a slow write can close the session. Connections last at most one hour or 4,096 incoming text and ping/pong messages. Track the last complete sequence, resubscribe and reconcile missed ledgers with explicit historical reads. There is no durable subscription cursor.
+Pending evidence or incomplete backfill can pause delivery. For a close up to five seconds ahead, existing subscriptions can advance through the fresh, directly supported predecessor and wait there. A new subscriber starting at that predecessor receives the next ledger once due. No events, new subscriptions or latest reads are allowed on that future tip. A gap, stale tip, unsupported projection, more than 4,096 transaction notifications for a ledger or a slow write can close the session. Connections last at most one hour or 4,096 incoming text and ping/pong messages. Track the last complete sequence, resubscribe and reconcile missed ledgers with explicit historical reads. There is no durable subscription cursor.
 
 ## Errors
 

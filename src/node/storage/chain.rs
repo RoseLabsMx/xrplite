@@ -71,7 +71,7 @@ pub struct Chain {
     pub signing_time: Option<(u32, u32)>,
     parent_rules: Option<xrplite::protocol::Rules>,
     pub pending: Option<u32>,
-    pub ready: bool,
+    pub previous_signing_time: Option<(u32, u32)>,
     pub failed: bool,
     pub repair: std::collections::BTreeSet<u32>,
     cursor: u32,
@@ -124,7 +124,7 @@ impl Chain {
             signing_time: None,
             parent_rules: None,
             pending: None,
-            ready: false,
+            previous_signing_time: None,
             failed: false,
             repair: Default::default(),
             cursor: 0,
@@ -178,9 +178,6 @@ impl Chain {
             .entries
             .first_key_value()
             .map(|(&n, _)| n..=self.through))
-    }
-    pub fn tip(&self) -> Result<(u32, LedgerHash)> {
-        Ok((self.through, self.header(self.through)?.hash()))
     }
     // The guarded journal binds the exact stored bytes to the header and locators.
     fn verify_retained(&mut self) {
@@ -363,7 +360,8 @@ impl Chain {
         )?;
         let mut batch = Vec::new();
         let mut latest = None;
-        let mut signing_time = None;
+        let mut signing_time = self.signing_time;
+        let mut previous = None;
         for _ in 0..count {
             let e = self.read_entry(&mut data)?;
             let parent = Header::try_from(part(&mut data, 118)?)?;
@@ -402,6 +400,7 @@ impl Chain {
             let median = c
                 .signing_median(n, e.h.hash(), at, &disabled)
                 .ok_or("insufficient votes")?;
+            previous = signing_time;
             signing_time = Some((n, median));
             if count > 1 {
                 require(
@@ -418,6 +417,7 @@ impl Chain {
             self.insert(e)?;
         }
         self.parent_rules = latest;
+        self.previous_signing_time = previous;
         self.signing_time = signing_time;
         if self.through != 0 && start > self.through + 1 {
             self.pending = Some(start);

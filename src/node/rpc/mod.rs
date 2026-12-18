@@ -49,43 +49,80 @@ pub struct Subscription {
 fn now() -> Result<u32> {
     Ok(850777400)
 }
-fn available(s: &mut State) -> Result<(&mut chain::Chain, RangeInclusive<u32>)> {
-    if let Some(st) = s.native.as_mut() {
-        let c = s
-            .authority
-            .as_ref()
-            .ok_or("notReady")?
-            .lock()
-            .map_err(|_| "notReady")?;
-        require(!c.blocked, "notReady")?;
-        if let Some(j) = &c.journal {
-            j.stable()?;
+struct View {
+    range: RangeInclusive<u32>,
+    at: u32,
+    latest: bool,
+    waiting: bool,
+}
+impl View {
+    fn fresh(&self) -> Result<()> {
+        require(self.latest, "notReady")
+    }
+}
+fn available(
+    s: &mut State,
+    clock: impl FnOnce() -> Result<u32>,
+) -> Result<(&mut chain::Chain, View)> {
+    let st = s.native.as_mut().ok_or("noNetwork")?;
+    let c = s
+        .authority
+        .as_ref()
+        .ok_or("notReady")?
+        .lock()
+        .map_err(|_| "notReady")?;
+    require(!c.blocked, "notReady")?;
+    if let Some(j) = &c.journal {
+        j.stable()?;
+    }
+    let range = st.coverage()?.ok_or("notReady")?;
+    let at = clock()?;
+    let healthy = c.healthy(at) && c.peers.diversity() >= 2 && st.pending.is_none();
+    drop(c);
+    let first = *range.start();
+    let tip = *range.end();
+    let child = st.header(tip)?;
+    let ahead = child.close_time().saturating_sub(at);
+    let mut end = tip;
+    if ahead > 0 {
+        // Strictly increasing verified closes make the visible prefix unique.
+        // Hide all future bodies, even from explicit history and tx scans.
+        require(st.header(first)?.close_time() <= at, "notReady")?;
+        let mut low = first;
+        while low < end {
+            let mid = low + (end - low).div_ceil(2);
+            if st.header(mid)?.close_time() <= at {
+                low = mid;
+            } else {
+                end = mid - 1;
+            }
         }
-        st.ready = c.healthy(now()?) && c.peers.diversity() >= 2;
-        let range = st.coverage()?.ok_or("notReady")?;
-        return Ok((st, range));
     }
-    Err("noNetwork".into())
+    let waiting = healthy && (1..=5).contains(&ahead);
+    let last = st.header(end)?;
+    let recent = at
+        .checked_sub(last.close_time())
+        .is_some_and(|age| age <= s.max_age);
+    let latest = healthy
+        && recent
+        && (ahead == 0
+            || (waiting
+                && end.checked_add(1) == Some(tip)
+                && st.support(end)? == end
+                && st.support(tip)? == tip
+                && anchor::linked(last, child).is_ok()));
+    Ok((
+        st,
+        View {
+            range: first..=end,
+            at,
+            latest,
+            waiting,
+        },
+    ))
 }
-fn fresh(st: &chain::Chain, n: u32, age: u32) -> Result<()> {
-    require(tip_due(st, n, age, now()?)?, "notReady")
-}
-// A future close never satisfies a latest read. An existing subscription can
-// retain its cursor briefly while waiting for the clock to reach that close.
-fn tip_due(st: &chain::Chain, n: u32, age: u32, at: u32) -> Result<bool> {
-    require(
-        st.ready && st.pending.is_none() && st.tip()?.0 == n,
-        "notReady",
-    )?;
-    let close = st.header(n)?.close_time();
-    if close > at {
-        require(close - at <= 5, "notReady")?;
-        return Ok(false);
-    }
-    require(at - close <= age, "notReady")?;
-    Ok(true)
-}
-fn lookup(st: &chain::Chain, r: &RangeInclusive<u32>, p: &Params, age: u32) -> Result<u32> {
+fn lookup(st: &chain::Chain, view: &View, p: &Params) -> Result<u32> {
+    let r = &view.range;
     let last = *r.end();
     if let Some(ref hash) = p.ledger_hash {
         require(p.ledger_index.is_none(), "invalidParams")?;
@@ -97,11 +134,11 @@ fn lookup(st: &chain::Chain, r: &RangeInclusive<u32>, p: &Params, age: u32) -> R
     }
     let n = match &p.ledger_index {
         None => {
-            fresh(st, last, age)?;
+            view.fresh()?;
             last
         }
         Some(Value::String(v)) if matches!(v.as_str(), "validated" | "closed") => {
-            fresh(st, last, age)?;
+            view.fresh()?;
             last
         }
         Some(Value::String(v)) if v.bytes().all(|b| b.is_ascii_digit()) => {
@@ -228,13 +265,8 @@ fn transactions(
         })
         .collect()
 }
-fn transaction(
-    st: &mut chain::Chain,
-    range: &RangeInclusive<u32>,
-    p: &Params,
-    age: u32,
-    entry: bool,
-) -> Result<Value> {
+fn transaction(st: &mut chain::Chain, view: &View, p: &Params, entry: bool) -> Result<Value> {
+    let range = &view.range;
     if let Some(text) = &p.ctid {
         require(
             !entry
@@ -269,7 +301,7 @@ fn transaction(
             api_version: p.api_version,
             ..Default::default()
         };
-        let mut out = transaction(st, range, &req, age, false)?;
+        let mut out = transaction(st, view, &req, false)?;
         out["ctid"] = text.clone().into();
         return Ok(out);
     }
@@ -289,7 +321,7 @@ fn transaction(
             p.min_ledger.is_none() && p.max_ledger.is_none(),
             "invalidParams",
         )?;
-        let n = lookup(st, range, p, age)?;
+        let n = lookup(st, view, p)?;
         n..=n
     } else {
         let last = p.max_ledger.unwrap_or(*range.end());
@@ -388,9 +420,8 @@ fn account_query(s: &Shared, p: &Params, info: bool) -> Result<Value> {
     let (accounts, h) = {
         let mut state = lock(s)?;
         let accounts = state.accounts.clone().ok_or("notSupported")?;
-        let age = state.max_age;
-        let (st, range) = available(&mut state)?;
-        let n = lookup(st, &range, p, age)?;
+        let (st, view) = available(&mut state, now)?;
+        let n = lookup(st, &view, p)?;
         (
             accounts,
             RawLedgerHeader::try_from(st.header(n)?.wire_bytes().as_slice())?,
@@ -402,9 +433,8 @@ fn account_query(s: &Shared, p: &Params, info: bool) -> Result<Value> {
         .query(&h, id, info, p.binary);
     // Recheck even a proven absence if coverage changed during network I/O.
     let mut state = lock(s)?;
-    let age = state.max_age;
-    let (st, range) = available(&mut state)?;
-    let n = lookup(st, &range, p, age)?;
+    let (st, view) = available(&mut state, now)?;
+    let n = lookup(st, &view, p)?;
     require(st.header(n)?.hash() == h.hash(), "notReady")?;
     result
 }
@@ -413,6 +443,15 @@ fn dispatch(
     method: &str,
     p: Params,
     sub: Option<&mut Subscription>,
+) -> Result<Value> {
+    dispatch_with_clock(s, method, p, sub, now)
+}
+fn dispatch_with_clock(
+    s: &mut State,
+    method: &str,
+    p: Params,
+    sub: Option<&mut Subscription>,
+    clock: impl Fn() -> Result<u32> + Copy,
 ) -> Result<Value> {
     require(
         matches!(p.api_version, None | Some(1 | 2))
@@ -449,7 +488,6 @@ fn dispatch(
     if method == "ping" {
         return Ok(json!({}));
     }
-    let age = s.max_age;
     if matches!(method, "server_info" | "server_state") {
         let mut info = json!({"build_version":concat!("XRPLite/",env!("CARGO_PKG_VERSION")),"network_id":s.network,"server_state":"disconnected","complete_ledgers":"empty","unanchored_peer_hint":s.hint});
         if let Some(c) = &s.authority {
@@ -464,7 +502,7 @@ fn dispatch(
                     info["missing_ledgers"] = format!("{}-{}", st.through + 1, n - 1).into();
                 }
             }
-            let at = now()?;
+            let at = clock()?;
             info["server_state"] = if c.blocked {
                 "halted"
             } else if c.peers.diversity() < 2 {
@@ -479,20 +517,25 @@ fn dispatch(
             }
             .into();
         }
-        if let Ok((st, r)) = available(s) {
+        if let Ok((st, view)) = available(s, clock) {
+            let r = &view.range;
+            if *r.end() < st.through {
+                info["deferred_ledgers"] = (st.through - *r.end()).into();
+            }
             let n = *r.end();
             info["complete_ledgers"] = format!("{}-{n}", r.start()).into();
             // The collector can change between the two snapshots. Never
             // attach a validated tip to a response reporting a trust wait.
-            if info["server_state"] == "syncing" && fresh(st, n, age).is_ok() {
+            if info["server_state"] == "syncing" && view.latest {
                 let h = st.header(n)?;
                 info["server_state"] = "tracking".into();
-                let base = st
-                    .signing_time
-                    .filter(|(seq, _)| *seq == n)
+                let base = [st.signing_time, st.previous_signing_time]
+                    .into_iter()
+                    .flatten()
+                    .find(|(seq, _)| *seq == n)
                     .map_or(h.close_time(), |(_, time)| time);
                 info["validated_ledger"] =
-                    json!({"seq":n,"hash":h.hash().to_string(),"age":now()?.saturating_sub(base)});
+                    json!({"seq":n,"hash":h.hash().to_string(),"age":view.at.saturating_sub(base)});
             } else if info["server_state"] == "disconnected" {
                 info["server_state"] = "syncing".into()
             }
@@ -517,20 +560,20 @@ fn dispatch(
         ),
         "unknownCmd",
     )?;
-    let (st, r) = available(s)?;
-    let tip = *r.end();
+    let (st, view) = available(s, clock)?;
+    let tip = *view.range.end();
     match method {
         "ledger_provenance" => {
-            let n = lookup(st, &r, &p, age)?;
+            let n = lookup(st, &view, &p)?;
             let anchor = st.support(n)?;
             Ok(json!({"ledger_index":n,"supporting_sequence":anchor,"direct_quorum":anchor==n}))
         }
         "ledger_closed" => {
-            fresh(st, tip, age)?;
+            view.fresh()?;
             Ok(closed(st.header(tip)?))
         }
         "ledger_header" => {
-            let n = lookup(st, &r, &p, age)?;
+            let n = lookup(st, &view, &p)?;
             let h = st.header(n)?;
             Ok(
                 json!({"ledger_index":n,"ledger_hash":h.hash().to_string(),"ledger_data":hex(h.wire_bytes()),"ledger":details(h,p.api_version==Some(2))?,"validated":true}),
@@ -538,7 +581,7 @@ fn dispatch(
         }
         "ledger" => {
             require(!p.expand || p.transactions, "invalidParams")?;
-            let n = lookup(st, &r, &p, age)?;
+            let n = lookup(st, &view, &p)?;
             let h = st.header(n)?;
             let mut body = if p.binary {
                 json!({"closed":true,"ledger_data":hex(h.wire_bytes())})
@@ -551,7 +594,7 @@ fn dispatch(
             }
             Ok(json!({"ledger_index":n,"ledger_hash":hash,"validated":true,"ledger":body}))
         }
-        "tx" | "transaction_entry" => transaction(st, &r, &p, age, method == "transaction_entry"),
+        "tx" | "transaction_entry" => transaction(st, &view, &p, method == "transaction_entry"),
         "subscribe" | "unsubscribe" => {
             let sub = sub.ok_or("unknownCmd")?;
             let enable = method == "subscribe";
@@ -565,7 +608,7 @@ fn dispatch(
             )?;
             let tx = streams.iter().any(|t| t == "transactions");
             if enable {
-                fresh(st, tip, age)?;
+                view.fresh()?;
             }
             if !sub.ledger && !sub.tx {
                 sub.cursor = tip
@@ -599,10 +642,14 @@ fn notifications_at(
         return Ok(vec![]);
     }
     let mut state = lock(s)?;
-    let age = state.max_age;
-    let (st, r) = available(&mut state)?;
+    let (st, view) = available(&mut state, clock)?;
+    let r = &view.range;
     let n = *r.end();
-    if !tip_due(st, n, age, clock()?)? || n == sub.cursor {
+    if view.waiting && !view.latest {
+        return Ok(vec![]);
+    }
+    view.fresh()?;
+    if n == sub.cursor {
         return Ok(vec![]);
     }
     let next = sub.cursor.checked_add(1).ok_or("gap")?;
@@ -1055,10 +1102,18 @@ fn future_close_preserves_cursor_without_publishing() {
     let state = fixture_state(Some(&dir), 30);
     let (n, close) = {
         let mut guard = lock(&state).unwrap();
-        let (st, range) = available(&mut guard).unwrap();
-        let n = *range.end();
+        let (st, view) = available(&mut guard, now).unwrap();
+        let n = *view.range.end();
         (n, st.header(n).unwrap().close_time())
     };
+    lock(&state)
+        .unwrap()
+        .authority
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .last_refresh = Some(close - 10);
     let mut sub = Subscription {
         ledger: true,
         cursor: n - 1,
@@ -1119,4 +1174,107 @@ fn compact_ids_follow_metadata_in_all_ledger_projections() {
             assert!(row["tx_json"].get("ctid").is_none());
         }
     }
+}
+
+#[test]
+fn rpc_keeps_only_a_recent_direct_parent_until_due() {
+    let dir = support::Paths::new();
+    let state = fixture_state(Some(&dir), 30);
+    let mut s = lock(&state).unwrap();
+    let c = s.authority.clone().unwrap();
+    let st = s.native.as_mut().unwrap();
+    let close = st.header(49).unwrap().close_time();
+    let hash = st.header(49).unwrap().hash().to_string();
+    st.previous_signing_time = Some((48, close - 8));
+    st.signing_time = Some((49, close - 1));
+    c.lock().unwrap().last_refresh = Some(close - 20);
+    let call = |state: &mut State, method: &str, p: Params, at| {
+        dispatch_with_clock(state, method, p, None, || Ok(at))
+    };
+    let current = || Params {
+        ledger_index: Some(json!("validated")),
+        ..Default::default()
+    };
+    for ahead in [5, 2, 1] {
+        let at = close - ahead;
+        let reply = call(&mut s, "server_info", Params::default(), at).unwrap();
+        let info = &reply["info"];
+        assert_eq!(info["server_state"], "tracking");
+        assert_eq!(info["validated_ledger"]["seq"], 48);
+        assert_eq!(info["validated_ledger"]["age"], 8 - ahead);
+        assert_eq!(info["complete_ledgers"], "42-48");
+        assert_eq!(info["deferred_ledgers"], 1);
+        let scan = Params {
+            transaction: Some("00".repeat(32)),
+            min_ledger: Some(48),
+            max_ledger: Some(49),
+            ..Default::default()
+        };
+        assert_eq!(
+            call(&mut s, "tx", scan, at).unwrap_err().to_string(),
+            "invalidParams"
+        );
+        for method in [
+            "ledger",
+            "ledger_header",
+            "ledger_closed",
+            "ledger_provenance",
+        ] {
+            assert_eq!(
+                call(
+                    &mut s,
+                    method,
+                    if method == "ledger_closed" {
+                        Params::default()
+                    } else {
+                        current()
+                    },
+                    at
+                )
+                .unwrap()["ledger_index"],
+                48
+            );
+        }
+        for selector in [
+            Params {
+                ledger_index: Some(json!(49)),
+                ..Default::default()
+            },
+            Params {
+                ledger_hash: Some(hash.clone()),
+                ..Default::default()
+            },
+        ] {
+            assert!(call(&mut s, "ledger", selector, at).is_err());
+        }
+    }
+    let mut sub = Subscription::default();
+    let p = Params {
+        streams: Some(vec!["ledger".into()]),
+        ..Default::default()
+    };
+    let reply =
+        dispatch_with_clock(&mut s, "subscribe", p, Some(&mut sub), || Ok(close - 1)).unwrap();
+    assert_eq!(reply["ledger_index"], 48);
+    assert_eq!(sub.cursor, 48);
+    let due = call(&mut s, "server_info", Params::default(), close).unwrap();
+    assert_eq!(due["info"]["validated_ledger"]["seq"], 49);
+    assert!(due["info"].get("deferred_ledgers").is_none());
+    let denied = |state: &mut State, at| assert!(call(state, "ledger", current(), at).is_err());
+    denied(&mut s, close - 6);
+    denied(&mut s, close + 31);
+    s.max_age = 1;
+    denied(&mut s, close - 1);
+    s.max_age = 30;
+    s.native.as_mut().unwrap().pending = Some(51);
+    denied(&mut s, close - 1);
+    s.native.as_mut().unwrap().pending = None;
+    s.native.as_mut().unwrap().repair.insert(48);
+    denied(&mut s, close - 1);
+    s.native.as_mut().unwrap().repair.clear();
+    c.lock().unwrap().refreshed = false;
+    denied(&mut s, close - 1);
+    c.lock().unwrap().refreshed = true;
+    c.lock().unwrap().blocked = true;
+    denied(&mut s, close - 1);
 }
