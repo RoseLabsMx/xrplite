@@ -4,6 +4,7 @@ use log::{
     Level::{Info, Warn},
     Log,
 };
+use peer::Role;
 use secp256k1::SecretKey;
 use std::sync::{
     Arc, Mutex, MutexGuard,
@@ -36,14 +37,14 @@ pub struct Routes {
 }
 impl Routes {
     pub fn peer<T>(&mut self, op: impl FnOnce(&mut wire::Session) -> Result<T>) -> Result<T> {
-        self.peer_for(None, op)
+        self.attempt(None, Role::Other, &mut None, op)
     }
     fn peer_for<T>(
         &mut self,
         seq: Option<u32>,
         op: impl FnOnce(&mut wire::Session) -> Result<T>,
     ) -> Result<T> {
-        self.attempt(seq, false, &mut None, op)
+        self.attempt(seq, Role::Body, &mut None, op)
     }
     fn reusable(&self, session: &wire::Session, seq: Option<u32>) -> Result<bool> {
         let Some(n) = seq else { return Ok(true) };
@@ -56,7 +57,7 @@ impl Routes {
     fn attempt<T>(
         &mut self,
         seq: Option<u32>,
-        live: bool,
+        role: Role,
         used: &mut Option<SocketAddr>,
         op: impl FnOnce(&mut wire::Session) -> Result<T>,
     ) -> Result<T> {
@@ -64,12 +65,12 @@ impl Routes {
         // elapsed while we were waiting for votes or for the scheduler.
         let excluded = used.take();
         let started = Instant::now();
-        let outcome = |addr, ok| {
+        let outcome = |addr, error: Option<&(dyn std::error::Error + 'static)>| {
             if let Ok(mut c) = self.live.lock() {
-                c.peers.outcome(addr, ok, started.elapsed());
+                c.peers.result(addr, role, error, started.elapsed());
             }
         };
-        let preferred = if live {
+        let preferred = if role == Role::Live {
             let warm = self
                 .session
                 .as_ref()
@@ -121,12 +122,7 @@ impl Routes {
                 *used = Some(addr);
                 let stream = wire::transport(peer::connect(addr, self.network, &self.key))
                     .inspect_err(|e| {
-                        outcome(addr, false);
-                        if e.to_string() == "upgrade rejected HTTP 503"
-                            && let Ok(mut c) = self.live.lock()
-                        {
-                            c.peers.busy(addr)
-                        }
+                        outcome(addr, Some(e.as_ref()));
                     })?;
                 let mut session = wire::Session::new(stream, 60);
                 let session_slot = {
@@ -147,7 +143,7 @@ impl Routes {
         let addr = session.stream.get_ref().0.peer_addr()?;
         *used = Some(addr);
         let result = op(&mut session);
-        outcome(addr, result.is_ok());
+        outcome(addr, result.as_ref().err().map(|e| e.as_ref() as _));
         if result.is_ok() {
             self.session = Some(session);
         }
@@ -209,7 +205,7 @@ fn diagnostic(
 ) -> Result<()> {
     let live = r.live.clone();
     let log = r.log;
-    r.peer(|session| {
+    r.attempt(None, Role::Observer, &mut None, |session| {
         while !stop.load(Ordering::Relaxed)
             && session.deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(3)
         {
@@ -494,10 +490,15 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                     staging.body_after = Some(start + Duration::from_secs(30));
                     traffic.early_body_attempts.fetch_add(1, Ordering::Relaxed);
                     session.begin_early_body();
-                    if b.prepare(session).is_err() {
+                    if let Err(e) = b.prepare(session) {
                         staging.body_after = Some(start + Duration::from_secs(60));
                         r.session = None;
-                        collect()?.peers.outcome(addr, false, start.elapsed());
+                        collect()?.peers.result(
+                            addr,
+                            Role::Early,
+                            Some(e.as_ref()),
+                            start.elapsed(),
+                        );
                     } else {
                         session.begin_live();
                     }
@@ -509,13 +510,19 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             staging.attempted = Some(n);
             traffic.early_attempts.fetch_add(1, Ordering::Relaxed);
             session.begin_live();
-            match acquire::base(session, n) {
-                Ok(b) if b.header.hash() == hash && b.header.parent_hash() == parent => {
-                    staging.ready = Some((start, b))
-                }
-                _ => {
+            match acquire::base(session, n).and_then(|b| {
+                require(
+                    b.header.hash() == hash && b.header.parent_hash() == parent,
+                    "unexpected ledger reply",
+                )?;
+                Ok(b)
+            }) {
+                Ok(b) => staging.ready = Some((start, b)),
+                Err(e) => {
                     r.session = None;
-                    collect()?.peers.outcome(addr, false, start.elapsed());
+                    collect()?
+                        .peers
+                        .result(addr, Role::Early, Some(e.as_ref()), start.elapsed());
                 }
             }
             continue;
@@ -547,7 +554,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
         let busy = live_request || repair.is_some() || history.is_some();
         let run = || -> Result<bool> {
             if let Some(batch) = batch {
-                let bodies = r.attempt(Some(timing.seq), true, &mut used, |session| {
+                let bodies = r.attempt(Some(timing.seq), Role::Live, &mut used, |session| {
                     session.begin_live();
                     batch
                         .into_iter()
@@ -636,16 +643,17 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                     ),
                 );
             } else if let Some(parent) = probe {
-                let disabled = r.attempt(Some(parent.sequence()), true, &mut used, |session| {
-                    session.begin_live();
-                    timing.enter(anchor::Phase::Proofs);
-                    let paths = proofs.paths(session, &parent)?;
-                    Ok(xrplite::quorum::ParentProofs {
-                        negative_unl: &acquire::refs(&paths.0),
-                        amendments: &acquire::refs(&paths.1),
-                    }
-                    .registry(&parent)?)
-                })?;
+                let disabled =
+                    r.attempt(Some(parent.sequence()), Role::Live, &mut used, |session| {
+                        session.begin_live();
+                        timing.enter(anchor::Phase::Proofs);
+                        let paths = proofs.paths(session, &parent)?;
+                        Ok(xrplite::quorum::ParentProofs {
+                            negative_unl: &acquire::refs(&paths.0),
+                            amendments: &acquire::refs(&paths.1),
+                        }
+                        .registry(&parent)?)
+                    })?;
                 parent_cache = Some((parent.hash(), disabled));
             } else if let Some((n, h)) = repair.or(history) {
                 last_history = Instant::now();
@@ -777,10 +785,12 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
         } else {
             let start = Instant::now();
             if let Some(session) = r.session.as_mut()
-                && session.idle().is_err()
+                && let Err(e) = session.idle()
             {
                 if let Ok(addr) = session.stream.get_ref().0.peer_addr() {
-                    collect()?.peers.outcome(addr, false, start.elapsed());
+                    collect()?
+                        .peers
+                        .result(addr, Role::Idle, Some(e.as_ref()), start.elapsed());
                 }
                 r.session = None;
             }

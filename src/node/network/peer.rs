@@ -348,7 +348,19 @@ mod tests {
 }
 
 // A live /24 is an isolation heuristic, never a vote or an operator identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Live,
+    Observer,
+    Body,
+    Early,
+    Idle,
+    Other,
+}
+
 struct Quality {
+    live_timeout_until: Option<Instant>,
+    busy_until: Instant,
     retry: Instant,
     failures: u32,
     millis: u64,
@@ -359,6 +371,9 @@ pub struct Book {
     ranges: BTreeMap<SocketAddr, (u32, u32, Instant)>,
     quality: BTreeMap<SocketAddr, Quality>,
     pub failures: u64,
+    by_role: [u64; 6],
+    live_timeouts: u64,
+    busy_responses: u64,
     seen: BTreeMap<SocketAddr, Instant>,
     sources: BTreeMap<SocketAddr, std::collections::BTreeSet<u32>>,
 }
@@ -470,22 +485,60 @@ impl Book {
                     .quality
                     .get(&a)
                     .map_or(1000, |q| q.millis + u64::from(q.failures) * 2000);
-                (rank == 2, Some(a) != warm, rank, cost)
+                let recent_timeout = self
+                    .quality
+                    .get(&a)
+                    .and_then(|q| q.live_timeout_until)
+                    .is_some_and(|until| until > at);
+                (rank == 2, Some(a) != warm, recent_timeout, rank, cost)
             })
     }
-    pub fn busy(&mut self, addr: SocketAddr) {
-        if let Some(q) = self.quality.get_mut(&addr) {
-            q.retry = q.retry.max(Instant::now() + Duration::from_secs(30));
-        }
+    pub fn failure_summary(&self) -> String {
+        let [live, observer, body, early, idle, other] = self.by_role;
+        format!(
+            "live {live} ({} timeouts), observer {observer}, body {body}, early {early}, idle {idle}, other {other}, {} busy responses",
+            self.live_timeouts, self.busy_responses
+        )
+    }
+
+    pub fn result(
+        &mut self,
+        a: SocketAddr,
+        role: Role,
+        error: Option<&(dyn std::error::Error + 'static)>,
+        elapsed: Duration,
+    ) {
+        use telemetry::acquisition::Failure;
+        self.outcome_for(a, role, error.map(Failure::classify), elapsed)
     }
     pub fn outcome(&mut self, a: SocketAddr, ok: bool, elapsed: Duration) {
+        self.outcome_for(
+            a,
+            Role::Body,
+            (!ok).then_some(telemetry::acquisition::Failure::Other),
+            elapsed,
+        )
+    }
+    fn outcome_for(
+        &mut self,
+        a: SocketAddr,
+        role: Role,
+        failure: Option<telemetry::acquisition::Failure>,
+        elapsed: Duration,
+    ) {
+        use telemetry::acquisition::Failure;
         let now = Instant::now();
         let q = self.quality.entry(a).or_insert(Quality {
+            live_timeout_until: None,
+            busy_until: now,
             retry: now,
             failures: 0,
             millis: 0,
         });
-        if ok {
+        if failure.is_none() {
+            if role == Role::Live {
+                q.live_timeout_until = None;
+            }
             let ms = elapsed.as_millis().clamp(1, 60000) as u64;
             q.millis = if q.millis == 0 {
                 ms
@@ -493,12 +546,25 @@ impl Book {
                 (3 * q.millis + ms) / 4
             };
             q.failures = 0;
-            q.retry = now;
+            q.retry = now.max(q.busy_until);
         } else {
             self.seen.remove(&a);
             self.failures = self.failures.saturating_add(1);
             q.failures = (q.failures + 1).min(6);
+            let counter = &mut self.by_role[role as usize];
+            *counter = counter.saturating_add(1);
             q.retry = now + Duration::from_secs((1 << q.failures).min(60));
+            if failure == Some(Failure::Busy) {
+                self.busy_responses = self.busy_responses.saturating_add(1);
+                q.busy_until = now + Duration::from_secs(30);
+            }
+            q.retry = q.retry.max(q.busy_until);
+            if role == Role::Live && failure == Some(Failure::Timeout) {
+                self.live_timeouts = self.live_timeouts.saturating_add(1);
+                // A soft preference after normal cooldown. A lone eligible
+                // route remains usable even if it recently timed out.
+                q.live_timeout_until = Some(now + Duration::from_secs(60));
+            }
         }
     }
     pub fn seen(&mut self, a: SocketAddr) {
@@ -635,4 +701,32 @@ fn advertisements() {
     assert!(book.claim(Some(10)).is_none());
     assert_eq!(book.claim(Some(20)), Some(candidate));
     assert!(book.claim(None).is_none());
+}
+
+#[test]
+fn live_timeout_is_soft_and_busy_has_a_minimum_cooldown() {
+    let mut b = Book::default();
+    let seeds = ["1.1.1.1:1", "8.8.8.8:1"].map(|a| a.parse().unwrap());
+    b.result(seeds[0], Role::Live, Some(&wire::Timeout), Duration::ZERO);
+    b.result(seeds[0], Role::Other, None, Duration::from_millis(1));
+    assert_eq!(b.live_route(&seeds, 0, 30, None, None), Some(1));
+    assert_eq!(b.live_route(&seeds[..1], 0, 30, None, None), Some(0));
+    b.result(seeds[0], Role::Live, None, Duration::from_millis(1));
+    assert_eq!(b.live_route(&seeds, 0, 30, None, None), Some(0));
+    let at = Instant::now();
+    let error: Box<dyn std::error::Error> = "upgrade rejected HTTP 429".into();
+    b.result(
+        seeds[0],
+        Role::Observer,
+        Some(error.as_ref()),
+        Duration::ZERO,
+    );
+    b.result(seeds[0], Role::Other, None, Duration::ZERO);
+    assert!(b.quality[&seeds[0]].retry >= at + Duration::from_secs(30));
+    assert_eq!(b.failures, 2);
+    assert!(
+        b.failure_summary()
+            .contains("live 1 (1 timeouts), observer 1")
+    );
+    assert!(b.failure_summary().contains("1 busy responses"));
 }

@@ -63,3 +63,9 @@ The signed Mainnet generation 5094 directory identified a 73,571,201-byte segmen
 To repeat with an authorized local copy, set `XRPLA_SEGMENT` to the segment file and run `cargo test --offline --locked --release --bin xrplite public_archive_segment_109058086 -- --ignored --nocapture`. This test makes no network requests and never imports the ledger into a node. Successful decoding confers no authority to fill a ledger.
 
 A large segment can take longer than the idle time between two ledger closes. At a decoder checkpoint, pending live work alone can suspend the decoder in memory for up to 200 waits of 50 ms each. No collector or storage lock is held during the wait. The same guarded child and optional history mode must still be selected before decoding continues. A changed target, repair, required join, failed eligibility check, shutdown or prolonged wait cancels that attempt. The worker still checks admission again before committing.
+
+### Interpreting route failures
+
+The Network summary splits cumulative route failures by live acquisition (including parent probes), observation, body acquisition (including joins and repairs), early preparation, idle processing and other work. Busy replies are a subset across roles. A failure counts an operation and can recur on the same endpoint. Live socket timeouts are a subset of live failures. The InboundLedger warning identifies the phase.
+
+After normal cooldown a live timeout lowers preference among otherwise usable replacement routes for up to 60 seconds or until live success. An eligible sole route remains usable. Both HTTP 429 and 503 impose at least 30 seconds of cooldown. Normal deadlines, limits and the single sequential alternate rule still apply.
