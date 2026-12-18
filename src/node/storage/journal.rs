@@ -240,7 +240,9 @@ impl Journal {
             timing.blocks = blocks.len();
             let start = Instant::now();
             let mut first = true;
-            j.replay(&blocks, |raw| {
+            // The replay visitor owns any read-ahead worker. Drop it (and
+            // join the worker) before either lock can be released on error.
+            j.replay(&blocks, move |raw| {
                 if first {
                     first = false;
                     require(raw.len() == 64 && raw[..32] == genesis, "foreign policy")

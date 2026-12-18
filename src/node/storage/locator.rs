@@ -11,7 +11,7 @@ struct Segment {
 #[derive(Default)]
 pub struct Index(BTreeMap<u32, Segment>);
 impl Index {
-    pub fn insert(&mut self, n: u32, ids: Vec<[u8; 8]>) {
+    pub fn insert(&mut self, n: u32, ids: Vec<[u8; 8]>) -> bool {
         let s = self.0.entry(n / 256).or_default();
         s.rows.extend(ids.into_iter().map(|prefix| {
             let mut row = [0; 9];
@@ -24,6 +24,7 @@ impl Index {
             s.rows.sort_unstable();
             s.rows.shrink_to_fit();
         }
+        s.ledgers == 256
     }
     pub fn retire(&mut self, segment: u32) -> usize {
         self.0.remove(&segment).map_or(0, |s| s.rows.len())

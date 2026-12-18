@@ -33,7 +33,7 @@ Up to 64 verified deliveries already waiting for the collector share a single jo
 
 ## Measuring restart
 
-At info level, Storage reports the time to authenticate the journal, replay decisions and rebuild indexes, followed by retained body count and logical bytes. It reports scan progress about every 15 seconds and ends with scan time, repair count and total recovery time. Publisher refresh and network catch-up follow recovery. Measure time to a fresh validated response separately.
+At info level, Storage reports the time to authenticate the journal, replay decisions and rebuild indexes, along with the retained body count, logical bytes and number of bodies already checked during replay. It reports remaining scan progress about every 15 seconds and ends with remaining scan time, repair count and total recovery time. Publisher refresh and network catch-up follow recovery. Measure time to a fresh validated response separately.
 
 Both journal passes use buffered reads and restore the logical cursor before discarding an unguarded suffix. At most two readers scan distinct segments in file offset order, reuse bounded buffers and compare every retained body with its guarded digest. A mismatch still requires full body and index verification or repair. Coverage stays unavailable during recovery. No new database format or migration is required.
 
@@ -41,8 +41,16 @@ Run `cargo test --release --offline --locked --bin xrplite startup_scan_cost -- 
 
 ### Reading the replay profile
 
-The first Storage detail line reports physical journal length, uncompressed length, authenticated block count, event count, time to authenticate the complete guarded prefix and time for the second pass. The second pass includes event processing. Its overhead is the time left after measured event handlers, including rereading, unpacking, frame parsing and block integrity checks.
+The first Storage detail line reports physical journal length, uncompressed length, authenticated block count, event count, time to authenticate the complete guarded prefix and time for the second pass. The second pass includes event processing. Its overhead is the time left after measured event handlers, including rereading, unpacking, frame parsing, block integrity checks and coordinating the scan worker.
 
 The next line separates validation parsing and signature checks from collector processing, manifests, publisher updates (including refresh markers), ledger decisions, historical entries and retirements. Index insertion includes locator checksums, table updates and segment sorts. It is already included in decision and history times. Locator count is the retained count after pruning. Timings round down to whole milliseconds.
 
 Run `cargo test --release --offline --locked --bin xrplite startup_vote_cost -- --ignored --nocapture` to measure 8,192 signature checks on a disposable journal. The fixture repeats one public validation with no trusted membership. Write time is reported separately. Use the actual node profile to assess the mix of signature, trust and ledger work on a particular store.
+
+### Overlapping recovery work
+
+After authentication of the full guarded prefix, one background reader can check complete 256-ledger segments as their entries are replayed from rechecked blocks. Replay continues in the original event order. The queue holds at most one waiting segment alongside the one in progress. The reader checks all guarded digests. A successful result is usable only during this open. Retirement invalidates it, and any file identity, length or timestamp change detected at the final check requires another scan. No success marker survives a restart.
+
+The worker joins before the remaining scan and on replay errors. Incomplete segments, missed jobs, failed checks and unavailable workers use the normal verification path, including full verification of alternate repaired body orderings. Startup still waits for all checks. Use total recovery time when comparing versions because replay and body verification now overlap.
+
+For a local comparison run `cargo test --offline --locked --release --bin xrplite startup_overlap_cost -- --ignored --nocapture`. It alternates the two schedules on the same synced files. The separate `startup_retention_cost` test exercises 360,227 synthetic entries, 100 locators per ledger and one public validation per two entries. It hashes 38.5 GiB of logical data per schedule using repeated links to a disposable warm file. This is a CPU scaling check. It excludes cold storage, full evidence replay and network startup. The synthetic layouts never become a usable database.

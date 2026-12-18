@@ -80,7 +80,7 @@ pub struct Chain {
     hashes: BTreeMap<[u8; 32], u32>,
     index: locator::Index,
     transactions: usize,
-    replay_index: Option<Duration>,
+    replay_index: Option<scan::Progress>,
     pub filled: u64,
 }
 fn part<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -134,7 +134,7 @@ impl Chain {
             hashes: Default::default(),
             index: Default::default(),
             transactions: 0,
-            replay_index: Some(Duration::ZERO),
+            replay_index: Some(scan::Progress::default()),
             filled: 0,
         };
         let start = Instant::now();
@@ -144,33 +144,39 @@ impl Chain {
             format_args!("Authenticating and replaying guarded journal"),
         );
         let mut profile = replay::Profile::default();
-        let (j, timing) =
-            journal::Journal::open_profiled(&policy, |raw| profile.event(&mut s, &mut c, raw))?;
-        profile.report(
-            log,
-            &timing,
-            s.replay_index.take().unwrap_or_default(),
-            s.transactions,
-        );
+        let (j, timing) = {
+            let (chain, collector, profile) = (&mut s, &mut c, &mut profile);
+            let mut worker = scan::Worker::default();
+            journal::Journal::open_profiled(&policy, move |raw| {
+                profile.event(chain, collector, raw)?;
+                worker.offer(chain);
+                Ok(())
+            })?
+        };
+        let progress = s.replay_index.take().ok_or("missing replay state")?;
+        profile.report(log, &timing, progress.index_time, s.transactions);
         require(c.last_event <= now()?, "clock behind journal")?;
+        let replay_elapsed = start.elapsed();
         let scan = Instant::now();
+        let completed = progress.completed(&s);
         let bytes: u64 = s.entries.values().map(|e| e.size as u64).sum();
         log.event(
             log::Level::Info,
             "Storage",
             format_args!(
-                "Journal replay and indexes took {} ms. Checking {} retained bodies ({} bytes)",
-                start.elapsed().as_millis(),
+                "Journal replay and indexes took {} ms. Of {} retained bodies ({} bytes), {} checked during replay",
+                replay_elapsed.as_millis(),
                 s.entries.len(),
-                bytes
+                bytes,
+                completed.len() * 256
             ),
         );
-        s.verify_retained(log)?;
+        s.verify_remaining(log, &completed)?;
         log.event(
             log::Level::Info,
             "Storage",
             format_args!(
-                "Body scan took {} ms, {} awaiting repair. Total recovery {} ms",
+                "Remaining body scan took {} ms, {} awaiting repair. Total recovery {} ms",
                 scan.elapsed().as_millis(),
                 s.repair.len(),
                 start.elapsed().as_millis()
@@ -334,7 +340,7 @@ impl Chain {
         })
     }
     fn insert(&mut self, mut e: Entry) -> Result<()> {
-        let start = self.replay_index.map(|_| Instant::now());
+        let start = self.replay_index.as_ref().map(|_| Instant::now());
         let n = e.h.sequence();
         require(
             self.transactions + e.ids.len() <= locator::LIMIT
@@ -345,11 +351,14 @@ impl Chain {
         self.ends.insert(n / 256, e.offset + e.size as u64);
         self.transactions += e.ids.len();
         e.checksum = sha2::Sha256::digest(e.ids.as_flattened()).into();
-        self.index.insert(n, std::mem::take(&mut e.ids));
+        let full = self.index.insert(n, std::mem::take(&mut e.ids));
         self.hashes.insert(*e.h.hash().as_bytes(), n);
         self.entries.insert(n, e);
         if let (Some(total), Some(start)) = (&mut self.replay_index, start) {
-            *total += start.elapsed();
+            total.index_time += start.elapsed();
+            if full {
+                total.ready.insert(n / 256);
+            }
         }
         Ok(())
     }
@@ -575,6 +584,9 @@ impl Chain {
         }
         self.transactions -= self.index.retire(first / 256);
         self.ends.remove(&(first / 256));
+        if let Some(progress) = &mut self.replay_index {
+            progress.retire(first / 256);
+        }
         Ok(())
     }
     pub fn prune(&mut self, c: &mut Collector) -> Result<()> {

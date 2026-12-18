@@ -49,7 +49,7 @@ impl Profile {
         let n = self.counts;
         let overhead = journal.replay.saturating_sub(t.iter().sum());
         log.event(log::Level::Info,"Storage",format_args!(
-            "Guarded journal {} disk bytes, {} logical bytes, {} blocks, {} events. Authentication {} ms, second pass including events {} ms, framing and recheck overhead {} ms",
+            "Guarded journal {} disk bytes, {} logical bytes, {} blocks, {} events. Authentication {} ms, second pass including events {} ms, framing, recheck and scan coordination {} ms",
             journal.disk, journal.logical, journal.blocks, n.iter().sum::<u64>(),journal.authenticate.as_millis(),journal.replay.as_millis(),overhead.as_millis()));
         log.event(log::Level::Info,"Storage",format_args!(
             "Replay {} votes (parse and signature {} ms, collector {} ms), {} manifests {} ms, {} publisher updates {} ms, {} decisions {} ms, {} history entries {} ms, {} retirements {} ms. Index insertion within decisions and history {} ms, {} retained locators",
