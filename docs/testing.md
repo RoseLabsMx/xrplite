@@ -106,3 +106,19 @@ For paired live-only windows set `optional_history=false` in `[node]` on the tes
 The paired observer reports sample counts and distributions for the available process and cgroup gauges, counter differences for storage reads, writes and throttling, and optional-history peer requests per durable commit. Metrics are sampled less often than HTTP tips. Treat missing scrapes and missing resource fields as unknown. The final direct publication window on an instrumented binary may span time before the comparison. Check its sample count and allow it to fill before comparing changes.
 
 `diagnostics` gives fresh and at-most-one-behind percentages over all reference-healthy scheduled polls. Missing local responses count against both. High-skew pairs cannot establish proximity. Stream matching uses observed reference closes as the denominator and reports interruptions separately. `regained_parity_s` measures from the first paired deficit to the first subsequent paired observation at parity or ahead. A reference outage interrupts the measurement. Unfinished deficits and diagnostic limitations remain visible. No single report establishes qualification.
+
+## M27 tip qualification
+
+Use the pinned Python environment, an authorized independent xrpld and a release binary built from the revision under test. The trial runs a disposable autonomous Mainnet node with the sample peer limit and loopback-only ephemeral RPC ports. It requires normal outbound public overlay and publisher access. It contacts the supplied reference only for low-rate read-only comparisons. It never uses an existing store or changes a running deployment.
+
+```sh
+cargo build --offline --locked --release
+python -B tools/qualify_tip.py --online --reference-host "$REFERENCE_HOST" \
+  --reference "$REFERENCE_HTTP" --reference-ws "$REFERENCE_WS" --seconds 600
+```
+
+First confirm the node tracks after warmup, with matching identities and no stream interruptions. Record any failures. A 60 s diagnostic and a 600 s smoke test are always marked short. Use 3600 seconds for a sustained window. Empty samples, skew above 100 ms, missing headers, counter resets, unknown configuration, incomplete metrics, interrupted streams and gaps in reference health prevent qualification. A hash or close-time conflict aborts the observation.
+
+The `qualification` object applies the M27 thresholds. Require the same tip on at least 95% of scheduled polls. Require 99.9% fresh availability, 99.9% at most one ledger behind and 99.9% matching stream events. Signed WebSocket receipt delay on matching closes must have median at most 200 ms, p95 at most 750 ms and p99 at most 2 s. The comparison includes transport from the reference to the observer. An independent process on another host is useful for diagnosis but cannot establish a colocated production result. Exact age agreement is not a gate.
+
+Measure the local WebSocket path alone with `cargo test --release --locked --bin xrplite published_tip_reaches_idle_websocket -- --nocapture`. This test advances synthetic coverage on an already written fixture, times wake-to-receipt over loopback and checks the delivered sequence. It excludes disk synchronization, peer timing and subscriber backpressure.

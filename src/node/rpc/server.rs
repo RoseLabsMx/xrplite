@@ -767,3 +767,62 @@ fn publication_wakes_idle_client() {
     signals.publish();
     assert!(signals.0.lock().unwrap().is_empty());
 }
+
+#[test]
+fn published_tip_reaches_idle_websocket() {
+    // The signed fixture already contains both bodies. Model the instant
+    // the durable writer releases the tip lock and signals the subscribers.
+    let dir = support::Paths::new();
+    let state = rpc::fixture_state(Some(&dir), u32::MAX);
+    let listener = bind("127.0.0.1:0".parse().unwrap(), None).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_state = state.clone();
+    let signal = stop.clone();
+    let authority = worker::lock(&state).unwrap().authority.clone().unwrap();
+    let traffic = authority.lock().unwrap().traffic.clone();
+    let server = thread::spawn(move || {
+        serve(
+            vec![(listener, true, None)],
+            server_state,
+            signal,
+            8,
+            Log { level: Level::Warn },
+        )
+    });
+    let mut delays = Vec::new();
+    for _ in 0..24 {
+        worker::lock(&state).unwrap().chain().unwrap().through = 43;
+        let client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut ws = tungstenite::client(format!("ws://{addr}/"), client)
+            .unwrap()
+            .0;
+        ws.send(Message::text(
+            r#"{"command":"subscribe","streams":["ledger"]}"#,
+        ))
+        .unwrap();
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&ws.read().unwrap().into_data()).unwrap();
+        assert_eq!(snapshot["result"]["ledger_index"], 43);
+        thread::sleep(Duration::from_millis(10));
+        worker::lock(&state).unwrap().chain().unwrap().through = 44;
+        let released = Instant::now();
+        traffic.notifications.publish();
+        let msg = ws.read().unwrap();
+        delays.push(released.elapsed());
+        let event: serde_json::Value = serde_json::from_slice(&msg.into_data()).unwrap();
+        assert_eq!(event["type"], "ledgerClosed");
+        assert_eq!(event["ledger_index"], 44);
+        ws.close(None).unwrap();
+    }
+    stop.store(true, Ordering::Release);
+    server.join().unwrap().unwrap();
+    delays.sort_unstable();
+    eprintln!(
+        "24 fixture release-to-receipt events, median {:?}, p95 {:?}",
+        delays[11], delays[22]
+    );
+}

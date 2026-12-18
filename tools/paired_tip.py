@@ -6,6 +6,8 @@ from contextlib import closing
 import http.client
 import ipaddress
 import json
+import math
+from statistics import median
 from queue import Full, Queue
 import re
 from threading import Event, Thread
@@ -19,7 +21,9 @@ COUNTERS = ("history_committed_total", "history_failed_batches_total",
             "history_peer_success_total", "history_peer_failure_total",
             "live_committed_total", "join_committed_total", "repair_committed_total",
             "overlay_received_bytes_total", "overlay_sent_bytes_total")
-OPTIONAL = ("optional_history_enabled", "live_probes_total", "live_probe_ms_total", "live_pacing_us_total",
+OPTIONAL = ("early_header_enabled", "early_header_attempts_total", "early_header_reused_total",
+            "vote_frames_total", "vote_cache_hits_total", "vote_lock_ns_total",
+            "vote_verify_ns_total", "vote_collect_ns_total", "optional_history_enabled", "live_probes_total", "live_probe_ms_total", "live_pacing_us_total",
             "vote_write_us_total", "vote_writes_total", "process_read_bytes_total",
             "process_write_bytes_total", "cgroup_memory_high_total", "cgroup_oom_kill_total",
             "cgroup_cpu_throttled_us_total",
@@ -32,6 +36,8 @@ DIRECT = {"direct_samples", "direct_support_samples"} | {
     f"direct_{name}_ms_p{p}" for p in (50, 95, 99) for name in (
         "support_to_unlock", "before_attempt", "connect", "header", "proofs",
         "body", "locks", "commit", "prune")}
+DIRECT |= {f"direct_{which}_{phase}_us" for which in ("latest", "slowest") for phase in
+           ("support_to_unlock", "before_attempt", "connect", "header", "proofs", "body", "locks", "commit", "prune")}
 ERRORS = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError)
 
 
@@ -122,6 +128,8 @@ def history(samples):
     require(end > start)
     delta = {k: last[k]-first[k] for k in sorted(counters)}
     enabled = first.get("optional_history_enabled")
+    if delta.pop("early_header_enabled", 0):
+        raise ValueError("candidate configuration changed")
     if delta.pop("optional_history_enabled", 0):
         raise ValueError("history configuration changed")
     commits = delta["history_committed_total"]
@@ -131,7 +139,8 @@ def history(samples):
                 gauges={k: v for k, v in gauges.items() if v},
                 final_direct_window={k: v for k, v in last.items() if k in DIRECT},
                 requests_per_commit=round(requests/commits, 3) if commits else None,
-                optional_history_enabled=enabled,
+                optional_history_enabled=enabled if "optional_history_enabled" in counters else None,
+                early_header_enabled=first.get("early_header_enabled") if "early_header_enabled" in counters else None,
                 durable_per_s=round(delta["history_committed_total"]/(end-start), 3))
 
 
@@ -285,7 +294,14 @@ def streams_report(streams, pairs):
         health.append(dict(counts))
     a, b = arrivals
     delays = [a[n]-b[n] for n in b if n in a]
-    return dict(lite=health[0], reference=health[1], delay_s=stats(delays),
+    # Keep sub-millisecond differences at the qualification thresholds.
+    distribution = stats(delays)
+    if delays:
+        delays.sort()
+        distribution.update(min=delays[0], median=median(delays), max=delays[-1],
+                            p95=delays[math.ceil(.95*len(delays))-1],
+                            p99=delays[math.ceil(.99*len(delays))-1])
+    return dict(lite=health[0], reference=health[1], delay_s=distribution,
                 reference_closes=len(b), unmatched_reference=len(b)-len(delays),
                 unmatched_lite=len(a)-len(delays))
 

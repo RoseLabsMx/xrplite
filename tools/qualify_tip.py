@@ -1,0 +1,124 @@
+"""Run an isolated loopback XRPLite against an authorized read-only reference."""
+import argparse
+from contextlib import closing
+import ipaddress
+import json
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+
+from paired_tip import ERRORS, observe, request
+
+LOCAL = "127.0.0.1"
+
+
+def assessment(report, history=False):
+    """Only apply this to a checked output of observe, after identity validation."""
+    issues = set(report["diagnostics"]["limitations"])
+    issues.discard("unmatched_reference_events")  # Apply the explicit 99.9% gate below.
+    counts = report["counts"]
+    scheduled = counts["scheduled"]
+    ties = sum(v for k, v in report["lag_counts"].items() if int(k) == 0)
+    near = sum(v for k, v in report["lag_counts"].items() if int(k) <= 1)
+    if scheduled != 3600:
+        issues.add("short_window")
+    if ties * 100 < scheduled * 95:
+        issues.add("same_tip")
+    if near * 1000 < scheduled * 999:
+        issues.add("within_one")
+    if (counts["reference_healthy"] - counts.get("local_unavailable", 0)) * 1000 < 999 * scheduled:
+        issues.add("availability")
+    stream = report.get("streams", {})
+    closes = stream.get("reference_closes", 0)
+    delay = stream.get("delay_s") or {}
+    if (not closes or 1000 * stream.get("unmatched_reference", closes) > closes
+            or delay.get("n", 0) != closes - stream.get("unmatched_reference", 0)):
+        issues.add("coverage")
+    if any(stream.get(side, {}).get("snapshots") != 1 for side in ("lite", "reference")):
+        issues.add("subscription")
+    for name, threshold in (("median", .2), ("p95", .75), ("p99", 2)):
+        if delay.get(name, float("inf")) > threshold:
+            issues.add("delay_" + name)
+    metrics = report.get("history") or {}
+    if metrics.get("optional_history_enabled") != int(history):
+        issues.add("history_mode")
+    if metrics.get("early_header_enabled") != 0:
+        issues.add("early_header_mode")
+    if not metrics.get("final_direct_window", {}).get("direct_samples"):
+        issues.add("missing_direct_sample")
+    delta = metrics.get("delta", {})
+    if (delta.get("history_committed_total", 0) > 0) != history:
+        issues.add("history_activity")
+    if delta.get("live_committed_total", 0) < 1:
+        issues.add("no_live_progress")
+    if delta.get("cgroup_oom_kill_total", 0):
+        issues.add("memory_pressure")
+    return dict(passed=not issues, issues=sorted(issues),
+                same_tip_pct=round(100*ties/scheduled, 4))
+
+
+def trial(reference, ws, seconds, history=False):
+    with tempfile.TemporaryDirectory(prefix="xrplite-tip-") as temp:
+        config = Path(temp) / "local.cfg"
+        text = Path("deploy/local.cfg").read_text().replace("ip=0.0.0.0", "ip=" + LOCAL)
+        with closing(socket.socket()) as a, closing(socket.socket()) as b:
+            a.bind((LOCAL, 0))
+            b.bind((LOCAL, 0))
+            lite, stream = a.getsockname(), b.getsockname()
+            text = text.replace("port=5005", f"port={lite[1]}").replace("port=6006", f"port={stream[1]}")
+        if not history:
+            text = text.replace("optional_history=true", "optional_history=false")
+        if text.count("ip=" + LOCAL) != 2 or "early_header=false" not in text:
+            raise ValueError("unexpected sample configuration")
+        config.write_text(text)
+        proc = subprocess.Popen(["target/release/xrplite", "run", str(config)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            state = "startup"
+            for _ in range(90):
+                time.sleep(2)
+                if proc.poll() is not None:
+                    raise RuntimeError("local node exited during warmup")
+                try:
+                    info = request(lite, "server_info")[1]["info"]
+                    state = info["server_state"]
+                    if state == "tracking" and info["validated_ledger"]["age"] <= 10:
+                        break
+                except ERRORS:
+                    pass
+            else:
+                raise RuntimeError("local warmup incomplete, last state " + state)
+            result = observe(lite, reference, seconds, (stream, ws))
+            result["qualification"] = assessment(result, history)
+            return result
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=120)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    raise
+            if proc.returncode:
+                raise RuntimeError("disposable node did not shut down cleanly")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--online", action="store_true", required=True)
+    parser.add_argument("--reference-host", required=True, type=ipaddress.IPv4Address)
+    parser.add_argument("--reference", type=int, required=True)
+    parser.add_argument("--reference-ws", type=int, required=True)
+    parser.add_argument("--seconds", type=int, choices=(60, 600, 3600), default=600)
+    args = parser.parse_args()
+    host = str(args.reference_host)
+    if not (args.reference_host.is_loopback or any(args.reference_host in ipaddress.ip_network(net)
+            for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))) or not (
+            0 < args.reference <= 65535 and 0 < args.reference_ws <= 65535 and args.reference != args.reference_ws):
+        parser.error("expected authorized private or loopback host with distinct ports")
+    result = trial((host, args.reference), (host, args.reference_ws), args.seconds)
+    print(json.dumps(result))
