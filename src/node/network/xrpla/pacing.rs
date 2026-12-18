@@ -8,8 +8,8 @@ const STEP: u64 = MAX_BYTES / 8;
 
 pub(super) struct Budget {
     clean: u8,
-    interval: Duration,
-    bytes: u64,
+    pub(super) interval: Duration,
+    pub(super) bytes: u64,
     pub(super) next: Instant,
     pub(super) failures: u32,
     pub(super) disabled: bool,
@@ -75,19 +75,6 @@ impl Budget {
             self.rate(self.bytes + STEP);
         }
     }
-    pub(super) fn report(&self, stats: &Acquisition) {
-        stats.xrpla_interval_ms.store(
-            if self.disabled {
-                0
-            } else {
-                self.interval.as_millis() as u64
-            },
-            Relaxed,
-        );
-        stats
-            .xrpla_bytes_per_second
-            .store(if self.disabled { 0 } else { self.bytes }, Relaxed);
-    }
     #[cfg(test)]
     pub(super) fn mock_capacity(&mut self) {
         self.interval = Duration::from_nanos(1_000_000_000u64.div_ceil(15));
@@ -135,16 +122,13 @@ mod tests {
     fn repeated_failures_and_denial() {
         let t = Instant::now();
         let mut b = Budget::new(t);
-        let stats = Acquisition::default();
         for _ in 0..12 {
             b.failed(t, None, false);
         }
-        b.report(&stats);
-        assert_eq!(stats.xrpla_interval_ms.load(Relaxed), 8000);
-        assert_eq!(stats.xrpla_bytes_per_second.load(Relaxed), STEP);
+        assert_eq!(b.interval.as_millis(), 8000);
+        assert_eq!(b.bytes, STEP);
         b.failed(t, None, true);
-        b.report(&stats);
-        assert_eq!(stats.xrpla_bytes_per_second.load(Relaxed), 0);
+        assert!(b.disabled);
         assert!(!b.reserve(t + Duration::from_secs(3600)));
     }
 }

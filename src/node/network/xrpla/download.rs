@@ -276,6 +276,7 @@ impl Provider {
         let mut response = get.call()?;
         let code = response.status().as_u16();
         if !matches!(code, 200 | 206) {
+            self.diag.status = Some(code);
             let after = response
                 .headers()
                 .get("retry-after")
@@ -315,10 +316,25 @@ impl Provider {
         stats: &Acquisition,
         mut active: impl FnMut() -> bool,
     ) -> Result<Step> {
+        let decoding = self
+            .download
+            .partial
+            .as_ref()
+            .is_some_and(|(s, v)| v.len() == s.size as usize);
+        let start = Instant::now();
+        self.diag.stage = "segment verification";
         if let Some(body) = self.download.cached(n, hash, &mut active)? {
+            if decoding {
+                self.diag.decoded(start.elapsed());
+            }
+            self.diag.stage = "cached segment";
             return Ok(Step::Ready(body));
         }
+        self.diag.stage = "catalog lookup";
         let Some(req) = self.download.request(n)? else {
+            if self.diag.last_issue != Some("outside archive coverage") {
+                self.diag.issue(n, "outside archive coverage", &self.budget);
+            }
             return Ok(Step::Fallback);
         };
         let now = Instant::now();
@@ -332,9 +348,18 @@ impl Provider {
                 Step::Wait(50)
             });
         }
+        self.diag.stage = match (req.range, self.download.partial.is_some()) {
+            (Some(_), true) => "segment download",
+            (Some(_), false) => "directory",
+            _ if self.download.pointer.is_none() => "catalog pointer",
+            _ if self.download.raw.is_none() => "catalog download",
+            _ => "catalog signature",
+        };
         stats.archive_starts.fetch_add(1, Relaxed);
         let failures = self.budget.failures;
         let result = self.get(&req);
+        self.diag
+            .transfer(n, result.as_ref().map_or(0, Vec::len), now.elapsed());
         self.budget
             .charge(now, result.as_ref().map_or(req.limit, Vec::len));
         match result {

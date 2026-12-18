@@ -545,9 +545,12 @@ pub(super) fn backfill(
     let mut previous = Work::History;
     let mut cache = Vec::<acquire::Ledger>::new();
     let mut staged = Window::default();
-    let mut provider = source.map(network::xrpla::Provider::new);
+    let mut provider = source.map(|cfg| network::xrpla::Provider::new(cfg, routes[0].log));
     let mut heavy = Heavy::default();
     while !stop.load(Ordering::Acquire) {
+        if let Some(p) = provider.as_mut() {
+            p.report(stats);
+        }
         let mut priority = false;
         let Some(
             target @ Plan {

@@ -62,6 +62,7 @@ impl Config {
     }
 }
 
+mod diagnostics;
 mod pacing;
 use pacing::Budget;
 
@@ -115,6 +116,7 @@ pub(crate) struct Provider {
     config: Config,
     download: download::Download,
     budget: Budget,
+    diag: diagnostics::Diagnostics,
     agent: Option<ureq::Agent>,
     socket: Option<Box<fallback::Socket>>,
 }
@@ -154,16 +156,20 @@ fn checked(raw: &[u8], n: u32, expected: LedgerHash) -> Result<acquire::Ledger> 
     })
 }
 impl Provider {
-    pub fn new((config, root): (Config, std::path::PathBuf)) -> Self {
+    pub fn new((config, root): (Config, std::path::PathBuf), log: log::Log) -> Self {
         let mut download = download::Download::default();
         download.root = root;
         Self {
+            diag: diagnostics::Diagnostics::new(log, config.publisher.is_some()),
             download,
             config,
             budget: Budget::new(Instant::now()),
             agent: None,
             socket: None,
         }
+    }
+    pub fn report(&mut self, stats: &Acquisition) {
+        self.diag.report(stats, &self.budget);
     }
     pub fn quarantine(&mut self) {
         self.budget.disabled = true;
@@ -187,6 +193,7 @@ impl Provider {
             uri,
             n,
             |code, after| {
+                self.diag.status = Some(code);
                 self.budget.failed(
                     Instant::now(),
                     after.map(retry),
@@ -206,8 +213,26 @@ impl Provider {
         stats: &Acquisition,
         mut active: impl FnMut() -> bool,
     ) -> Step {
+        self.diag.status = None;
+        self.diag.reason = None;
+        let was_disabled = self.budget.disabled;
+        let failures = stats.source_failures.load(Relaxed);
         let step = self.advance(n, hash, stats, &mut active);
-        self.budget.report(stats);
+        if !was_disabled
+            && (self.budget.disabled || stats.source_failures.load(Relaxed) != failures)
+        {
+            let reason = self.diag.reason.unwrap_or(match self.diag.status {
+                Some(429 | 503) => "provider busy",
+                Some(401 | 403) => "access denied",
+                Some(404 | 416) => "range unavailable, refreshing catalog",
+                Some(_) => "request refused",
+                None if self.budget.disabled => "verification or format check failed",
+                None => "transport failure or timeout",
+            });
+            self.diag.issue(n, reason, &self.budget);
+        } else if matches!(step, Step::Ready(_)) {
+            self.diag.recovered(n);
+        }
         step
     }
     fn advance(
@@ -251,6 +276,8 @@ impl Provider {
         stats.rpc_starts.fetch_add(1, Relaxed);
         let failures = self.budget.failures;
         let result = self.rpc(n);
+        self.diag
+            .transfer(n, result.as_ref().map_or(0, Vec::len), now.elapsed());
         self.budget
             .charge(now, result.as_ref().map_or(MAX_RESPONSE_BYTES, Vec::len));
         if let Ok(raw) = result {
@@ -271,6 +298,8 @@ impl Provider {
             }
             if !serde_json::from_slice::<Reply>(&raw).is_ok_and(|r| r.result.status == "error") {
                 self.quarantine();
+            } else {
+                self.diag.reason = Some("RPC error or missing ledger");
             }
         }
         self.agent = None;
