@@ -91,7 +91,9 @@ fn allowed(join: bool, waiting: usize, repairing: bool, optional: bool) -> bool 
     !repairing && history_allowed(join, waiting, optional)
 }
 
+#[derive(Clone, Copy)]
 struct Plan {
+    child: LedgerHash,
     n: u32,
     hash: LedgerHash,
     floor: u32,
@@ -121,11 +123,73 @@ fn plan(s: &Shared, live: &live::Shared, priority: &mut bool) -> Result<Option<P
         return Ok(None);
     }
     Ok(Some(Plan {
+        child: st.header(n.checked_add(1).ok_or("child overflow")?)?.hash(),
         n,
         hash,
         floor: if join { st.through } else { 0 },
         work: if join { Work::Join } else { Work::History },
     }))
+}
+
+// Single owner. A later body is usable only after its exact child has
+// become the current guarded boundary. Never feed staged data to joins.
+type Counter = std::sync::atomic::AtomicU64;
+#[derive(Default)]
+struct Window<'a>(std::collections::VecDeque<(LedgerHash, acquire::Ledger, &'a Counter, Instant)>);
+impl<'a> Window<'a> {
+    fn size(l: &acquire::Ledger) -> usize {
+        std::mem::size_of::<acquire::Ledger>()
+            + l.rows.capacity() * std::mem::size_of::<(Vec<u8>, Vec<u8>)>()
+            + l.rows
+                .iter()
+                .map(|(a, b)| a.capacity() + b.capacity())
+                .sum::<usize>()
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn push(
+        &mut self,
+        child: LedgerHash,
+        l: acquire::Ledger,
+        source: &'a Counter,
+        at: Instant,
+        peak: &Counter,
+    ) -> Result<()> {
+        let size = Self::size(&l)
+            + self
+                .0
+                .iter()
+                .map(|(_, b, _, _)| Self::size(b))
+                .sum::<usize>();
+        require(
+            self.0.len() < 3 && size <= 32 * 1024 * 1024,
+            "history staging limit",
+        )?;
+        if let Some((_, last, _, _)) = self.0.back() {
+            require(
+                last.header.hash() == child
+                    && last.header.parent_hash() == l.header.hash()
+                    && last.header.sequence().checked_sub(1) == Some(l.header.sequence()),
+                "unlinked staging",
+            )?;
+        }
+        self.0
+            .push_back((child, l, source, at + Duration::from_secs(10)));
+        peak.fetch_max(size as u64, Relaxed);
+        Ok(())
+    }
+    fn take(&mut self, p: Plan, at: Instant) -> Option<(acquire::Ledger, &'a Counter)> {
+        let (child, l, source, expiry) = self.0.pop_front()?;
+        if at >= expiry
+            || p.work != Work::History
+            || child != p.child
+            || l.header.sequence() != p.n
+            || l.header.hash() != p.hash
+        {
+            self.0.clear();
+            return None;
+        }
+        Some((l, source))
+    }
 }
 
 struct Request {
@@ -379,16 +443,21 @@ pub(super) fn backfill(
     let mut last_discovery: Option<Instant> = None;
     let mut previous = Work::History;
     let mut cache = Vec::<acquire::Ledger>::new();
+    let mut staged = Window::default();
     while !stop.load(Ordering::Acquire) {
         let mut priority = false;
-        let Some(Plan {
-            n,
-            hash,
-            work,
-            floor,
-        }) = plan(s, &live, &mut priority)?
+        let Some(
+            target @ Plan {
+                child: _,
+                n,
+                hash,
+                work,
+                floor,
+            },
+        ) = plan(s, &live, &mut priority)?
         else {
             if !priority {
+                staged.0.clear();
                 cache.clear();
             }
             let start = Instant::now();
@@ -402,6 +471,7 @@ pub(super) fn backfill(
             continue;
         };
         if previous != work {
+            staged.0.clear();
             cache.clear();
             pace = Pace::default();
             previous = work;
@@ -424,6 +494,15 @@ pub(super) fn backfill(
                 pause(750, stop, || false);
                 continue;
             }
+        }
+        if let Some((body, source)) = staged.take(target, Instant::now()) {
+            if commit(s, &live, stop, &body, work)? {
+                source.fetch_add(1, Relaxed);
+                pace.retry(1, false, 0);
+                continue;
+            }
+            staged.0.clear();
+            continue;
         }
         let mut size = width(routes.len(), pace.wins, n, floor);
         for l in &cache {
@@ -685,6 +764,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rolling_window_requires_exact_unexpired_child() {
+        let t = Instant::now();
+        let counter = Counter::default();
+        let mut w = Window::default();
+        let a = ledger(8, None);
+        let b = ledger(9, Some(a.header.hash()));
+        let child = ledger(10, Some(b.header.hash())).header.hash();
+        let p = Plan {
+            n: 9,
+            hash: b.header.hash(),
+            child,
+            work: Work::History,
+            floor: 0,
+        };
+        w.push(child, b, &counter, t, &counter).unwrap();
+        assert!(
+            w.push(child, ledger(7, None), &counter, t, &counter)
+                .is_err()
+        );
+        w.push(p.hash, a, &counter, t, &counter).unwrap();
+        assert!(w.take(p, t).is_some());
+        assert!(w.take(p, t).is_none());
+        w.push(
+            child,
+            ledger(9, Some(ledger(8, None).header.hash())),
+            &counter,
+            t,
+            &counter,
+        )
+        .unwrap();
+        assert!(w.take(p, t + Duration::from_secs(10)).is_none());
+    }
     #[test]
     fn partial_batch_preserves_suffix_without_crossing_hole() {
         let counts = Counts::default();
