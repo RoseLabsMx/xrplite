@@ -115,6 +115,7 @@ pub(crate) enum Step {
 pub(crate) struct Provider {
     config: Config,
     download: download::Download,
+    pending: download::Pending,
     budget: Budget,
     diag: diagnostics::Diagnostics,
     agent: Option<ureq::Agent>,
@@ -162,6 +163,7 @@ impl Provider {
         Self {
             diag: diagnostics::Diagnostics::new(log, config.publisher.is_some()),
             download,
+            pending: Default::default(),
             config,
             budget: Budget::new(Instant::now()),
             agent: None,

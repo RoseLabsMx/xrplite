@@ -251,20 +251,38 @@ impl Download {
         Ok(None)
     }
 }
-impl Provider {
-    fn get(&mut self, req: &Request) -> Result<Vec<u8>> {
-        if self.agent.is_none() {
-            self.agent = Some(fallback::https(&self.config.url)?);
+// Transport workers own only a pinned client and a bounded request. The
+// history worker alone mutates the catalog, segment, budget and durable state.
+enum Reply {
+    Data(ureq::Agent, Vec<u8>),
+    Refused(u16, Option<u64>),
+    Invalid,
+}
+struct Job {
+    n: u32,
+    stage: &'static str,
+    start: Instant,
+    limit: usize,
+    task: std::thread::JoinHandle<(Duration, Result<Reply>)>,
+}
+#[derive(Default)]
+pub(super) struct Pending(std::collections::VecDeque<Job>);
+impl Drop for Pending {
+    fn drop(&mut self) {
+        for job in self.0.drain(..) {
+            let _ = job.task.join();
         }
-        let url = format!(
-            "{}/{}",
-            self.config.url.to_string().trim_end_matches('/'),
-            req.path
-        );
-        let mut get = self
-            .agent
-            .as_ref()
-            .ok_or("archive agent")?
+    }
+}
+impl Request {
+    fn fetch(self, uri: Uri, agent: Option<ureq::Agent>) -> Result<Reply> {
+        let req = &self;
+        let agent = match agent {
+            Some(a) => a,
+            None => fallback::https(&uri)?,
+        };
+        let url = format!("{}/{}", uri.to_string().trim_end_matches('/'), req.path);
+        let mut get = agent
             .get(url)
             .config()
             .http_status_as_error(false)
@@ -276,26 +294,15 @@ impl Provider {
         let mut response = get.call()?;
         let code = response.status().as_u16();
         if !matches!(code, 200 | 206) {
-            self.diag.status = Some(code);
             let after = response
                 .headers()
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .map(retry);
-            self.budget
-                .failed(Instant::now(), after, matches!(code, 300..=399 | 401 | 403));
-            if matches!(code, 404 | 416) {
-                self.download.reset();
-                self.budget.next = self
-                    .budget
-                    .next
-                    .max(Instant::now() + Duration::from_secs(60));
-            }
-            return Err("archive unavailable".into());
+            return Ok(Reply::Refused(code, after));
         }
         if req.validate(code, response.headers()).is_err() {
-            self.quarantine();
-            return Err("archive HTTP framing".into());
+            return Ok(Reply::Invalid);
         }
         let data = response
             .body_mut()
@@ -306,7 +313,70 @@ impl Provider {
             !data.is_empty() && (req.range.is_none() || data.len() == req.limit),
             "short archive range",
         )?;
-        Ok(data)
+        Ok(Reply::Data(agent, data))
+    }
+}
+impl Provider {
+    fn dispatch(&mut self, req: Request, n: u32, stats: &Acquisition) -> Result<()> {
+        let start = Instant::now();
+        let limit = req.limit;
+        let uri = self.config.url.clone();
+        let agent = self.agent.clone();
+        let task = std::thread::Builder::new()
+            .name("xrpla-read".into())
+            .spawn(move || {
+                let result = req.fetch(uri, agent);
+                (start.elapsed(), result)
+            })?;
+        self.pending.0.push_back(Job {
+            n,
+            stage: self.diag.stage,
+            start,
+            limit,
+            task,
+        });
+        stats.archive_starts.fetch_add(1, Relaxed);
+        Ok(())
+    }
+    fn finish(&mut self, job: Job, key: &Hash, stats: &Acquisition) -> Result<Step> {
+        self.diag.stage = job.stage;
+        let (elapsed, reply) = job.task.join().map_err(|_| "archive worker stopped")?;
+        let size = match &reply {
+            Ok(Reply::Data(_, data)) => data.len(),
+            _ => 0,
+        };
+        self.diag.transfer(job.n, size, elapsed);
+        self.budget
+            .charge(job.start, if size == 0 { job.limit } else { size });
+        match reply {
+            Ok(Reply::Data(agent, bytes)) => {
+                self.agent = Some(agent);
+                stats.archive_bytes.fetch_add(bytes.len() as u64, Relaxed);
+                self.download.accept(key, job.n, bytes)?;
+                self.budget.success();
+                return Ok(Step::Wait(1));
+            }
+            Ok(Reply::Invalid) => {
+                self.diag.reason = Some("invalid HTTP range or framing");
+                return Err("archive HTTP framing".into());
+            }
+            Ok(Reply::Refused(code, after)) => {
+                self.diag.status = Some(code);
+                self.budget
+                    .failed(Instant::now(), after, matches!(code, 300..=399 | 401 | 403));
+                if matches!(code, 404 | 416) {
+                    self.download.reset();
+                    self.budget.next = self
+                        .budget
+                        .next
+                        .max(Instant::now() + Duration::from_secs(60));
+                }
+            }
+            Err(_) => self.budget.failed(Instant::now(), None, false),
+        }
+        self.agent = None;
+        stats.source_failures.fetch_add(1, Relaxed);
+        Ok(Step::Fallback)
     }
     pub(super) fn archive_step(
         &mut self,
@@ -316,6 +386,13 @@ impl Provider {
         stats: &Acquisition,
         mut active: impl FnMut() -> bool,
     ) -> Result<Step> {
+        if let Some(job) = self.pending.0.front() {
+            if !job.task.is_finished() {
+                return Ok(Step::Wait(20));
+            }
+            let job = self.pending.0.pop_front().ok_or("missing download")?;
+            return self.finish(job, &key, stats);
+        }
         let decoding = self
             .download
             .partial
@@ -355,29 +432,8 @@ impl Provider {
             _ if self.download.raw.is_none() => "catalog download",
             _ => "catalog signature",
         };
-        stats.archive_starts.fetch_add(1, Relaxed);
-        let failures = self.budget.failures;
-        let result = self.get(&req);
-        self.diag
-            .transfer(n, result.as_ref().map_or(0, Vec::len), now.elapsed());
-        self.budget
-            .charge(now, result.as_ref().map_or(req.limit, Vec::len));
-        match result {
-            Ok(bytes) => {
-                stats.archive_bytes.fetch_add(bytes.len() as u64, Relaxed);
-                self.download.accept(&key, n, bytes)?;
-                self.budget.success();
-                Ok(Step::Wait(1))
-            }
-            Err(_) => {
-                self.agent = None;
-                stats.source_failures.fetch_add(1, Relaxed);
-                if failures == self.budget.failures {
-                    self.budget.failed(Instant::now(), None, false);
-                }
-                Ok(Step::Fallback)
-            }
-        }
+        self.dispatch(req, n, stats)?;
+        Ok(Step::Wait(20))
     }
 }
 
@@ -385,6 +441,55 @@ impl Provider {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    fn provider() -> Provider {
+        let config = Config::parse(
+            "archive",
+            "https://example.org/mainnet",
+            Some(&"ab".repeat(32)),
+            &[],
+        )
+        .unwrap();
+        Provider::new(
+            (config, PathBuf::new()),
+            log::Log {
+                level: log::Level::Fatal,
+            },
+        )
+    }
+    fn job(n: u32, read: impl FnOnce() -> Reply + Send + 'static) -> Job {
+        Job {
+            n,
+            stage: "segment download",
+            start: Instant::now(),
+            limit: 4,
+            task: std::thread::spawn(move || (Duration::from_millis(1), Ok(read()))),
+        }
+    }
+    #[test]
+    fn pending_transfer_yields_and_honors_refusal() {
+        let mut p = provider();
+        let stats = Acquisition::default();
+        let h = xrplite::RawLedgerHeader::try_from(&[0; 118][..])
+            .unwrap()
+            .hash();
+        let (tx, rx) = std::sync::mpsc::channel();
+        p.pending.0.push_back(job(7, move || {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+            Reply::Refused(429, Some(60))
+        }));
+        assert!(matches!(p.step(7, h, &stats, || true), Step::Wait(_)));
+        assert!(matches!(p.step(7, h, &stats, || false), Step::Wait(_)));
+        let before = Instant::now();
+        tx.send(()).unwrap();
+        let task = p.pending.0.pop_front().unwrap();
+        assert!(matches!(
+            p.finish(task, &[0; 32], &stats).unwrap(),
+            Step::Fallback
+        ));
+        assert!(p.budget.next >= before + Duration::from_secs(60));
+        assert_eq!(stats.source_failures.load(Relaxed), 1);
+        assert_eq!(stats.archive_starts.load(Relaxed), 0);
+    }
     #[test]
     fn strict_partial_response() {
         let req = Request {
