@@ -142,3 +142,7 @@ Measure the local WebSocket path alone with `cargo test --release --locked --bin
 ### Backfill source accounting
 
 The paired and offline reports include a source breakdown when all BF1 counters are present. Ordinary fills include legacy fallback. Mixed fills use a pack and supplemental peer requests. Useful bytes count the 118-byte header and transaction and metadata payloads once after durable optional admission. Peer bytes count ledger and object reply frames during optional work, including rejected replies. Request starts and completed exchanges can straddle sampling boundaries. Independent counters can produce an inconsistent short sample. Repeat over a longer interval before interpreting ratios.
+
+### Fetch-pack trial status
+
+BF2 measured 59.03 durable synthetic fills/s for 256 bodies, p50 16.83 ms, p95 19.79 ms and a separate 3,687.41 verified reads/s on local macOS. BF6 reconstructed both public trees and recovered each after removing one leaf using one missing-node request. This is offline evidence only. No controlled xrpld sender was available for CPU, read amplification, egress, refusal or latency measurements. Keep public use disabled. The experimental worker allows one pack per minute globally and one per five minutes per IP, reserves a full 8 MiB reply, and permits at most one paced supplement for the first missing ledger. Repeat on controlled peers at matched offered load before drawing throughput conclusions.

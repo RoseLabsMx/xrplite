@@ -48,8 +48,33 @@ use xrplite::LedgerHash;
 pub(crate) struct Pack {
     pub bodies: Vec<Ledger>,
     pub state_bytes: u64,
+    pub mixed: bool,
 }
-pub(crate) fn bodies(raw: &[u8], child: &Hash, n: u32, mut expected: LedgerHash) -> Result<Pack> {
+#[cfg(test)]
+fn bodies(raw: &[u8], child: &Hash, n: u32, expected: LedgerHash) -> Result<Pack> {
+    recover(raw, child, n, expected, |_| Err("missing branch".into()))
+}
+pub(crate) fn complete(
+    raw: &[u8],
+    child: &Hash,
+    n: u32,
+    expected: LedgerHash,
+    session: &mut Session,
+    allow: impl FnOnce() -> bool,
+) -> Result<Pack> {
+    recover(raw, child, n, expected, |ids| {
+        require(allow(), "history preempted")?;
+        Ok(request(session, 1, n, Some(*expected.as_bytes()), ids)?.1)
+    })
+}
+fn recover(
+    raw: &[u8],
+    child: &Hash,
+    n: u32,
+    mut expected: LedgerHash,
+    fetch: impl FnOnce(&[Id]) -> Result<Vec<Vec<u8>>>,
+) -> Result<Pack> {
+    let mut supplement = Some(fetch);
     let mut groups = BTreeMap::<u32, (Option<RawLedgerHeader>, Nodes)>::new();
     let mut state_bytes = 0;
     for Object { seq, hash, data } in decode(raw, child, n)? {
@@ -95,7 +120,10 @@ pub(crate) fn bodies(raw: &[u8], child: &Hash, n: u32, mut expected: LedgerHash)
         let h = header.ok_or("no pack header")?;
         h.check_hash(expected)?;
         expected = h.parent_hash();
-        let body = rows_cached(h, None, nodes, |_| Err("incomplete pack".into()));
+        let body = rows_cached(h, None, nodes, |ids| {
+            require(seq == n, "incomplete suffix")?;
+            supplement.take().ok_or("pack supplement limit")?(ids)
+        });
         match body {
             Ok(body) => bodies.push(body),
             Err(_) if !bodies.is_empty() => break,
@@ -104,6 +132,7 @@ pub(crate) fn bodies(raw: &[u8], child: &Hash, n: u32, mut expected: LedgerHash)
     }
     require(!bodies.is_empty(), "empty pack")?;
     Ok(Pack {
+        mixed: supplement.is_none(),
         bodies,
         state_bytes,
     })
@@ -171,6 +200,7 @@ mod tests {
             let n = h.sequence();
             let mut r = query(&CHILD);
             r[3] = 0;
+            let mut first = None;
             let mut pairs = vec![];
             let mut rows = vec![];
             for line in lines {
@@ -185,13 +215,27 @@ mod tests {
                 put_vl(&mut data, &tx);
                 put_vl(&mut data, &meta);
                 data.extend(id);
-                pairs.push((id, object(&mut r, n, &data)));
+                let hash = object(&mut r, n, &data);
+                if first.is_none() {
+                    first = Some((r.len(), data));
+                }
+                pairs.push((id, hash));
                 rows.push((tx, meta));
             }
             object(&mut r, n, &[&b"LWR\0"[..], &header].concat());
             assert!(bodies(&r, &CHILD, n, h.hash()).is_err());
             assert_eq!(&tree(&mut r, n, 0, &pairs), h.transaction_root().as_bytes());
             object(&mut r, n, b"MLN\0ignored");
+            let (end, leaf) = first.unwrap();
+            let mut partial = r.clone();
+            partial.drain(query(&CHILD).len()..end);
+            let mixed = recover(&partial, &CHILD, n, h.hash(), |ids| {
+                assert_eq!(ids.len(), 1);
+                Ok(vec![[&leaf[4..], &[4]].concat()])
+            })
+            .unwrap();
+            assert!(mixed.mixed);
+            assert_eq!(mixed.bodies[0].rows.len(), count);
             let mut result = bodies(&r, &CHILD, n, h.hash()).unwrap();
             assert_eq!(result.state_bytes, 11);
             assert_eq!(result.bodies[0].rows.len(), count);

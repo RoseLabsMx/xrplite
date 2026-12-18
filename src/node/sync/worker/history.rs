@@ -453,6 +453,7 @@ fn pack_on(
     session: &mut wire::Session,
     p: Plan,
     stats: &telemetry::acquisition::Acquisition,
+    eligible: impl FnOnce() -> bool,
 ) -> Result<acquire::pack::Pack> {
     session.work = Some(Work::History);
     session.send(42, &acquire::pack::query(p.child.as_bytes()))?;
@@ -462,7 +463,14 @@ fn pack_on(
         let (t, raw) = session.next_before(until)?;
         if t == 42 {
             stats.pack_bytes.fetch_add(raw.len() as u64, Relaxed);
-            let result = acquire::pack::bodies(&raw, p.child.as_bytes(), p.n, p.hash);
+            let result =
+                acquire::pack::complete(&raw, p.child.as_bytes(), p.n, p.hash, session, || {
+                    if !eligible() {
+                        return false;
+                    }
+                    stats.supplements.fetch_add(1, Relaxed);
+                    true
+                });
             if result.is_err() {
                 stats.discarded_bytes.fetch_add(raw.len() as u64, Relaxed);
             }
@@ -583,7 +591,7 @@ pub(super) fn backfill(
                     continue;
                 }
                 let session = r.session.as_mut().ok_or("lost warm route")?;
-                let result = counts.attempt(|| pack_on(session, target, stats));
+                let result = counts.attempt(|| pack_on(session, target, stats,|| !stop.load(Ordering::Acquire) && matches!(plan(s,&live,&mut false),Ok(Some(p)) if p.child==target.child && p.work==work)));
                 session.request_result(result.is_ok());
                 counts.finish(started.elapsed(), result.is_err());
                 match result {
@@ -592,10 +600,15 @@ pub(super) fn backfill(
                         let mut child = target.child;
                         for l in pack.bodies {
                             let hash = l.header.hash();
+                            let seq = l.header.sequence();
                             staged.push(
                                 child,
                                 l,
-                                &stats.pack_commits,
+                                if pack.mixed && seq == target.n {
+                                    &stats.mixed_commits
+                                } else {
+                                    &stats.pack_commits
+                                },
                                 Instant::now(),
                                 &stats.staged_peak,
                             )?;
