@@ -46,7 +46,19 @@ pub struct Fields<'a> {
 }
 impl<'a> Fields<'a> {
     // Digits in schema identify scalar and byte fields respectively.
-    pub fn parse(mut raw: &'a [u8], nums: &[usize], data: &[usize], repeat: usize) -> Result<Self> {
+    pub fn parse(raw: &'a [u8], nums: &[usize], data: &[usize], repeat: usize) -> Result<Self> {
+        Self::limited(raw, nums, data, repeat, 4096)
+    }
+    pub fn pack(raw: &'a [u8]) -> Result<Self> {
+        Self::limited(raw, &[1, 2], &[4], 6, 17408)
+    }
+    fn limited(
+        mut raw: &'a [u8],
+        nums: &[usize],
+        data: &[usize],
+        repeat: usize,
+        limit: usize,
+    ) -> Result<Self> {
         let mut f = Self::default();
         while !raw.is_empty() {
             let k = take(&mut raw)?;
@@ -62,7 +74,7 @@ impl<'a> Fields<'a> {
                     let (v, rest) = raw.split_at_checked(len).ok_or("short field")?;
                     raw = rest;
                     if i == repeat {
-                        require(f.many.len() < 4096, "repetition limit")?;
+                        require(f.many.len() < limit, "repetition limit")?;
                         f.many.push(v)
                     } else {
                         require(f.data[i].replace(v).is_none(), "repeated bytes")?

@@ -26,3 +26,16 @@ Each live connection learns separate response windows for headers, transaction n
 When no dedicated history route advertises the next optional target, one scheduled primary fetch may run on an existing observer session advertising that range. A 175 ms unclaimed offer expires before normal selection resumes. A claim replaces the entire batch, with no concurrent retry, and the history worker alone rechecks eligibility and commits. After two unsuccessful batches, at most once per minute, a lane can add a previously unused public IP corroborated by two different advertising subnets. Discovery draws from the existing 512-address advertisement limit and reserves IPs across all roles. No extra session slots or request credits are granted. Operators can supply additional public seeds in `[ips]` if nobody retains the target. Discovery cannot guarantee historical availability.
 
 Accelerated history has a separate in-memory window for up to three linked candidates and 32 MiB of retained bodies. Each expires after ten seconds. The history worker rechecks the exact child and replans after each durable fill. A mode change or stale child invalidates pending candidates. Ordinary batches keep their existing pacing.
+
+### Fetch-pack references
+
+The wire subset follows [xrpld 3.5.0](https://github.com/XRPLF/xrpld/tree/fc46e966d221aea0b78d9d3088c5c0be4151b79f) under [ISC](xrpld-LICENSE.md). The query vector uses protoc with the upstream schema, type otFETCH_PACK, query true and ASCII child 0123456789abcdef repeated twice. No generated sources are linked. Verify the following SHA-256 pins from the reference root.
+
+~~~
+8850f69859d02cebac9037abcb287aeefae93ef3d50a8934d6db55d41ec1bbf8  include/xrpl/proto/xrpl.proto
+d43eecad05fc5a8af1eb2cc4dcb443c458d8249f06addb8661a343348ee8c8a3  include/xrpl/protocol/HashPrefix.h
+e5534e0efa2e70744bb04e9c66a9b944d920e417ec6d5b3fd4169e6605bcba03  include/xrpl/shamap/SHAMapTxPlusMetaLeafNode.h
+4a6cf403b62c181d84e32a2245ce98f62865b11c8bedab555d5db112f089ea3e  src/libxrpl/shamap/SHAMapInnerNode.cpp
+5126da33b706dc7d2fe1e54cb88013e610edf3d5e484f99bb8a91bfbc605c58f  src/xrpld/app/ledger/detail/LedgerMaster.cpp
+3ed406cb1f104b65b171535830fc14fd2e90d34797ff57cfac08b81ab4e0487a  src/xrpld/overlay/detail/PeerImp.cpp
+~~~
