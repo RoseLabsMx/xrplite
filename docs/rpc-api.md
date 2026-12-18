@@ -16,6 +16,8 @@ There are no fee, submission, signing, admin, SQL or attestation methods. Client
 
 The `version` method reports the supported range using semantic strings in v1 and numeric bounds in v2. `ledger_header` accepts the ledger selectors and returns both `ledger_data` and the decoded `ledger`. Inside decoded headers `ledger_index` is a string in v1 and a number in v2. Nonzero close times include ISO and human-readable forms. The top-level index is numeric. V2 JSON transaction subscriptions use `tx_json`, `meta` and a separate hash. Known xrpld errors include `error_code` and `error_message` in addition to the error token.
 
+For a fresh validated tip, `age` uses local network-epoch time minus the median eligible signing time at the guarded decision, clamped at zero. An unavailable matching decision falls back to header close time. Header-based freshness, internal lag and retention are unchanged. Clock offsets and observed signers can differ between nodes. See [reference inputs](m27.md).
+
 ## Connect
 
 - **HTTP** uses one HTTP/1.1 POST to `http://127.0.0.1:5005/` per connection. Send Content-Length. No chunked uploads, compression, Expect, Upgrade or Origin. The body accepts `method`, optional `id`, and `params` omitted, null, empty or a one-element array of options. No batching.

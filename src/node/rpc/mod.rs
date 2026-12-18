@@ -487,7 +487,12 @@ fn dispatch(
             if info["server_state"] == "syncing" && fresh(st, n, age).is_ok() {
                 let h = st.header(n)?;
                 info["server_state"] = "tracking".into();
-                info["validated_ledger"] = json!({"seq":n,"hash":h.hash().to_string(),"age":now()?.saturating_sub(h.close_time())});
+                let base = st
+                    .signing_time
+                    .filter(|(seq, _)| *seq == n)
+                    .map_or(h.close_time(), |(_, time)| time);
+                info["validated_ledger"] =
+                    json!({"seq":n,"hash":h.hash().to_string(),"age":now()?.saturating_sub(base)});
             } else if info["server_state"] == "disconnected" {
                 info["server_state"] = "syncing".into()
             }

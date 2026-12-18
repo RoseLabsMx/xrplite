@@ -403,6 +403,27 @@ impl Collector {
         at: u32,
         disabled: Option<&std::collections::BTreeSet<PublicKey>>,
     ) -> Option<(usize, usize)> {
+        self.tally_with(seq, hash, at, disabled, |_| {})
+    }
+    pub fn signing_median(
+        &self,
+        seq: u32,
+        hash: LedgerHash,
+        at: u32,
+        disabled: &std::collections::BTreeSet<PublicKey>,
+    ) -> Option<u32> {
+        let mut times = Vec::new();
+        self.tally_with(seq, hash, at, Some(disabled), |t| times.push(t))?;
+        median(&mut times)
+    }
+    fn tally_with(
+        &self,
+        seq: u32,
+        hash: LedgerHash,
+        at: u32,
+        disabled: Option<&std::collections::BTreeSet<PublicKey>>,
+        mut observe: impl FnMut(u32),
+    ) -> Option<(usize, usize)> {
         if self.blocked || !self.refreshed {
             return None;
         }
@@ -430,9 +451,22 @@ impl Collector {
                         m == *master && *since <= v.signing_time().min(*seen)
                     })
             })
+            .inspect(|(_, (v, _))| observe(v.signing_time()))
             .count();
         (n >= required).then_some((n, required))
     }
+}
+fn median(times: &mut [u32]) -> Option<u32> {
+    let last = times.len().checked_sub(1)?;
+    times.sort_unstable();
+    let lo = times[last / 2];
+    Some(lo + (times[times.len() / 2] - lo) / 2)
+}
+#[test]
+fn age_median() {
+    assert_eq!(median(&mut []), None);
+    assert_eq!(median(&mut [14, 8, 3]), Some(8));
+    assert_eq!(median(&mut [u32::MAX, u32::MAX - 3]), Some(u32::MAX - 2));
 }
 #[test]
 fn slow_acquisition_and_real_clock_faults() {
@@ -526,6 +560,11 @@ fn live_support_expires_and_deduplicates() {
     assert!(c.successor(41, 993, None).is_some());
     let disabled = c.rounds[&42].by_master.keys().copied().collect();
     assert!(c.successor(41, 993, Some(&disabled)).is_none());
+    assert_eq!(c.signing_median(42, hash, 993, &disabled), None);
+    assert_eq!(
+        c.signing_median(42, hash, 993, &Default::default()),
+        Some(vote().signing_time())
+    );
     assert!(c.select(0, 2, 993).is_none());
     assert_eq!(c.select(41, 1, 993), Some(vec![(42, hash)]));
     c.refreshed = false;

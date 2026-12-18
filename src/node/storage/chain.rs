@@ -68,6 +68,7 @@ pub struct Chain {
     entries: BTreeMap<u32, Entry>,
     ends: BTreeMap<u32, u64>,
     pub through: u32,
+    pub signing_time: Option<(u32, u32)>,
     parent_rules: Option<xrplite::protocol::Rules>,
     pub pending: Option<u32>,
     pub ready: bool,
@@ -120,6 +121,7 @@ impl Chain {
             entries: Default::default(),
             ends: Default::default(),
             through: 0,
+            signing_time: None,
             parent_rules: None,
             pending: None,
             ready: false,
@@ -361,6 +363,7 @@ impl Chain {
         )?;
         let mut batch = Vec::new();
         let mut latest = None;
+        let mut signing_time = None;
         for _ in 0..count {
             let e = self.read_entry(&mut data)?;
             let parent = Header::try_from(part(&mut data, 118)?)?;
@@ -396,10 +399,10 @@ impl Chain {
             } else {
                 anchor::linked(self.header(self.through)?, &e.h)?;
             }
-            require(
-                c.enabled(n, e.h.hash(), at, &disabled).is_some(),
-                "insufficient votes",
-            )?;
+            let median = c
+                .signing_median(n, e.h.hash(), at, &disabled)
+                .ok_or("insufficient votes")?;
+            signing_time = Some((n, median));
             if count > 1 {
                 require(
                     c.enabled(n, e.h.hash(), at, &Default::default()).is_some(),
@@ -415,6 +418,7 @@ impl Chain {
             self.insert(e)?;
         }
         self.parent_rules = latest;
+        self.signing_time = signing_time;
         if self.through != 0 && start > self.through + 1 {
             self.pending = Some(start);
         } else {
