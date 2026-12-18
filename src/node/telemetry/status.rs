@@ -129,9 +129,9 @@ fn sample(
         ),
     ])
 }
-pub fn watch(s: worker::Shared, stop: Arc<AtomicBool>, log: Log, seconds: u64) {
+pub fn watch(s: worker::Shared, stop: Arc<AtomicBool>, log: Log, seconds: u64, provider: bool) {
     let Some(traffic) = worker::lock(&s).ok().and_then(|state| {
-        if log.level < Info && !state.metrics {
+        if log.level < Info && !state.metrics && !provider {
             return None;
         }
         Some(state.authority.as_ref()?.lock().ok()?.traffic.clone())
@@ -158,6 +158,34 @@ pub fn watch(s: worker::Shared, stop: Arc<AtomicBool>, log: Log, seconds: u64) {
             let mut out = String::new();
             eta = window.update(point, &mut out);
             usage = sampler.sample();
+            if provider {
+                let pressure = usage.pressure().or_else(|| {
+                    if traffic.latency.recent_stall(Instant::now()) {
+                        return Some("recent live publication delay");
+                    }
+                    let state = worker::lock(&s).ok()?;
+                    let chain = state.native.as_ref()?;
+                    let tip = chain.header(chain.through).ok()?;
+                    (now().ok()?.saturating_sub(tip.close_time()) > state.max_age.min(12))
+                        .then_some("stale live tip")
+                });
+                let prior = traffic.acquisition.paused();
+                if prior != pressure
+                    && let Ok(mut reason) = traffic.acquisition.history_pause.lock()
+                {
+                    *reason = pressure;
+                    drop(reason);
+                    if let Some(reason) = pressure {
+                        log.event(Info,"XRPLA",format_args!("Optional history paused for {reason}. Live work, joins and repairs remain available"));
+                    } else {
+                        log.event(
+                            Info,
+                            "XRPLA",
+                            format_args!("Optional history can resume after pressure cleared"),
+                        );
+                    }
+                }
+            }
             usage.render(&mut out);
             if let Ok(mut periodic) = traffic.periodic.lock() {
                 *periodic = out;

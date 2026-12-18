@@ -119,6 +119,9 @@ fn plan(s: &Shared, live: &live::Shared, priority: &mut bool) -> Result<Option<P
         return Ok(None);
     };
     let join = st.pending.is_some();
+    if !join && c.traffic.acquisition.paused().is_some() {
+        return Ok(None);
+    }
     if !history_allowed(join, c.waiting(st.through, at), optional) {
         *priority = optional;
         return Ok(None);
@@ -416,6 +419,7 @@ fn admit(
     let at = now()?;
     let join = st.pending.is_some();
     if st.failed
+        || (!join && c.traffic.acquisition.paused().is_some())
         || !c.tick(at)?
         || !st.can_fill()
         || join != (work == Work::Join)
@@ -551,6 +555,9 @@ pub(super) fn backfill(
     let mut heavy = Heavy::default();
     while !stop.load(Ordering::Acquire) {
         if let Some(p) = provider.as_mut() {
+            if let Some(reason) = stats.paused() {
+                p.pause(reason);
+            }
             p.report(stats);
         }
         let mut priority = false;
@@ -640,6 +647,13 @@ pub(super) fn backfill(
                         )
                         .is_err()
                     {
+                        routes[0].log.event(
+                            Warn,
+                            "XRPLA",
+                            format_args!(
+                                "Staging rejected ledger {n}. Provider disabled until restart"
+                            ),
+                        );
                         provider.quarantine();
                         stats.source_failures.fetch_add(1, Relaxed);
                     }

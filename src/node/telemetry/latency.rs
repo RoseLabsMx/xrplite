@@ -18,6 +18,18 @@ pub struct Publication {
 #[derive(Default)]
 pub struct Latency(Mutex<VecDeque<Publication>>);
 impl Latency {
+    pub fn recent_stall(&self, now: Instant) -> bool {
+        self.0.lock().is_ok_and(|rows| {
+            rows.iter()
+                .rev()
+                .take_while(|r| now.saturating_duration_since(r.released) < Duration::from_secs(10))
+                .any(|r| {
+                    r.support.is_some_and(|t| {
+                        r.released.saturating_duration_since(t) > Duration::from_secs(2)
+                    })
+                })
+        })
+    }
     pub fn record(&self, sample: Publication) {
         if let Ok(mut rows) = self.0.lock() {
             if rows.len() == LIMIT {
@@ -134,4 +146,22 @@ fn bounded_direct_window() {
     assert!(rendered.contains("xrplite_direct_support_samples 255\n"));
     assert!(rendered.contains("xrplite_direct_header_ms_p95 244\n"));
     assert!(rendered.contains("xrplite_direct_support_to_unlock_ms_p99 264\n"));
+}
+
+#[test]
+fn live_pressure_expires_without_another_publication() {
+    let t = Instant::now();
+    let latency = Latency::default();
+    latency.record(Publication {
+        seq: 1,
+        support: Some(t),
+        selection: t,
+        network: [Duration::ZERO; 4],
+        locks: Duration::ZERO,
+        commit: Duration::ZERO,
+        prune: Duration::ZERO,
+        released: t + Duration::from_secs(3),
+    });
+    assert!(latency.recent_stall(t + Duration::from_secs(4)));
+    assert!(!latency.recent_stall(t + Duration::from_secs(13)));
 }

@@ -552,7 +552,8 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
         let flag = stop.clone();
         let reporter = state.clone();
         let closing = stop.clone();
-        scope.spawn(move || status::watch(reporter, closing, log, cfg.report_seconds));
+        let provider = cfg.xrpla.is_some();
+        scope.spawn(move || status::watch(reporter, closing, log, cfg.report_seconds, provider));
         let authority = live.clone();
         let monitor = scope.spawn(move || {
             let r = sites.watch(&flag, log, cache, authority);

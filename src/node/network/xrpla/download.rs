@@ -363,6 +363,16 @@ impl Request {
     }
 }
 impl Provider {
+    pub(crate) fn pause(&mut self, reason: &str) {
+        self.budget.serial();
+        if reason == "memory pressure" {
+            for job in &mut self.pending.0 {
+                job.discard = true;
+            }
+            self.download.partial = None;
+            self.download.rows = Vec::new();
+        }
+    }
     fn dispatch(&mut self, req: Request, n: u32, stats: &Acquisition) -> Result<()> {
         require(
             self.pending.0.len() < self.budget.width(),

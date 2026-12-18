@@ -142,6 +142,9 @@ impl Counts {
 
 #[derive(Default)]
 pub struct Acquisition {
+    // Scheduling hint for optional history only. Never supplies trust or
+    // delays mandatory joins and repairs.
+    pub history_pause: std::sync::Mutex<Option<&'static str>>,
     pub staged_peak: AtomicU64,
     pub peer_starts: AtomicU64,
     pub peer_bytes: AtomicU64,
@@ -177,6 +180,12 @@ pub struct Acquisition {
     over_60s: AtomicU64,
 }
 impl Acquisition {
+    pub fn paused(&self) -> Option<&'static str> {
+        self.history_pause
+            .lock()
+            .map(|v| *v)
+            .unwrap_or(Some("resource sample unavailable"))
+    }
     // Count complete failure episodes even when they fall between scrapes.
     pub fn history_progress(&self, committed: bool, at: Instant) {
         let Ok(mut stalled) = self.stalled.lock() else {

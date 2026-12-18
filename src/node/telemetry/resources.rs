@@ -17,6 +17,27 @@ pub struct Usage {
     cpu_limit: Option<u64>,
 }
 impl Usage {
+    // Exclude reclaimable file pages. A large on-disk history can otherwise
+    // make the container look full even when its working set is small.
+    pub(super) fn pressure(&self) -> Option<&'static str> {
+        let limit = self.memory_limit.unwrap_or(6 << 30).min(6 << 30);
+        let used = self.rss.unwrap_or(0).max(
+            self.current
+                .unwrap_or(0)
+                .saturating_sub(self.inactive_file.unwrap_or(0)),
+        );
+        if used > 0 && (used >= limit * 4 / 5 || limit.saturating_sub(used) < 768 << 20) {
+            return Some("memory pressure");
+        }
+        let cores = self.cpu_limit.unwrap_or(2000).min(2000);
+        if self
+            .cpu_millicores
+            .is_some_and(|cpu| cpu >= cores.max(1) * 85 / 100 && cpu > 0)
+        {
+            return Some("CPU pressure");
+        }
+        None
+    }
     pub fn render(&self, out: &mut String) {
         for (name, value) in [
             ("process_resident_bytes", self.rss),
@@ -281,4 +302,22 @@ mod linux {
             (None, None, None, None, None)
         );
     }
+}
+
+#[test]
+fn provider_pressure_keeps_workspace_headroom() {
+    let mut usage = Usage::default();
+    assert_eq!(usage.pressure(), None);
+    usage.memory_limit = Some(5 << 30);
+    usage.current = Some(5 << 30);
+    usage.inactive_file = Some(4 << 30);
+    assert_eq!(usage.pressure(), None);
+    usage.rss = Some(4 << 30);
+    assert_eq!(usage.pressure(), Some("memory pressure"));
+    usage.rss = None;
+    usage.cpu_limit = Some(1000);
+    usage.cpu_millicores = Some(900);
+    assert_eq!(usage.pressure(), Some("CPU pressure"));
+    usage.cpu_millicores = Some(100);
+    assert_eq!(usage.pressure(), None);
 }
