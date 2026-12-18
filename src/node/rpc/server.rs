@@ -585,6 +585,7 @@ fn bounded_acquisition_scrape() {
     let (st, c) = chain::rpc_fixture(&dir);
     let at = Instant::now();
     c.traffic.latency.record(telemetry::latency::Publication {
+        seq: 1,
         support: Some(at),
         selection: at,
         network: [Duration::ZERO; 4],
