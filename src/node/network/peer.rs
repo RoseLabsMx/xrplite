@@ -390,6 +390,14 @@ impl Book {
         self.select_except(seeds, 0, at, Some(seq), None)
             .map_or(3, |i| self.rank(&seeds[i], Some(seq), at))
     }
+    pub fn recently_serves(&self, addr: SocketAddr, n: u32) -> bool {
+        self.ranges.get(&addr).is_some_and(|&(lo, hi, t)| {
+            t.elapsed() < Duration::from_secs(5) && (lo..=hi).contains(&n)
+        }) && self
+            .quality
+            .get(&addr)
+            .is_some_and(|q| q.failures == 0 && q.retry <= Instant::now())
+    }
     pub fn providers(&self, seq: u32) -> usize {
         let now = Instant::now();
         self.ranges

@@ -328,6 +328,8 @@ pub fn transport<T>(r: Result<T>) -> Result<T> {
 #[derive(Default)]
 pub struct Traffic {
     signatures: Signatures,
+    pub early_attempts: AtomicU64,
+    pub early_reused: AtomicU64,
     pub vote_frames: AtomicU64,
     pub vote_hits: AtomicU64,
     pub verify_ns: AtomicU64,

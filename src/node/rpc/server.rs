@@ -77,6 +77,21 @@ fn metrics(state: &Shared) -> Result<String> {
     if let Some(live) = &s.authority {
         let c = live.lock().map_err(|_| "live evidence lock")?;
         traffic = Some(c.traffic.clone());
+        writeln!(
+            out,
+            "xrplite_early_header_enabled {}",
+            u8::from(c.early_header)
+        )?;
+        writeln!(
+            out,
+            "xrplite_early_header_attempts_total {}",
+            c.traffic.early_attempts.load(Ordering::Relaxed)
+        )?;
+        writeln!(
+            out,
+            "xrplite_early_header_reused_total {}",
+            c.traffic.early_reused.load(Ordering::Relaxed)
+        )?;
         use std::sync::atomic::Ordering::Relaxed;
         writeln!(
             out,

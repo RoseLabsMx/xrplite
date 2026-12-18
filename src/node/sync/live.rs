@@ -15,6 +15,7 @@ struct Round {
     announced: Option<(LedgerHash, Instant)>,
 }
 pub struct Collector {
+    pub early_header: bool,
     pub history: History,
     rounds: BTreeMap<u32, Round>,
     writer: Option<std::sync::mpsc::SyncSender<()>>,
@@ -42,6 +43,7 @@ impl Collector {
         Self {
             history,
             rounds: BTreeMap::new(),
+            early_header: false,
             writer: None,
             peers: Default::default(),
             traffic: Default::default(),
@@ -374,6 +376,14 @@ impl Collector {
         }
         None
     }
+    // Scheduling only. Final selection always goes through successor().
+    pub fn early_target(&self, after: u32, at: u32) -> Option<(u32, LedgerHash)> {
+        let n = after.checked_add(1)?;
+        if !self.early_header || self.conflicts.contains_key(&n) {
+            return None;
+        }
+        self.successor(after, at, None)?.pop()
+    }
     pub fn successor(
         &self,
         after: u32,
@@ -564,6 +574,13 @@ fn live_support_expires_and_deduplicates() {
     assert_eq!(c.waiting(41, 993), 0);
     c.refreshed = true;
     assert!(c.successor(41, 993, None).is_some());
+    assert!(c.early_target(41, 993).is_none());
+    c.early_header = true;
+    assert_eq!(c.early_target(41, 993), Some((42, hash)));
+    assert!(c.early_target(41, 1200).is_none());
+    c.conflicts.insert(42, Default::default());
+    assert!(c.early_target(41, 993).is_none());
+    c.conflicts.remove(&42);
     let disabled = c.rounds[&42].by_master.keys().copied().collect();
     assert!(c.successor(41, 993, Some(&disabled)).is_none());
     assert_eq!(c.signing_median(42, hash, 993, &disabled), None);

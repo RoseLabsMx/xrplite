@@ -125,8 +125,8 @@ fn parent_for(
 }
 pub fn fetch(
     session: &mut wire::Session,
-    n: u32,
-    hash: LedgerHash,
+    (n, hash): (u32, LedgerHash),
+    prepared: Option<acquire::Base>,
     first: bool,
     local: Option<&[u8; 118]>,
     attempt: &mut Attempt,
@@ -135,7 +135,11 @@ pub fn fetch(
     attempt.seq = n;
     attempt.enter(Phase::Header);
     require(n > HEIGHT + 1, "stale anchor")?;
-    let mut data = acquire::base(session, n)?;
+    let mut data = match prepared {
+        Some(data) => data,
+        None => acquire::base(session, n)?,
+    };
+    require(data.header.sequence() == n, "wrong candidate")?;
     let h = &data.header;
     h.check_hash(hash)?;
     let parent = parent_for(h, local, || acquire::header(session, n - 1))?;

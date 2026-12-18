@@ -12,6 +12,7 @@ use std::{
 use worker::{Routes, State};
 struct Settings {
     metrics: bool,
+    early_header: bool,
     optional_history: bool,
     report_seconds: u64,
     account_proofs: bool,
@@ -150,6 +151,9 @@ fn parse(
         .remove("prometheus")
         .unwrap_or_else(|| "false".into())
         .parse::<bool>()?;
+    let early_header = node
+        .remove("early_header")
+        .map_or(Ok(false), |v| v.parse::<bool>())?;
     let optional_history = node
         .remove("optional_history")
         .map_or(Ok(true), |v| v.parse::<bool>())?;
@@ -212,6 +216,7 @@ fn parse(
     Ok(Settings {
         report_seconds,
         metrics,
+        early_header,
         optional_history,
         account_proofs,
         publishers,
@@ -363,12 +368,30 @@ fn default_rpc_listeners() {
         std::fs::write(&file, config).unwrap();
         let (cfg, _) = load(&file).unwrap();
         assert!(cfg.optional_history);
+        assert!(!cfg.early_header);
         assert_eq!(
             cfg.listeners,
             [
                 ("0.0.0.0:5005".parse().unwrap(), false, None),
                 ("0.0.0.0:6006".parse().unwrap(), true, None),
             ]
+        );
+    }
+}
+#[test]
+fn early_header_switch() {
+    let dir = crate::support::Paths::new();
+    let file = dir.0.with_file_name("node.cfg");
+    let sample = include_str!("../../deploy/local.cfg");
+    for value in ["true", "false", "bad"] {
+        std::fs::write(
+            &file,
+            sample.replace("early_header=false", &format!("early_header={value}")),
+        )
+        .unwrap();
+        assert_eq!(
+            load(&file).ok().map(|(s, _)| s.early_header),
+            value.parse().ok()
         );
     }
 }
@@ -410,7 +433,8 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
         println!("Verified observations packed from {old} to {new} bytes");
         return Ok(());
     }
-    let (chain, c) = chain::Chain::open(p.clone(), log)?;
+    let (chain, mut c) = chain::Chain::open(p.clone(), log)?;
+    c.early_header = cfg.early_header;
     let live = Arc::new(Mutex::new(c));
     let key = peer::identity(Some(&p.root.join("identity")))?;
     let sites = cfg.publishers;

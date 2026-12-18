@@ -121,6 +121,47 @@ fn reply(
 pub fn header(session: &mut Session, seq: u32) -> Result<RawLedgerHeader> {
     Ok(base(session, seq)?.header)
 }
+#[derive(Default)]
+pub struct Staging {
+    pub attempted: Option<u32>,
+    pub ready: Option<(Instant, Base)>,
+}
+impl Staging {
+    pub fn retain(&mut self, key: Option<(u32, xrplite::LedgerHash)>, now: Instant) {
+        if let Some((start, b)) = &self.ready
+            && (now.saturating_duration_since(*start) >= Duration::from_secs(4)
+                || key != Some((b.header.sequence(), b.header.hash())))
+        {
+            self.ready = None;
+        }
+    }
+    pub fn take(&mut self, key: (u32, xrplite::LedgerHash)) -> Option<Base> {
+        self.retain(Some(key), Instant::now());
+        self.ready.take().map(|(_, b)| b)
+    }
+}
+#[test]
+fn staging_is_exact_and_expires() {
+    let mut s = Staging::default();
+    let make = || Base {
+        header: RawLedgerHeader::try_from(
+            &include_bytes!("../../../tests/fixtures/109037289.bin")[..],
+        )
+        .unwrap(),
+        state: None,
+        tx: None,
+    };
+    let key = (109037289, make().header.hash());
+    let now = Instant::now();
+    s.ready = Some((now, make()));
+    assert!(s.take((key.0 + 1, key.1)).is_none());
+    s.ready = Some((now, make()));
+    s.retain(Some(key), now + Duration::from_secs(4));
+    assert!(s.take(key).is_none());
+    s.ready = Some((now, make()));
+    assert!(s.take(key).is_some());
+    assert!(s.take(key).is_none());
+}
 pub struct Base {
     pub header: RawLedgerHeader,
     pub state: Option<Vec<u8>>,

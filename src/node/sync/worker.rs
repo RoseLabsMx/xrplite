@@ -348,6 +348,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
     let collect = || live.lock().map_err(|_| "collector");
     let traffic = collect()?.traffic.clone();
     let wake = collect()?.subscribe_writer();
+    let mut staging = acquire::Staging::default();
     let mut skip_peer = None;
     let mut parent_cache = None;
     let mut proofs = acquire::ProofCache::default();
@@ -356,6 +357,8 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
     let mut last_scrub = Instant::now();
     let mut failures = 0u32;
     while !stop.load(Ordering::Relaxed) {
+        let mut early = None;
+        let mut eligible = None;
         let ready = inline.ready(Instant::now(), traffic.acquisition.get(Work::History));
         let (batch, history, repair, first, probe, parent, waiting, join, priority) = {
             let mut state = lock(s)?;
@@ -373,6 +376,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 last_scrub = Instant::now();
             }
             if !c.tick(at)? || st.pressure == chain::Pressure::BodiesPaused {
+                staging.ready = None;
                 proofs = acquire::ProofCache::default();
                 parent_cache = None;
                 let isolated = c.peers.diversity() < 2;
@@ -400,6 +404,23 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                         .filter(|(h, _)| *h == parent.hash())
                         .map(|(_, d)| d);
                     batch = c.successor(st.through, at, Some(known.unwrap_or(&empty)));
+                    if known.is_some_and(|set| set.is_empty())
+                        && at.abs_diff(parent.close_time()) <= 10
+                    {
+                        eligible = c.early_target(st.through, at);
+                        if let Some((n, hash)) = eligible
+                            && batch.is_none()
+                            && failures == 0
+                            && skip_peer.is_none()
+                            && staging.attempted != Some(n)
+                            && let Some(session) =
+                                r.session.as_ref().filter(|s| s.work == Some(Work::Live))
+                            && let Ok(addr) = session.stream.get_ref().0.peer_addr()
+                            && c.peers.recently_serves(addr, n)
+                        {
+                            early = Some((n, hash, addr, parent.hash()));
+                        }
+                    }
                     if batch.is_none()
                         && known.is_none()
                         && c.successor(st.through, at, None).is_some()
@@ -450,7 +471,34 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 batch, history, repair, first, probe, parent, waiting, join, priority,
             )
         };
+        staging.retain(eligible, Instant::now());
+        // At most one base request per successor, only on the already warm
+        // writer. Never reconnect, retry or start an alternate for speculation.
+        if batch.is_none()
+            && !first
+            && repair.is_none()
+            && !join
+            && probe.is_none()
+            && let Some((n, hash, addr, parent)) = early
+            && let Some(session) = r.session.as_mut()
+        {
+            staging.attempted = Some(n);
+            let start = Instant::now();
+            traffic.early_attempts.fetch_add(1, Ordering::Relaxed);
+            session.begin_live();
+            match acquire::base(session, n) {
+                Ok(b) if b.header.hash() == hash && b.header.parent_hash() == parent => {
+                    staging.ready = Some((start, b))
+                }
+                _ => {
+                    r.session = None;
+                    collect()?.peers.outcome(addr, false, start.elapsed());
+                }
+            }
+            continue;
+        }
         if join || repair.is_some() || first {
+            staging.ready = None;
             proofs = acquire::ProofCache::default();
             parent_cache = None;
         }
@@ -482,10 +530,14 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                         .into_iter()
                         .enumerate()
                         .map(|(i, (n, h))| {
+                            let prepared = staging.take((n, h));
+                            if prepared.is_some() {
+                                traffic.early_reused.fetch_add(1, Ordering::Relaxed);
+                            }
                             anchor::fetch(
                                 session,
-                                n,
-                                h,
+                                (n, h),
+                                prepared,
                                 first && i == 0,
                                 parent.as_ref(),
                                 &mut timing,
