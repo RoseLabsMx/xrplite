@@ -1,4 +1,5 @@
 //! Outbound only. TLS binds a node identity, never an authority.
+mod observer;
 use crate::*;
 use base64::prelude::*;
 use openssl::ssl::{SslConnector, SslMethod, SslOptions, SslStream, SslVerifyMode, SslVersion};
@@ -361,6 +362,7 @@ pub enum Role {
 struct Quality {
     live_timeout_until: Option<Instant>,
     busy_until: Instant,
+    observer_busy: u8,
     retry: Instant,
     failures: u32,
     millis: u64,
@@ -374,6 +376,7 @@ pub struct Book {
     by_role: [u64; 6],
     live_timeouts: u64,
     busy_responses: u64,
+    observer: observer::Pace,
     seen: BTreeMap<SocketAddr, Instant>,
     sources: BTreeMap<SocketAddr, std::collections::BTreeSet<u32>>,
 }
@@ -496,8 +499,10 @@ impl Book {
     pub fn failure_summary(&self) -> String {
         let [live, observer, body, early, idle, other] = self.by_role;
         format!(
-            "live {live} ({} timeouts), observer {observer}, body {body}, early {early}, idle {idle}, other {other}, {} busy responses",
-            self.live_timeouts, self.busy_responses
+            "live {live} ({} timeouts), observer {observer}, body {body}, early {early}, idle {idle}, other {other}, {} busy responses, {}",
+            self.live_timeouts,
+            self.busy_responses,
+            self.observer.summary()
         )
     }
 
@@ -509,13 +514,17 @@ impl Book {
         elapsed: Duration,
     ) {
         use telemetry::acquisition::Failure;
-        self.outcome_for(a, role, error.map(Failure::classify), elapsed)
+        let failure = error.map(Failure::classify);
+        let rate_limited = failure == Some(Failure::Busy)
+            && error.is_some_and(|e| e.to_string() == "upgrade rejected HTTP 429");
+        self.outcome_for(a, role, failure, rate_limited, elapsed)
     }
     pub fn outcome(&mut self, a: SocketAddr, ok: bool, elapsed: Duration) {
         self.outcome_for(
             a,
             Role::Body,
             (!ok).then_some(telemetry::acquisition::Failure::Other),
+            false,
             elapsed,
         )
     }
@@ -524,6 +533,7 @@ impl Book {
         a: SocketAddr,
         role: Role,
         failure: Option<telemetry::acquisition::Failure>,
+        rate_limited: bool,
         elapsed: Duration,
     ) {
         use telemetry::acquisition::Failure;
@@ -531,11 +541,15 @@ impl Book {
         let q = self.quality.entry(a).or_insert(Quality {
             live_timeout_until: None,
             busy_until: now,
+            observer_busy: 0,
             retry: now,
             failures: 0,
             millis: 0,
         });
         if failure.is_none() {
+            if role == Role::Observer {
+                q.observer_busy = 0;
+            }
             if role == Role::Live {
                 q.live_timeout_until = None;
             }
@@ -556,7 +570,12 @@ impl Book {
             q.retry = now + Duration::from_secs((1 << q.failures).min(60));
             if failure == Some(Failure::Busy) {
                 self.busy_responses = self.busy_responses.saturating_add(1);
-                q.busy_until = now + Duration::from_secs(30);
+                let delay = if role == Role::Observer {
+                    self.observer.busy(now, rate_limited, &mut q.observer_busy)
+                } else {
+                    Duration::from_secs(30)
+                };
+                q.busy_until = q.busy_until.max(now + delay);
             }
             q.retry = q.retry.max(q.busy_until);
             if role == Role::Live && failure == Some(Failure::Timeout) {
@@ -581,9 +600,12 @@ impl Book {
             .count()
     }
     pub fn diversity(&self) -> usize {
+        self.diversity_at(Instant::now())
+    }
+    fn diversity_at(&self, at: Instant) -> usize {
         self.seen
             .iter()
-            .filter(|(_, t)| t.elapsed() < Duration::from_secs(20))
+            .filter(|(_, t)| at.saturating_duration_since(**t) < Duration::from_secs(20))
             .map(|(a, _)| prefix(*a))
             .collect::<std::collections::BTreeSet<_>>()
             .len()

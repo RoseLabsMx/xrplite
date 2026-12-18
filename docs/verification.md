@@ -73,3 +73,17 @@ After normal cooldown a live timeout lowers preference among otherwise usable re
 ### Overlapping archive work
 
 After compressed segment and section digests pass, an eligible decoder checkpoint may start the first request for the immediate predecessor while local verification continues. It uses the same retention floor, byte debt, concurrency limit and provider cooldown as ordinary prefetch. The history worker accepts replies in order. Cancellation preserves the compressed input for another eligibility check. Memory pressure discards both buffers. Temporary refusal of an older range leaves current cached work available under the usual verification and commit rules.
+
+### Adaptive observer connections
+
+All observer workers share a start interval when opening new connections. Established observers renew their windows on the existing socket. The scheduler counts distinct IPv4 /24 networks active in the last 20 seconds. For two minutes after an observer receives HTTP 429 or 503, the following longer intervals apply.
+
+| Recent subnets | Normal minimum | After busy response |
+|---|---:|---:|
+| Below 8 | 500 ms | 500 ms |
+| 8 through 11 | 2 s | 15 s |
+| 12 or more | 5 s | 30 s |
+
+The policy grants no accumulated credits. Lower diversity releases the extra spacing while retaining each endpoint's cooldown. Repeated busy observer responses on one endpoint impose delays starting at 30 seconds, doubling with up to 10% additional jitter and capped at five minutes. A successful observer window resets that streak. Live, repair and history workers keep their own budgets and retries. The scheduler never changes quorum or the minimum diversity for trusted admission.
+
+The Network log counts observer dial reservations and separates observer HTTP 429 and 503 responses. These responses also count toward the all-role busy total. Local pacing deferrals do not count as failures. A reservation can precede a handshake by a reporting boundary.

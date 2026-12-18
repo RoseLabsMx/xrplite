@@ -924,6 +924,18 @@ pub fn autonomous(
                 handles.push(scope.spawn(move || {
                     let mut failures = 0u32;
                     while !flag.load(Ordering::Acquire) {
+                        // Healthy observation windows renew on their existing socket.
+                        // A deferred dial is not a failure or a failed handshake.
+                        if route.session.is_none() {
+                            let permitted = match route.live.lock() {
+                                Ok(mut c) => c.peers.reserve_observer(&route.peers, Instant::now()),
+                                Err(_) => return,
+                            };
+                            if !permitted {
+                                std::thread::sleep(Duration::from_millis(500));
+                                continue;
+                            }
+                        }
                         if diagnostic(&state, &mut route, &flag, discovery).is_err() {
                             failures = failures.saturating_add(1);
                             for _ in 0..backoff(failures).max(5) * 10 {
