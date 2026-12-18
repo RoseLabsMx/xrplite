@@ -83,18 +83,40 @@ impl<'a> Fields<'a> {
         self.data[i].is_some()
     }
 }
-fn read_frame(r: &mut impl Read, left: &mut usize) -> Result<(u16, Vec<u8>)> {
-    let mut head = [0; 6];
-    r.read_exact(&mut head)?;
-    let n = u32::from_be_bytes(head[..4].try_into()?) as usize;
-    require(
-        (1..=8 * 1024 * 1024).contains(&n),
-        "compressed or oversized frame",
-    )?;
-    *left = left.checked_sub(n + 6).ok_or("session byte limit")?;
-    let mut v = vec![0; n];
-    r.read_exact(&mut v)?;
-    Ok((u16::from_be_bytes([head[4], head[5]]), v))
+// Preserve partially read overlay frames across short idle service slices.
+#[derive(Default)]
+struct Frame {
+    header: [u8; 6],
+    data: Vec<u8>,
+    used: usize,
+}
+impl Frame {
+    fn read(&mut self, r: &mut impl Read, left: &mut usize) -> Result<(u16, Vec<u8>)> {
+        loop {
+            if self.used == 6 && self.data.is_empty() {
+                let n = u32::from_be_bytes(self.header[..4].try_into()?) as usize;
+                require(
+                    (1..=8 * 1024 * 1024).contains(&n),
+                    "compressed or oversized frame",
+                )?;
+                *left = left.checked_sub(n + 6).ok_or("session byte limit")?;
+                self.data.resize(n, 0);
+            }
+            if self.used == 6 + self.data.len() {
+                let t = u16::from_be_bytes([self.header[4], self.header[5]]);
+                self.used = 0;
+                return Ok((t, std::mem::take(&mut self.data)));
+            }
+            let dst = if self.used < 6 {
+                &mut self.header[self.used..]
+            } else {
+                &mut self.data[self.used - 6..]
+            };
+            let n = r.read(dst)?;
+            require(n != 0, "closed peer")?;
+            self.used += n;
+        }
+    }
 }
 #[derive(Default)]
 pub struct Stats {
@@ -288,6 +310,8 @@ pub struct Session {
     connection: Option<Connection>,
     pub stream: peer::Stream,
     pub deadline: Instant,
+    window: Instant,
+    frame: Frame,
     next_request: Instant,
     pub work: Option<Work>,
     left: usize,
@@ -301,6 +325,8 @@ impl Session {
             stream,
             connection: None,
             deadline,
+            window: deadline,
+            frame: Frame::default(),
             next_request: Instant::now(),
             work: None,
             left: 96 * 1024 * 1024,
@@ -319,11 +345,48 @@ impl Session {
     pub fn renew(&mut self) {
         self.deadline = Instant::now() + Duration::from_secs(60);
         self.stream.get_mut().1 = self.deadline;
+        self.reset_window();
+    }
+    fn reset_window(&mut self) {
+        self.window = Instant::now() + Duration::from_secs(60);
         self.stats = Stats {
             live: self.stats.live.take(),
             ..Stats::default()
         };
         self.left = 96 * 1024 * 1024;
+    }
+    pub fn begin_live(&mut self) {
+        self.work = Some(Work::Live);
+        // Operation deadline is independent of the rolling transport budget.
+        self.deadline = Instant::now() + Duration::from_secs(60);
+        self.stream.get_mut().1 = self.deadline;
+    }
+    pub fn idle(&mut self) -> Result<()> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        if self.work != Some(Work::Live) {
+            return Ok(());
+        }
+        self.begin_live();
+        let end = Instant::now() + Duration::from_millis(20);
+        for _ in 0..32 {
+            if Instant::now() >= end {
+                break;
+            }
+            if self.stream.ssl().pending() == 0
+                && poll(
+                    &mut [PollFd::new(&self.stream.get_ref().0, PollFlags::IN)],
+                    Some(&Timespec::default()),
+                )? == 0
+            {
+                break;
+            }
+            match self.next_before(end) {
+                Err(e) if e.is::<Timeout>() => break,
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+        }
+        Ok(())
     }
     pub fn send(&mut self, t: u16, data: &[u8]) -> Result<()> {
         if t == 31 {
@@ -381,11 +444,14 @@ impl Session {
         result
     }
     fn receive(&mut self) -> Result<(u16, Vec<u8>)> {
+        if self.work == Some(Work::Live) && Instant::now() >= self.window {
+            self.reset_window();
+        }
         require(
             self.stats.frames < 16384 && Instant::now() < self.deadline,
             "session limit",
         )?;
-        let (t, b) = transport(read_frame(&mut self.stream, &mut self.left))?;
+        let (t, b) = transport(self.frame.read(&mut self.stream, &mut self.left))?;
         if let Some(conn) = &self.connection {
             conn.0.received.fetch_add((b.len() + 6) as u64, Relaxed);
         }
@@ -430,12 +496,27 @@ mod tests {
     fn framing() {
         let mut left = 12;
         assert_eq!(
-            read_frame(&mut &[0, 0, 0, 2, 0, 3, 8, 0][..], &mut left).unwrap(),
+            Frame::default()
+                .read(&mut &[0, 0, 0, 2, 0, 3, 8, 0][..], &mut left)
+                .unwrap(),
             (3, vec![8, 0])
         );
         for data in [[0, 0, 0, 1, 0, 3], [128, 0, 0, 1, 0, 3], [0; 6]] {
-            assert!(read_frame(&mut &data[..], &mut left).is_err())
+            assert!(Frame::default().read(&mut &data[..], &mut left).is_err())
         }
+    }
+    #[test]
+    fn fragmented_idle_read() {
+        let mut frame = Frame::default();
+        let mut left = 8;
+        for chunk in [&[0, 0, 0][..], &[2, 0, 3, 8][..]] {
+            assert!(frame.read(&mut &chunk[..], &mut left).is_err());
+        }
+        assert_eq!(
+            frame.read(&mut &[0][..], &mut left).unwrap(),
+            (3, vec![8, 0])
+        );
+        assert_eq!(left, 0);
     }
     #[test]
     fn observations() {

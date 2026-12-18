@@ -72,8 +72,9 @@ impl Routes {
         let mut session = match self.session.take() {
             Some(s)
                 if excluded.is_none()
-                    && s.deadline.saturating_duration_since(Instant::now())
-                        > Duration::from_secs(10)
+                    && ((s.work == Some(Work::Live) && seq.is_none())
+                        || s.deadline.saturating_duration_since(Instant::now())
+                            > Duration::from_secs(10))
                     && self.reusable(&s, seq)? =>
             {
                 s
@@ -439,7 +440,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
         let run = || -> Result<bool> {
             if let Some(batch) = batch {
                 let bodies = r.attempt(None, &mut used, |session| {
-                    session.work = Some(Work::Live);
+                    session.begin_live();
                     batch
                         .into_iter()
                         .enumerate()
@@ -514,7 +515,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 );
             } else if let Some(parent) = probe {
                 let disabled = r.attempt(None, &mut used, |session| {
-                    session.work = Some(Work::Live);
+                    session.begin_live();
                     timing.enter(anchor::Phase::Proofs);
                     let paths = proofs.paths(session, &parent)?;
                     Ok(xrplite::quorum::ParentProofs {
@@ -653,6 +654,14 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             history::wait(counts, wait * 100, true, stop, || false);
         } else {
             let start = Instant::now();
+            if let Some(session) = r.session.as_mut()
+                && session.idle().is_err()
+            {
+                if let Ok(addr) = session.stream.get_ref().0.peer_addr() {
+                    collect()?.peers.outcome(addr, false, start.elapsed());
+                }
+                r.session = None;
+            }
             // Only shorten idle waits. Never bypass cooldown or retry timers.
             let _ = wake.recv_timeout(Duration::from_millis(100));
             if priority {
