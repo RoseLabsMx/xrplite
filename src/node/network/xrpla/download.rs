@@ -212,6 +212,21 @@ impl Download {
         }
         Ok(())
     }
+    // Only the immediate predecessor of the decoded segment, never an
+    // uncovered range or a speculative catalog refresh.
+    fn ahead(&self, floor: u32) -> Option<u32> {
+        let n = self.rows.first()?.header.sequence().checked_sub(1)?;
+        if n < floor
+            || self
+                .partial
+                .as_ref()
+                .is_some_and(|(s, raw)| raw.len() == s.size as usize)
+        {
+            return None;
+        }
+        self.catalog.as_ref()?.covering(n)?;
+        Some(n)
+    }
     fn cached(
         &mut self,
         n: u32,
@@ -223,8 +238,10 @@ impl Download {
         {
             if n >= s.first && n - s.first < s.count {
                 self.rows = codec::unpack(raw, s, &mut active)?;
+                self.partial = None;
+            } else if self.rows.is_empty() || n < s.first {
+                self.partial = None;
             }
-            self.partial = None;
         }
         while self
             .rows
@@ -386,26 +403,44 @@ impl Provider {
         stats: &Acquisition,
         mut active: impl FnMut() -> bool,
     ) -> Result<Step> {
-        if let Some(job) = self.pending.0.front() {
-            if !job.task.is_finished() {
-                return Ok(Step::Wait(20));
-            }
+        if self
+            .pending
+            .0
+            .front()
+            .is_some_and(|job| job.task.is_finished())
+        {
             let job = self.pending.0.pop_front().ok_or("missing download")?;
             return self.finish(job, &key, stats);
         }
-        let decoding = self
-            .download
-            .partial
-            .as_ref()
-            .is_some_and(|(s, v)| v.len() == s.size as usize);
+        let decoding = self.download.partial.as_ref().is_some_and(|(s, v)| {
+            v.len() == s.size as usize && n >= s.first && n - s.first < s.count
+        });
         let start = Instant::now();
         self.diag.stage = "segment verification";
         if let Some(body) = self.download.cached(n, hash, &mut active)? {
             if decoding {
                 self.diag.decoded(start.elapsed());
             }
+            if self.pending.0.is_empty()
+                && Instant::now() >= self.budget.next
+                && self.budget.failures == 0
+                && let Some(next) = self.download.ahead(self.prefetch_floor)
+                && active()
+                && let Some(req) = self.download.request(next)?
+                && self.budget.reserve(Instant::now())
+            {
+                self.diag.stage = if self.download.partial.is_some() {
+                    "segment prefetch"
+                } else {
+                    "directory prefetch"
+                };
+                self.dispatch(req, next, stats)?;
+            }
             self.diag.stage = "cached segment";
             return Ok(Step::Ready(body));
+        }
+        if !self.pending.0.is_empty() {
+            return Ok(Step::Wait(20));
         }
         self.diag.stage = "catalog lookup";
         let Some(req) = self.download.request(n)? else {
@@ -523,10 +558,21 @@ mod tests {
             });
         }
         let target = d.rows[1].header.hash();
+        d.partial = Some((
+            Segment {
+                first: 5,
+                count: 3,
+                size: 4,
+                offset: 0,
+                hash: [0; 32],
+            },
+            vec![0; 4],
+        ));
         for _ in 0..2 {
             let body = d.cached(9, target, || true).unwrap().unwrap();
             assert_eq!(body.header.hash(), target);
             assert_eq!(d.rows.len(), 2);
+            assert_eq!(d.partial.as_ref().unwrap().1.len(), 4);
         }
         assert!(d.cached(8, target, || true).is_err());
     }
@@ -570,6 +616,15 @@ mod tests {
             assert_eq!(d.request(7).unwrap().unwrap().path, name);
             d.accept(&key, 7, data).unwrap();
         }
+        let mut child = [0; 118];
+        child[..4].copy_from_slice(&9u32.to_be_bytes());
+        d.rows.push(acquire::Ledger {
+            header: xrplite::RawLedgerHeader::try_from(&child[..]).unwrap(),
+            rows: vec![],
+        });
+        assert_eq!(d.ahead(9), None);
+        assert_eq!(d.ahead(8), Some(8));
+        d.rows.clear();
         assert!(d.request(9).unwrap().is_none());
         assert_eq!(d.request(7).unwrap().unwrap().range, Some((0, 195, 348)));
         d.accept(&key, 7, dir).unwrap();

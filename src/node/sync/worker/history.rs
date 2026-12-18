@@ -97,6 +97,7 @@ struct Plan {
     n: u32,
     hash: LedgerHash,
     floor: u32,
+    prefetch_floor: u32,
     work: Work,
 }
 
@@ -127,6 +128,7 @@ fn plan(s: &Shared, live: &live::Shared, priority: &mut bool) -> Result<Option<P
         n,
         hash,
         floor: if join { st.through } else { 0 },
+        prefetch_floor: st.through.saturating_sub(2).saturating_sub(st.policy.count),
         work: if join { Work::Join } else { Work::History },
     }))
 }
@@ -555,6 +557,7 @@ pub(super) fn backfill(
         let Some(
             target @ Plan {
                 child: _,
+                prefetch_floor,
                 n,
                 hash,
                 work,
@@ -620,6 +623,7 @@ pub(super) fn backfill(
             && let Some(provider) = provider.as_mut()
         {
             use network::xrpla::Step;
+            provider.prefetch_floor = prefetch_floor.max(1);
             match provider.step(n, hash, stats, current) {
                 Step::Ready(body) => {
                     if staged
@@ -1005,6 +1009,7 @@ mod tests {
             hash: b.header.hash(),
             child,
             work: Work::History,
+            prefetch_floor: 1,
             floor: 0,
         };
         w.push(child, b, &counter, t, &counter).unwrap();
