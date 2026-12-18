@@ -2,7 +2,7 @@
 
 XRPLite is experimental. Further work focuses on the read-only Mainnet node. The [M26 implementation plan](sync-performance-plan.md) covers paired tip measurements, safe historical acquisition and qualification on a two-CPU host. See [baseline measurements and remaining gates](m26-results.md) and [M27 live synchronization results](m27.md).
 
-* Follow the [backfill implementation plan](backfill-implementation-plan.md) to evaluate xrpld fetch packs and optional XRPLA delivery. Target [verified backfill](testing.md#backfill-qualification) at 10 ledgers/s, preferably 15, conditional on peer safety and live synchronization.
+* Complete [backfill qualification](backfill-results.md) for experimental xrpld fetch packs and optional XRPLA delivery. Target [verified backfill](testing.md#backfill-qualification) at 10 ledgers/s, preferably 15, conditional on peer safety and live synchronization.
 * Measure notification and publication latency over wired and wireless networks with independent, colocated reference nodes.
 * Measure vote persistence and parent-proof latency on the target volume. Keep the early header experiment disabled pending peer-cost and eligibility testing.
 * Qualify sustained synchronization, long retention windows, recovery under resource pressure and transaction lookup accuracy.

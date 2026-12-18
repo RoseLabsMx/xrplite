@@ -1,6 +1,6 @@
 # Backfill implementation plan
 
-Proposed work after M28. One commit per numbered stage, with its tests and documentation. All new settings below are proposals. Nothing in this plan enables network traffic.
+This document records the original plan after M28. See [implementation and qualification results](backfill-results.md) for what shipped locally, the conservatively limited experiments and the outstanding gates. The [configuration reference](configuration.md) defines the actual settings.
 
 ## Decision and success criteria
 

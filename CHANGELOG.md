@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Add experimental xrpld fetch packs and optional XRPLA binary RPC or signed archive reads for older history. Both modes default to off. See the [qualification limits](docs/backfill-results.md).
+
 * Add paired Mainnet observations, direct publication timings, peer pressure counters and Linux cgroup resource measurements.
 * Wake the idle writer on signed support and retain checked parent nodes across route changes. Keep subscriptions open through brief future close times without sending data early.
 * Permit live-only comparisons with `optional_history=false`. Required repairs and joins remain active.
