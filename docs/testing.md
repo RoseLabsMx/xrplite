@@ -150,3 +150,7 @@ BF2 measured 59.03 durable synthetic fills/s for 256 bodies, p50 16.83 ms, p95 1
 ### BF9 RPC capacity
 
 Run `cargo test --release --offline --locked --bin xrplite mock_rpc_capacity -- --ignored --nocapture`. The local clocked mock replays the same 189,251-byte binary JSON response 20 times per latency, using the real single-flight limiter and full response verifier. A macOS sample at a 15 requests/s cap measured 14.11 checked/s with zero delay, 14.50 at 50 ms and 4.86 at 200 ms. Scheduling noise affects these short runs. No TLS, network, durability or live traffic is included. This does not qualify 10 durable fills/s or authorize remote testing. Keep one request in flight.
+
+### XRPLA differential check
+
+Install the zstd CLI. Run `python3 -IB tools/check_xrph.py "$XRPLA_SRC"` from the project root with the [pinned source checkout](verification.md#archive-references). The driver checks all three Python module hashes before loading them. It wraps the two public body fixtures separately in upstream XRPH v2, adds a synthetic deletion to each, checks the upstream restoration and compares every reconstructed Rust header, transaction and metadata pair. Generated samples stay in a temporary directory. Interoperability with a deployed catalog, multi-page data and actual provider limits remains unqualified.

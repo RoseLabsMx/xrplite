@@ -32,9 +32,14 @@ pub(super) struct Range {
     segments: u32,
 }
 #[derive(Deserialize)]
+struct Tip {
+    seq: u32,
+    ledger_hash: String,
+}
+#[derive(Deserialize)]
 struct Tail {
     ranges: Vec<Range>,
-    tip: u32,
+    tip: Tip,
 }
 #[derive(Deserialize)]
 struct Codec {
@@ -47,7 +52,8 @@ pub(super) struct Catalog {
     pub generation: u64,
     network_id: u32,
     codec: Codec,
-    tip: u32,
+    tip: Option<Tip>,
+    first: u32,
     ranges: Vec<Range>,
     tail: Option<Tail>,
 }
@@ -90,18 +96,25 @@ impl Pointer {
             "unsupported catalog",
         )?;
         require(
-            c.ranges.last().is_none_or(|r| r.last == c.tip),
+            match (c.ranges.last(), &c.tip) {
+                (None, None) => true,
+                (Some(r), Some(t)) => r.last == t.seq && r.last_hash == t.ledger_hash,
+                _ => false,
+            },
             "catalog tip",
         )?;
         let main = c.ranges.len();
         if let Some(tail) = c.tail.take() {
             c.ranges.extend(tail.ranges);
             require(
-                c.ranges.last().is_some_and(|r| r.last == tail.tip),
+                c.ranges
+                    .last()
+                    .is_some_and(|r| r.last == tail.tip.seq && r.last_hash == tail.tip.ledger_hash),
                 "fragment tip",
             )?;
         }
         require((1..=8192).contains(&c.ranges.len()), "range count")?;
+        require(c.ranges[0].first == c.first, "catalog first")?;
         for (i, r) in c.ranges.iter().enumerate() {
             require(
                 r.first > 0
@@ -241,7 +254,7 @@ fn pinned_generation() {
     let signing = SigningKey::from_bytes(&[7; 32]);
     let key = signing.verifying_key().to_bytes();
     let h = "00".repeat(32);
-    let raw=serde_json::to_vec(&serde_json::json!({"generation":2,"format":"xrpla-catalog-v1","network_id":0,"tip":7,
+    let raw=serde_json::to_vec(&serde_json::json!({"generation":2,"format":"xrpla-catalog-v1","network_id":0,"first":1,"tip":{"seq":7,"ledger_hash":h},
         "codec":{"format":"xrph-v2","hash_recipes":10},"ranges":[{"kind":"piece","object":"pieces/a.xrpp","first":1,"last":7,
         "size":1000,"segments":1,"sha256":h,"directory_sha256":h,"last_hash":h,"parent_hash":h,"transactions":0}]})).unwrap();
     let p = Pointer {

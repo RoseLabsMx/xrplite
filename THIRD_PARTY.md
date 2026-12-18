@@ -5,6 +5,7 @@ The [MIT license](LICENSE) covers original XRPLite work. Third-party material re
 ## Included material
 
 * [XRPLF/xrpld 3.5.0](https://github.com/XRPLF/xrpld/tree/fc46e966d221aea0b78d9d3088c5c0be4151b79f) is the source for the [protocol catalog](src/protocol/catalog.rs). Preserve its [ISC notice](docs/xrpld-LICENSE.md). The [input checksums](tools/protocol.sha256) include the license. See [testing](docs/testing.md) for regeneration and independent comparisons.
+* The optional XRPLA reader uses zstd, zstd-safe and zstd-sys. Preserve their [BSD notices](docs/zstd-LICENSE.txt). See [archive provenance](docs/verification.md#archive-references).
 * The journal uses `lz4_flex`. Its [MIT notice](docs/lz4-flex-LICENSE.txt) accompanies the source and local container build.
 * [Fixture provenance](tests/fixtures/README.md) identifies public ledger observations and synthetic controls. No separate license was identified for those public ledger facts.
 

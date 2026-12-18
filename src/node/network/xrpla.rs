@@ -376,3 +376,5 @@ fn mock_rpc_capacity() {
 
 #[allow(dead_code)]
 mod archive;
+#[allow(dead_code)]
+mod codec;

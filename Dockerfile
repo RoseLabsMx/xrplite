@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     install -d -m 0700 -o 10001 -g 10001 /var/lib/xrplite
 COPY --from=build /build/target/release/xrplite /usr/local/bin/
 COPY deploy/xrplite.cfg /etc/xrplite/xrplite.cfg
-COPY LICENSE THIRD_PARTY.md docs/xrpld-LICENSE.md docs/lz4-flex-LICENSE.txt /usr/share/doc/xrplite/
+COPY LICENSE THIRD_PARTY.md docs/xrpld-LICENSE.md docs/lz4-flex-LICENSE.txt docs/zstd-LICENSE.txt /usr/share/doc/xrplite/
 WORKDIR /var/lib/xrplite
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/xrplite"]
