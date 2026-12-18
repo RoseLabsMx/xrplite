@@ -1,4 +1,52 @@
 use std::{fs, process::Command};
+
+#[test]
+fn xrpla_archive_errors_explain_transport_and_key_without_echoing_settings() {
+    let work = std::env::temp_dir().join(format!("xrplite-archive-config-{}", std::process::id()));
+    fs::create_dir(&work).unwrap();
+    let file = work.join("node.cfg");
+    let base = include_str!("../deploy/local.cfg");
+    let key = "ab".repeat(32);
+    for (mode, scheme, publisher, expected) in [
+        ("archive", "wss", "", Some("mode=rpc")),
+        ("archive", "https", "", Some("publisher_key")),
+        ("archive", "wss", key.as_str(), Some("HTTPS")),
+        ("archive", "https", "bad-key", Some("64 hex digits")),
+        ("rpc", "wss", key.as_str(), Some("remove publisher_key")),
+        ("rpc", "wss", "", None),
+        ("archive", "https", key.as_str(), None),
+    ] {
+        let mut cfg = format!(
+            "{base}\n[xrpla]\nmode={mode}\nurl={scheme}://example.org/\nrequests_per_second=1\nbytes_per_second=1048576\nin_flight=1\n"
+        );
+        if !publisher.is_empty() {
+            cfg.push_str(&format!("publisher_key={publisher}\n"));
+        }
+        fs::write(&file, cfg).unwrap();
+        for op in ["check", "run"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_xrplite"))
+                .arg(op)
+                .arg(&file)
+                .output()
+                .unwrap();
+            let message = String::from_utf8(out.stderr).unwrap();
+            assert!(!work.join("db").exists());
+            let Some(reason) = expected else {
+                assert!(out.status.success(), "{message}");
+                break; // Never start a valid node in an offline test.
+            };
+            assert!(!out.status.success());
+            assert!(
+                message.contains("[xrpla]") && message.contains(reason),
+                "{message}"
+            );
+            assert!(!message.contains("example.org"));
+            assert!(publisher.is_empty() || !message.contains(publisher));
+        }
+    }
+    fs::remove_dir_all(work).unwrap();
+}
+
 #[test]
 fn only_autonomous_service() {
     let binary = env!("CARGO_BIN_EXE_xrplite");

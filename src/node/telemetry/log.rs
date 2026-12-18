@@ -225,6 +225,24 @@ pub fn reason(e: &(dyn std::error::Error + 'static)) -> &'static str {
         "invalid listener" => "check the listener address, port and access settings",
         "prometheus needs HTTP listener" => "enable an HTTP listener for Prometheus metrics",
         "fallback limit" => "configure at most two fallback endpoints",
+        "missing XRPLA publisher key" | "invalid archive URL" => {
+            "[xrpla] mode=archive requires an HTTPS archive base URL and a pinned publisher_key (64 hex digits). For WSS use mode=rpc"
+        }
+        "invalid XRPLA publisher key" => {
+            "[xrpla] publisher_key must be the archive publisher's nonzero Ed25519 public key (64 hex digits)"
+        }
+        "unexpected XRPLA publisher key" => "[xrpla] remove publisher_key for mode=rpc",
+        "invalid XRPLA mode" => "[xrpla] mode must be rpc or archive",
+        "invalid XRPLA RPC URL" => "[xrpla] mode=rpc requires an HTTPS or WSS root URL",
+        "invalid XRPLA URL" | "XRPLA host" | "public XRPLA only" => {
+            "[xrpla] use a public URL without credentials, query or fragment"
+        }
+        "duplicate history provider" => "[xrpla] cannot share a host with [fallback]",
+        "one XRPLA request at a time" => "[xrpla] set in_flight=1",
+        "XRPLA budget" => {
+            "[xrpla] requests_per_second must be 1–15 and bytes_per_second 1–134217728"
+        }
+        "unknown XRPLA option" => "unknown [xrpla] option. See docs/configuration.md",
         "missing sites"
         | "missing publishers"
         | "publisher options"

@@ -43,9 +43,11 @@ impl Config {
         }
         let publisher = match (mode, key) {
             ("rpc", None) => {
-                fallback::endpoint(url)?;
+                fallback::endpoint(url).map_err(|_| "invalid XRPLA RPC URL")?;
                 None
             }
+            ("rpc", Some(_)) => return Err("unexpected XRPLA publisher key".into()),
+            ("archive", None) => return Err("missing XRPLA publisher key".into()),
             ("archive", Some(k)) => {
                 require(
                     uri.scheme_str() == Some("https")
@@ -58,13 +60,14 @@ impl Config {
                         }),
                     "invalid archive URL",
                 )?;
-                let key: [u8; 32] = input::decode(k)?
+                let key: [u8; 32] = input::decode(k)
+                    .map_err(|_| "invalid XRPLA publisher key")?
                     .try_into()
-                    .map_err(|_| "publisher key length")?;
-                require(key != [0; 32], "empty publisher key")?;
+                    .map_err(|_| "invalid XRPLA publisher key")?;
+                require(key != [0; 32], "invalid XRPLA publisher key")?;
                 Some(key)
             }
-            _ => return Err("XRPLA mode or publisher key".into()),
+            _ => return Err("invalid XRPLA mode".into()),
         };
         Ok(Self {
             url: uri,

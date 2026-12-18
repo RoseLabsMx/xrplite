@@ -49,6 +49,8 @@ The [storage policy](storage.md) binds the publisher keys, both retention floors
 
 ## Optional XRPLA provider
 
+Use `mode=rpc` for a WebSocket ledger service. Switching the same URL to `mode=archive` fails configuration validation. Archive mode needs the publisher's HTTPS base URL under which `catalog/current.json` is available, plus the separately verified Ed25519 public key as 64 hexadecimal digits in `publisher_key`. Changing a WebSocket URL's scheme alone does not establish archive support. The offline configuration check cannot verify catalog access or key ownership.
+
 Omit `[xrpla]` to disable. Only configure an endpoint with explicit permission and an appropriate bandwidth allowance. Use one provider per node. Example syntax with a reserved example domain follows.
 
 ```ini
