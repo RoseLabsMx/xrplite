@@ -135,9 +135,10 @@ pub fn fetch(
     attempt.seq = n;
     attempt.enter(Phase::Header);
     require(n > HEIGHT + 1, "stale anchor")?;
-    let h = acquire::header(session, n)?;
+    let mut data = acquire::base(session, n)?;
+    let h = &data.header;
     h.check_hash(hash)?;
-    let parent = parent_for(&h, local, || acquire::header(session, n - 1))?;
+    let parent = parent_for(h, local, || acquire::header(session, n - 1))?;
     attempt.enter(Phase::Proofs);
     let chain = if first {
         let path = acquire::walk(session, &parent, &mut Default::default(), key())?;
@@ -148,7 +149,9 @@ pub fn fetch(
     };
     let paths = cache.paths(session, &parent)?;
     attempt.enter(Phase::Body);
-    let body = acquire::body(session, h)?;
+    let state = data.state.take();
+    let body = acquire::body(session, data)?;
+    cache.seed(&body.header, state);
     Ok(Candidate {
         body,
         parent,

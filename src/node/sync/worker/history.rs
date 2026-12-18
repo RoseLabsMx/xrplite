@@ -136,9 +136,9 @@ fn fetch(
 ) -> Result<acquire::Ledger> {
     let result = r.peer_for(Some(seq), |session| {
         session.work = Some(work);
-        let header = acquire::header(session, seq)?;
+        let header = acquire::base(session, seq)?;
         if let Some(hash) = expected {
-            header.check_hash(hash)?;
+            header.header.check_hash(hash)?;
         }
         acquire::body(session, header)
     });

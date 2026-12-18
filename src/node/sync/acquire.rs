@@ -59,7 +59,17 @@ fn request(
         bytes(&mut query, 5, id)
     }
     if kind != 0 {
-        number(&mut query, 8, if kind == 1 { 3 } else { 0 })
+        number(
+            &mut query,
+            8,
+            if kind != 1 {
+                0
+            } else if ids.iter().all(|id| id[32] == 1) {
+                2
+            } else {
+                3
+            },
+        )
     }
     let result = session
         .send(31, &query)
@@ -103,13 +113,32 @@ fn reply(
     }
 }
 pub fn header(session: &mut Session, seq: u32) -> Result<RawLedgerHeader> {
+    Ok(base(session, seq)?.header)
+}
+pub struct Base {
+    pub header: RawLedgerHeader,
+    pub state: Option<Vec<u8>>,
+    tx: Option<Vec<u8>>,
+}
+fn checked(node: Option<&Vec<u8>>, kind: u32, root: Hash) -> Option<Vec<u8>> {
+    let node = node?;
+    if node.len() > 65569 || root == [0; 32] || node_hash(kind, node).ok()? != root {
+        return None;
+    }
+    Some(node.clone())
+}
+pub fn base(session: &mut Session, seq: u32) -> Result<Base> {
     let (got, nodes) = request(session, 0, seq, None, &[])?;
-    let h = RawLedgerHeader::try_from(nodes[0].as_slice())?;
+    let h = RawLedgerHeader::try_from(nodes.first().ok_or("missing header")?.as_slice())?;
     require(
         h.sequence() == seq && h.hash().as_bytes() == &got,
         "header mismatch",
     )?;
-    Ok(h)
+    Ok(Base {
+        state: checked(nodes.get(1), 2, h.state_root()),
+        tx: checked(nodes.get(2), 1, *h.transaction_root().as_bytes()),
+        header: h,
+    })
 }
 fn child(mut id: Id, slot: usize) -> Result<Id> {
     let depth = id[32] as usize;
@@ -141,6 +170,7 @@ fn vl<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
 }
 fn rows(
     header: RawLedgerHeader,
+    seed: Option<Vec<u8>>,
     mut fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>,
 ) -> Result<Ledger> {
     let root = *header.transaction_root().as_bytes();
@@ -153,6 +183,10 @@ fn rows(
         todo.push_back(([0; 33], root))
     }
     let mut cache = Nodes::new();
+    if let Some(node) = seed {
+        require(node_hash(1, &node)? == root, "wrong transaction seed")?;
+        cache.insert(root, node);
+    }
     let mut seen = BTreeSet::new();
     let mut rounds = 0;
     while let Some(&(id, hash)) = todo.front() {
@@ -204,13 +238,15 @@ fn rows(
     Ok(ledger)
 }
 pub fn ledger(session: &mut Session, seq: u32) -> Result<Ledger> {
-    let h = header(session, seq)?;
-    body(session, h)
+    let data = base(session, seq)?;
+    body(session, data)
 }
-pub fn body(session: &mut Session, h: RawLedgerHeader) -> Result<Ledger> {
-    let seq = h.sequence();
-    let hash = *h.hash().as_bytes();
-    rows(h, |ids| Ok(request(session, 1, seq, Some(hash), ids)?.1))
+pub fn body(session: &mut Session, data: Base) -> Result<Ledger> {
+    let seq = data.header.sequence();
+    let hash = *data.header.hash().as_bytes();
+    rows(data.header, data.tx, |ids| {
+        Ok(request(session, 1, seq, Some(hash), ids)?.1)
+    })
 }
 pub struct Paths(pub Vec<Vec<u8>>, pub Vec<Vec<u8>>);
 pub fn refs(nodes: &[Vec<u8>]) -> Vec<&[u8]> {
@@ -290,6 +326,13 @@ pub fn state_object(
     )
 }
 impl ProofCache {
+    pub fn seed(&mut self, h: &RawLedgerHeader, node: Option<Vec<u8>>) {
+        if let Some(n) = node
+            && node_hash(2, &n).ok() == Some(h.state_root())
+        {
+            self.0.insert(h.state_root(), n);
+        }
+    }
     pub fn paths(&mut self, session: &mut Session, parent: &RawLedgerHeader) -> Result<Paths> {
         self.resolve(parent, |id| state_nodes(session, parent, id))
     }
@@ -336,8 +379,8 @@ mod tests {
             RawLedgerHeader::try_from(&include_bytes!("../../../tests/fixtures/109037289.bin")[..])
                 .unwrap()
         };
-        assert!(rows(h(), |_| Ok(vec![])).is_err());
-        assert!(rows(h(), |_| Ok(vec![vec![0; 513]])).is_err());
+        assert!(rows(h(), None, |_| Ok(vec![])).is_err());
+        assert!(rows(h(), None, |_| Ok(vec![vec![0; 513]])).is_err());
         assert!(vl(&mut &[255][..]).is_err());
         assert!(child([64; 33], 0).is_err());
     }
@@ -420,11 +463,19 @@ fn public_ledger() {
     }
     tree(0, &items, &mut nodes);
     let h = || RawLedgerHeader::try_from(decode(raw).unwrap().as_slice()).unwrap();
-    let ledger = rows(h(), |_| Ok(nodes.clone())).unwrap();
+    let ledger = rows(h(), None, |_| Ok(nodes.clone())).unwrap();
     assert_eq!(ledger.header.hash().to_string(), hash);
     assert_eq!(ledger.rows.len(), 83);
+    let seed = checked(nodes.last(), 1, *h().transaction_root().as_bytes()).unwrap();
+    assert!(checked(nodes.first(), 1, *h().transaction_root().as_bytes()).is_none());
+    let seeded = rows(h(), Some(seed), |ids| {
+        assert!(ids.iter().all(|id| id[32] == 1));
+        Ok(nodes[..nodes.len() - 1].to_vec())
+    })
+    .unwrap();
+    assert_eq!(seeded.rows, ledger.rows);
     nodes[0][10] ^= 1;
-    assert!(rows(h(), |_| Ok(nodes.clone())).is_err());
+    assert!(rows(h(), None, |_| Ok(nodes.clone())).is_err());
 }
 
 #[test]
@@ -441,9 +492,16 @@ fn writer_rechecks_cached_proofs_on_a_new_route() {
         .flat_map(|name| proof[name].as_array().unwrap().iter().map(support::bytes))
         .collect::<Vec<_>>();
     let mut cache = ProofCache::default();
+    let seed = nodes
+        .iter()
+        .find_map(|node| checked(Some(node), 2, parent.state_root()))
+        .unwrap();
+    cache.seed(&parent, Some(seed));
+    assert!(cache.0.contains_key(&parent.state_root()));
     let mut cold = 0;
     let first = cache
-        .resolve(&parent, |_| {
+        .resolve(&parent, |id| {
+            assert_ne!(id, [0; 33]);
             cold += 1;
             Ok(nodes.clone())
         })
