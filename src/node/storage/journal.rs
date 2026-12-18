@@ -312,8 +312,19 @@ impl Journal {
         Ok(())
     }
     pub fn append(&mut self, raw: &[u8]) -> Result<()> {
+        self.append_group(&[raw])
+    }
+    // Keep original frames and digest chaining. One guard replacement covers
+    // the entire prefix, including every individual event in this group.
+    pub fn append_group(&mut self, frames: &[&[u8]]) -> Result<()> {
         require(
-            !self.failed && (1..=LIMIT).contains(&raw.len()),
+            !self.failed
+                && (1..=64).contains(&frames.len())
+                && frames.iter().all(|raw| {
+                    (1..=LIMIT).contains(&raw.len())
+                        && (frames.len() == 1
+                            || raw.len() <= xrplite::evidence::Validation::MAX_BYTES + 5)
+                }),
             "journal unavailable",
         )?;
         self.stable()?;
@@ -324,21 +335,25 @@ impl Journal {
         )?;
         self.failed = true;
         self.file.seek(SeekFrom::Start(self.disk))?;
-        self.file.write_all(&(raw.len() as u32).to_be_bytes())?;
-        #[cfg(test)]
-        interrupt("frame");
-        self.file.write_all(raw)?;
-        #[cfg(test)]
-        interrupt("payload");
+        for raw in frames {
+            self.file.write_all(&(raw.len() as u32).to_be_bytes())?;
+            #[cfg(test)]
+            interrupt("frame");
+            self.file.write_all(raw)?;
+            #[cfg(test)]
+            interrupt("payload");
+            self.len = self
+                .len
+                .checked_add(4 + raw.len() as u64)
+                .ok_or("journal overflow")?;
+            self.digest = chain(self.digest, raw);
+            #[cfg(test)]
+            interrupt("group_frame");
+        }
         self.file.sync_all()?;
         #[cfg(test)]
         interrupt("journal");
-        self.len = self
-            .len
-            .checked_add(4 + raw.len() as u64)
-            .ok_or("journal overflow")?;
         self.disk = self.file.stream_position()?;
-        self.digest = chain(self.digest, raw);
         let mut head = self.len.to_be_bytes().to_vec();
         head.extend(self.digest);
         head.extend(Sha256::digest(&head));
@@ -510,6 +525,13 @@ fn vote_append_profile() {
         durations.push(start.elapsed());
     }
     drop(j);
+    let mut j = Journal::open(&p, |_| Ok(())).unwrap();
+    let start = Instant::now();
+    for _ in 0..8 {
+        j.append_group(&[sample.as_slice(); 8]).unwrap();
+    }
+    eprintln!("64 more appends in groups of 8 {:?}", start.elapsed());
+    drop(j);
     let mut replayed = 0;
     Journal::open(&p, |entry| {
         assert_eq!(entry, sample);
@@ -517,10 +539,78 @@ fn vote_append_profile() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(replayed, 64);
+    assert_eq!(replayed, 128);
     durations.sort_unstable();
     eprintln!(
         "64 guarded sample appends median {:?}, p95 {:?}",
         durations[31], durations[60]
     );
+}
+
+#[test]
+fn interrupted_vote_group() {
+    let policy = |root, guard| policy::Policy {
+        root,
+        guard,
+        count: 360000,
+        days: 15,
+        freshness: 900,
+        floor: 21,
+        rounds: 2,
+    };
+    let events: [&[u8]; 3] = [b"first", b"second", b"conflict"];
+    if let Some(root) = std::env::var_os("XRPLITE_GROUP_ROOT") {
+        let p = policy(
+            root.into(),
+            std::env::var_os("XRPLITE_GROUP_GUARD").unwrap().into(),
+        );
+        Journal::open(&p, |_| Ok(()))
+            .unwrap()
+            .append_group(&events)
+            .unwrap();
+        panic!("missed interrupt");
+    }
+    for boundary in [
+        "frame",
+        "payload",
+        "group_frame",
+        "journal",
+        "pending",
+        "head",
+        "rename",
+        "directory",
+    ] {
+        let d = crate::support::Paths::new();
+        let p = policy(d.0.clone(), d.1.clone());
+        let mut j = Journal::open(&p, |_| Ok(())).unwrap();
+        j.append(b"prior").unwrap();
+        let old = j.digest;
+        let expected = events.iter().fold(old, |prev, v| chain(prev, v));
+        drop(j);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "storage::journal::interrupted_vote_group"])
+            .env("XRPLITE_GROUP_ROOT", &p.root)
+            .env("XRPLITE_GROUP_GUARD", &p.guard)
+            .env("XRPLITE_TEST_INTERRUPT", boundary)
+            .output()
+            .unwrap();
+        assert_eq!(status.status.code(), Some(97));
+        let mut seen = Vec::new();
+        let mut reopened = Journal::open(&p, |v| {
+            seen.push(v.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        let durable = matches!(boundary, "rename" | "directory");
+        let mut want = vec![b"prior".to_vec()];
+        if durable {
+            want.extend(events.iter().map(|v| v.to_vec()));
+        }
+        assert_eq!(seen, want);
+        if !durable {
+            assert_eq!(reopened.digest, old);
+            reopened.append_group(&events).unwrap();
+        }
+        assert_eq!(reopened.digest, expected);
+    }
 }

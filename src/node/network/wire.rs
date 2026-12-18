@@ -244,9 +244,34 @@ impl Stats {
                         self.hint = Some(v.sequence());
                         if let Some(c) = &self.live {
                             let checked = Instant::now();
+                            // Each session waits for the collector before reading its
+                            // next frame. Never hold the queue while waiting for it.
+                            let mut single = Some(v);
+                            if let Some(t) = &self.traffic {
+                                let mut pending =
+                                    t.pending_votes.lock().map_err(|_| "vote queue")?;
+                                if pending.len() < 64
+                                    && let Some(v) = single.take()
+                                {
+                                    pending.push((v, raw.to_vec()));
+                                }
+                            }
                             let mut collector = c.lock().map_err(|_| "live evidence lock")?;
                             let acquired = Instant::now();
-                            collector.receive_vote(v, now()?, raw)?;
+                            let seen = now()?;
+                            if let Some(t) = &self.traffic {
+                                let batch = std::mem::take(
+                                    &mut *t.pending_votes.lock().map_err(|_| "vote queue")?,
+                                );
+                                // Another session may already have drained our vote.
+                                collector.receive_group(
+                                    batch.iter().map(|(v, b)| (v.clone(), b.as_slice())),
+                                    seen,
+                                )?;
+                            }
+                            if let Some(v) = single {
+                                collector.receive_vote(v, seen, raw)?;
+                            }
                             let stats = &collector.traffic;
                             stats.vote_frames.fetch_add(1, Relaxed);
                             stats.vote_hits.fetch_add(u64::from(cached), Relaxed);
@@ -328,6 +353,7 @@ pub fn transport<T>(r: Result<T>) -> Result<T> {
 #[derive(Default)]
 pub struct Traffic {
     signatures: Signatures,
+    pending_votes: std::sync::Mutex<Vec<(Validation, Vec<u8>)>>,
     pub early_attempts: AtomicU64,
     pub early_reused: AtomicU64,
     pub vote_frames: AtomicU64,

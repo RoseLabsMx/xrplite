@@ -26,3 +26,7 @@ The node protects two successors and a predecessor beyond the time cutoff. It re
 4. Restart with the same configuration. Confirm coverage, refresh age and repair status.
 
 Do not edit the guard, delete it to bypass an error, or share a store between processes. For a policy change or incompatible format, use fresh paths and reacquire data. Keep old volumes until the replacement has been checked. There is no supported import from retired storage formats.
+
+## Grouped validation persistence
+
+Up to 64 verified deliveries already waiting for the collector share a single journal sync and guard replacement. There is no batching timer. The collector resolves membership under its lock, retains conflicting hashes and writes separate ordered vote frames with one observation time. It processes votes and wakes the writer only after the entire group is durable. A failed write halts collection. Replay uses the same individual evidence records and digest chain. Interruption before guard replacement leaves the old guarded prefix authoritative.

@@ -193,7 +193,7 @@ Unavailable values are omitted. Process and capacity sampling runs outside the s
 
 ### Live publication timing
 
-`xrplite_live_probes_total` and `xrplite_live_probe_ms_total` count completed parent-only attempts and their elapsed milliseconds, including failures. They are a subset of live batches. `xrplite_live_pacing_us_total` includes time inside the live request limiter. `xrplite_vote_write_us_total` and `xrplite_vote_writes_total` measure successful vote journal writes after admission filtering. Use counter differences within one process. These intervals can overlap.
+`xrplite_live_probes_total` and `xrplite_live_probe_ms_total` count completed parent-only attempts and their elapsed milliseconds, including failures. They are a subset of live batches. `xrplite_live_pacing_us_total` includes time inside the live request limiter. `xrplite_vote_write_us_total` and `xrplite_vote_writes_total` measure total elapsed persistence time and individual durable vote records after admission filtering. Divide the record count by `xrplite_vote_groups_total` for mean votes per guard update. Use counter differences within one process. These intervals can overlap.
 
 For current full validation deliveries, `xrplite_vote_frames_total` includes duplicates and `xrplite_vote_cache_hits_total` counts exact byte matches against at most 256 previously verified messages. Divide changes in `xrplite_vote_{verify,lock,collect}_ns_total` by delivered frames to measure signature processing, collector lock wait and work under that lock. Collection includes durable writes for new eligible votes. Membership, time, rotations and conflict processing run on every delivery.
 

@@ -105,30 +105,72 @@ impl Collector {
         Ok(())
     }
     pub fn receive_vote(&mut self, v: Validation, seen: u32, raw: &[u8]) -> Result<()> {
-        if let Ok(master) = self.history.resolve(&v, seen, seen) {
+        self.receive_group([(v, raw)], seen)
+    }
+    pub fn receive_group<'a>(
+        &mut self,
+        votes: impl IntoIterator<Item = (Validation, &'a [u8])>,
+        seen: u32,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        require(!self.blocked, "collector halted")?;
+        let mut unique = std::collections::BTreeSet::new();
+        let mut admitted = Vec::new();
+        for (v, raw) in votes {
+            let Ok(master) = self.history.resolve(&v, seen, seen) else {
+                continue;
+            };
+            let seq = v.sequence();
             if self
                 .rounds
-                .get(&v.sequence())
+                .get(&seq)
                 .and_then(|r| r.by_master.get(&master))
                 .is_some_and(|(old, _)| old.ledger_hash() == v.ledger_hash())
                 || self
                     .conflicts
-                    .get(&v.sequence())
+                    .get(&seq)
                     .is_some_and(|s| s.contains(&master))
+                || (v.signing_time() <= seen
+                    && v.current(seen, seen)
+                    && !unique.insert((master, seq, *v.ledger_hash().as_bytes())))
             {
-                return Ok(());
+                continue;
             }
+            admitted.push((v, raw));
+        }
+        if admitted.is_empty() {
+            return Ok(());
+        }
+        if seen < self.last_event {
+            self.quarantine();
+            return Err("vote clock regression".into());
+        }
+        if let Some(j) = &mut self.journal {
             let start = Instant::now();
-            self.record(2, seen, raw)?;
-            if self.journal.is_some() {
-                use std::sync::atomic::Ordering::Relaxed;
-                let stats = &self.traffic.acquisition;
-                stats
-                    .vote_write_us
-                    .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
-                stats.vote_writes.fetch_add(1, Relaxed);
+            let events: Vec<_> = admitted
+                .iter()
+                .map(|(_, raw)| {
+                    let mut frame = vec![2];
+                    frame.extend(seen.to_be_bytes());
+                    frame.extend_from_slice(raw);
+                    frame
+                })
+                .collect();
+            let frames: Vec<_> = events.iter().map(Vec::as_slice).collect();
+            if let Err(e) = j.append_group(&frames) {
+                self.quarantine();
+                return Err(e);
             }
-            self.vote(v, seen);
+            let stats = &self.traffic.acquisition;
+            stats
+                .vote_write_us
+                .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+            stats.vote_groups.fetch_add(1, Relaxed);
+            stats.vote_writes.fetch_add(events.len() as u64, Relaxed);
+        }
+        self.last_event = seen;
+        for (v, _) in admitted {
+            self.vote(v, seen)
         }
         Ok(())
     }
@@ -609,4 +651,79 @@ fn live_support_expires_and_deduplicates() {
     assert_eq!(c.support(42, hash, 993), None);
     c.floor = 1;
     assert_eq!(c.support(42, hash, 1200), None);
+}
+
+#[test]
+fn grouped_conflicts_survive_replay() {
+    use crate::support::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    let f: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/policy.json")).unwrap();
+    let pins: Vec<PublicKey> = f["publishers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap().parse().unwrap())
+        .collect();
+    let mut h = History::new(&pins, 800, 1300).unwrap();
+    for (i, &pin) in pins.iter().enumerate() {
+        h.apply(
+            &xrplite::evidence::SignedList::verify(
+                &serde_json::to_vec(&f["lists"][i]).unwrap(),
+                pin,
+            )
+            .unwrap()[0],
+            900,
+        )
+        .unwrap();
+    }
+    let make = || {
+        Collector::new(
+            h.clone(),
+            1,
+            1,
+            log::Log {
+                level: log::Level::Error,
+            },
+        )
+    };
+    let d = Paths::new();
+    let p = policy::Policy {
+        root: d.0.clone(),
+        guard: d.1.clone(),
+        count: 360000,
+        days: 15,
+        freshness: 900,
+        floor: 21,
+        rounds: 2,
+    };
+    let mut c = make();
+    c.journal = Some(journal::Journal::open(&p, |_| Ok(())).unwrap());
+    let a = bytes(&f["child"]["votes"][1]);
+    let b = bytes(&f["fork"]["votes"][1]);
+    let parse = |raw: &[u8]| Validation::verify(raw).unwrap();
+    let seq = parse(&a).sequence();
+    c.receive_group(
+        [&a, &a, &b]
+            .into_iter()
+            .map(|raw| (parse(raw), raw.as_slice())),
+        1000,
+    )
+    .unwrap();
+    assert_eq!(c.conflicts[&seq].len(), 1);
+    assert_eq!(c.traffic.acquisition.vote_groups.load(Relaxed), 1);
+    assert_eq!(c.traffic.acquisition.vote_writes.load(Relaxed), 2);
+    drop(c.journal.take());
+    let mut replay = make();
+    journal::Journal::open(&p, |event| {
+        assert_eq!(event[0], 2);
+        replay.receive_vote(
+            parse(&event[5..]),
+            u32::from_be_bytes(event[1..5].try_into().unwrap()),
+            &event[5..],
+        )
+    })
+    .unwrap();
+    assert_eq!(c.conflicts, replay.conflicts);
+    assert_eq!(c.excluded, replay.excluded);
 }

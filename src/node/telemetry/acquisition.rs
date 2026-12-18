@@ -150,6 +150,7 @@ pub struct Acquisition {
     pub probe_ms: AtomicU64,
     pub pacing_us: AtomicU64,
     pub vote_write_us: AtomicU64,
+    pub vote_groups: AtomicU64,
     pub vote_writes: AtomicU64,
     stalled: std::sync::Mutex<Option<Instant>>,
     recoveries: AtomicU64,
@@ -186,6 +187,7 @@ impl Acquisition {
             ("live_probe_ms", &self.probe_ms),
             ("live_pacing_us", &self.pacing_us),
             ("vote_write_us", &self.vote_write_us),
+            ("vote_groups", &self.vote_groups),
             ("vote_writes", &self.vote_writes),
         ] {
             writeln!(out, "xrplite_{name}_total {}", value.load(Relaxed))?;
