@@ -355,6 +355,7 @@ struct Quality {
 }
 #[derive(Default)]
 pub struct Book {
+    reserved: std::collections::BTreeSet<std::net::IpAddr>,
     ranges: BTreeMap<SocketAddr, (u32, u32, Instant)>,
     quality: BTreeMap<SocketAddr, Quality>,
     pub failures: u64,
@@ -542,6 +543,22 @@ impl Book {
         }
         Ok(())
     }
+    pub fn reserve(&mut self, addr: SocketAddr) {
+        self.reserved.insert(addr.ip());
+    }
+    // All slots claim addresses under the collector lock. Only corroborated
+    // public advertisements enter this bounded pool, at most once per IP.
+    pub fn claim(&mut self, target: Option<u32>) -> Option<SocketAddr> {
+        let now = Instant::now();
+        let addr = self
+            .candidates()
+            .filter(|a| !self.reserved.contains(&a.ip()))
+            .filter(|a| self.quality.get(a).is_none_or(|q| q.retry <= now))
+            .filter(|a| self.rank(a, target, now) < 2)
+            .min_by_key(|a| self.rank(a, target, now))?;
+        self.reserve(addr);
+        Some(addr)
+    }
     pub fn candidates(&self) -> impl Iterator<Item = SocketAddr> + '_ {
         self.sources
             .iter()
@@ -607,9 +624,15 @@ fn advertisements() {
         book.advertise(a.parse().unwrap(), &data).unwrap();
     }
     assert_eq!(book.candidates().count(), 0);
+    assert!(book.claim(Some(10)).is_none());
     book.advertise("9.9.9.9:3".parse().unwrap(), &data).unwrap();
     assert_eq!(
         book.candidates().collect::<Vec<_>>(),
         vec!["8.8.8.8:51235".parse::<SocketAddr>().unwrap()]
     );
+    let candidate = "8.8.8.8:51235".parse().unwrap();
+    book.range(candidate, 20, 30);
+    assert!(book.claim(Some(10)).is_none());
+    assert_eq!(book.claim(Some(20)), Some(candidate));
+    assert!(book.claim(None).is_none());
 }

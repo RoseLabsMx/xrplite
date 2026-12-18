@@ -143,6 +143,8 @@ impl Counts {
 #[derive(Default)]
 pub struct Acquisition {
     work: [Counts; 4],
+    pub discovered: AtomicU64,
+    pub delegated: AtomicU64,
     pub cached: AtomicU64,
     pub probes: AtomicU64,
     pub probe_ms: AtomicU64,
@@ -178,6 +180,8 @@ impl Acquisition {
     }
     pub fn render(&self, out: &mut String) -> std::fmt::Result {
         for (name, value) in [
+            ("history_discovered", &self.discovered),
+            ("history_delegated", &self.delegated),
             ("live_probes", &self.probes),
             ("live_probe_ms", &self.probe_ms),
             ("live_pacing_us", &self.pacing_us),

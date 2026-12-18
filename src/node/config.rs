@@ -518,6 +518,7 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
                     if peers.len() >= 2 + usize::from(cfg.account_proofs) {
                         if cfg.account_proofs {
                             let a = peers.pop().ok_or("account route")?;
+                            live.lock().map_err(|_| "collector")?.peers.reserve(a);
                             worker::lock(&state)?.accounts =
                                 Some(account::Service::new(route(vec![a], vec![])));
                         }

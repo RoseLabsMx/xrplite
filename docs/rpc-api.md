@@ -208,3 +208,7 @@ M27 exposes coherent phase timings for the most recent direct publication and th
 Each port defaults to all IPv4 interfaces. Set `ip=127.0.0.1` explicitly for local clients only. To place a listener behind a private reverse proxy set its `ip` and `trusted_proxy` to distinct private IPv4 addresses in that port section. Only the exact proxy source IP is accepted. Forwarded headers have no authority. Set the upstream Host to localhost with the node port. Terminate TLS, authenticate clients, restrict routes including metrics and apply per-client limits at the proxy. Isolate the unencrypted internal link. Keep the restricted upstream socket private.
 
 A shared limit allows 64 accepted connections and WebSocket messages combined per one-second window. Excess connections or sessions close. Limit concurrency independently with `clients` in [node].
+
+### History source selection
+
+`xrplite_history_discovered_total` counts new addresses assigned to history lanes. `xrplite_history_delegated_total` counts primary jobs claimed by observers. Both are aggregate scheduling counters. Check committed progress and failure reasons separately.

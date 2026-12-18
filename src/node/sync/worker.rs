@@ -197,7 +197,13 @@ impl Routes {
         Err("no matching complete body".into())
     }
 }
-fn diagnostic(s: &Shared, r: &mut Routes, stop: &AtomicBool) -> Result<()> {
+fn diagnostic(
+    s: &Shared,
+    r: &mut Routes,
+    stop: &AtomicBool,
+    discovery: &history::Discovery,
+) -> Result<()> {
+    let live = r.live.clone();
     let log = r.log;
     r.peer(|session| {
         let mut last = None;
@@ -206,6 +212,7 @@ fn diagnostic(s: &Shared, r: &mut Routes, stop: &AtomicBool) -> Result<()> {
             && session.deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(3)
         {
             session.next()?;
+            discovery.serve(session, &live, s, stop)?;
             if let Some(seq) = session.stats.hint
                 && Some(seq) != last
                 && Instant::now() >= next_log
@@ -780,13 +787,16 @@ pub fn autonomous(s: Shared, mut r: Routes, stop: Arc<AtomicBool>, limit: usize)
     let mut slots = distribute(&r.peers, target).into_iter();
     r.peers = slots.next().ok_or("missing candidates")?;
     // Reserve a route for fetches. Observation continues while disk or network is slow.
-    let mut used = std::collections::BTreeSet::new();
-    used.extend(r.peers.iter().map(|a| a.ip()));
     let mut workers: Vec<_> = slots.collect();
-    for slot in &workers {
-        used.extend(slot.iter().map(|a| a.ip()));
-    }
     let live = r.live.clone();
+    {
+        let mut c = live.lock().map_err(|_| "collector")?;
+        for &a in r.peers.iter().chain(workers.iter().flatten()) {
+            c.peers.reserve(a);
+        }
+    }
+    let discovery = history::Discovery::default();
+    let discovery = &discovery;
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         let write_stop = stop.clone();
@@ -818,7 +828,7 @@ pub fn autonomous(s: Shared, mut r: Routes, stop: Arc<AtomicBool>, limit: usize)
             let state = s.clone();
             let flag = stop.clone();
             Some(scope.spawn(move || {
-                let result = backfill(&state, &mut routes, &flag);
+                let result = backfill(&state, &mut routes, &flag, discovery);
                 flag.store(true, Ordering::Release);
                 result
             }))
@@ -850,15 +860,10 @@ pub fn autonomous(s: Shared, mut r: Routes, stop: Arc<AtomicBool>, limit: usize)
             }
             if workers.is_empty()
                 && handles.len() + 1 + lanes < limit
-                && let Ok(c) = live.lock()
+                && let Ok(mut c) = live.lock()
+                && let Some(a) = c.peers.claim(None)
             {
-                for a in c.peers.candidates() {
-                    if !used.contains(&a.ip()) {
-                        used.insert(a.ip());
-                        workers.push(vec![a]);
-                        break;
-                    }
-                }
+                workers.push(vec![a]);
             }
             if let Some(peers) = workers.pop() {
                 let mut route = Routes {
@@ -876,7 +881,7 @@ pub fn autonomous(s: Shared, mut r: Routes, stop: Arc<AtomicBool>, limit: usize)
                 handles.push(scope.spawn(move || {
                     let mut failures = 0u32;
                     while !flag.load(Ordering::Acquire) {
-                        if diagnostic(&state, &mut route, &flag).is_err() {
+                        if diagnostic(&state, &mut route, &flag, discovery).is_err() {
                             failures = failures.saturating_add(1);
                             for _ in 0..backoff(failures).max(5) * 10 {
                                 if flag.load(Ordering::Relaxed) {

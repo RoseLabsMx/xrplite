@@ -128,20 +128,107 @@ fn plan(s: &Shared, live: &live::Shared, priority: &mut bool) -> Result<Option<P
     }))
 }
 
+struct Request {
+    n: u32,
+    hash: LedgerHash,
+    reply: std::sync::mpsc::SyncSender<Result<acquire::Ledger>>,
+}
+
+// One scheduled primary request can be claimed by an observer. The worker
+// remains the sole owner of the target, verification and ordered commit.
+#[derive(Default)]
+pub(super) struct Discovery {
+    wanted: std::sync::atomic::AtomicU32,
+    slot: Mutex<Option<Request>>,
+}
+impl Discovery {
+    fn offer(&self, n: u32, hash: LedgerHash, wait: Duration) -> Option<Result<acquire::Ledger>> {
+        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+        *self.slot.lock().ok()? = Some(Request { n, hash, reply });
+        self.wanted.store(n, Ordering::Release);
+        let result = rx.recv_timeout(wait);
+        self.wanted.store(0, Ordering::Release);
+        if let Ok(body) = result {
+            return Some(body);
+        }
+        // Cancel only an unclaimed job. A claim transfers exclusive ownership
+        // until completion (bounded by the existing socket deadline).
+        if self.slot.lock().ok()?.take().is_some() {
+            return None;
+        }
+        Some(rx.recv().unwrap_or_else(|_| Err("observer stopped".into())))
+    }
+
+    fn claim(&self, n: u32) -> Option<Request> {
+        let mut slot = self.slot.lock().ok()?;
+        if slot.as_ref()?.n != n {
+            return None;
+        }
+        let job = slot.take();
+        self.wanted.store(0, Ordering::Release);
+        job
+    }
+
+    pub(super) fn serve(
+        &self,
+        session: &mut wire::Session,
+        live: &live::Shared,
+        state: &Shared,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        let n = self.wanted.load(Ordering::Acquire);
+        let at = Instant::now();
+        if n == 0
+            || stop.load(Ordering::Relaxed)
+            || session.deadline.saturating_duration_since(at) <= Duration::from_secs(10)
+        {
+            return Ok(());
+        }
+        let addr = session.stream.get_ref().0.peer_addr()?;
+        if !matches!(plan(state,live,&mut false)?,Some(plan) if plan.n==n && plan.work==Work::History)
+        {
+            return Ok(());
+        }
+        let job = {
+            let c = live.lock().map_err(|_| "collector")?;
+            if c.peers.history_rank(&[addr], n, at) != 0 {
+                return Ok(());
+            }
+            let Some(job) = self.claim(n) else {
+                return Ok(());
+            };
+            c.traffic.acquisition.delegated.fetch_add(1, Relaxed);
+            job
+        };
+        let result = fetch_on(session, n, Some(job.hash), Work::History);
+        session.work = None;
+        let ok = result.is_ok();
+        let _ = job.reply.send(result);
+        require(ok, "history observer failed")
+    }
+}
+
+fn fetch_on(
+    session: &mut wire::Session,
+    seq: u32,
+    expected: Option<LedgerHash>,
+    work: Work,
+) -> Result<acquire::Ledger> {
+    session.work = Some(work);
+    let base = acquire::base(session, seq)?;
+    if let Some(hash) = expected {
+        base.header.check_hash(hash)?;
+    }
+    acquire::body(session, base)
+}
+
 fn fetch(
     r: &mut Routes,
     seq: u32,
     expected: Option<LedgerHash>,
     work: Work,
 ) -> Result<acquire::Ledger> {
-    let result = r.peer_for(Some(seq), |session| {
-        session.work = Some(work);
-        let header = acquire::base(session, seq)?;
-        if let Some(hash) = expected {
-            header.header.check_hash(hash)?;
-        }
-        acquire::body(session, header)
-    });
+    let result = r.peer_for(Some(seq), |session| fetch_on(session, seq, expected, work));
     if result.is_err()
         && let Some(hash) = expected
     {
@@ -270,12 +357,18 @@ pub(super) fn commit(
     Ok(true)
 }
 
-pub(super) fn backfill(s: &Shared, routes: &mut [Routes], stop: &AtomicBool) -> Result<()> {
+pub(super) fn backfill(
+    s: &Shared,
+    routes: &mut [Routes],
+    stop: &AtomicBool,
+    discovery: &Discovery,
+) -> Result<()> {
     let live = routes.first().map(|r| r.live.clone()).ok_or("collector")?;
     let traffic = live.lock().map_err(|_| "collector")?.traffic.clone();
     let stats = &traffic.acquisition;
     let mut pace = Pace::default();
     let random = RandomState::new();
+    let mut last_discovery: Option<Instant> = None;
     let mut previous = Work::History;
     let mut cache = Vec::<acquire::Ledger>::new();
     while !stop.load(Ordering::Acquire) {
@@ -328,10 +421,26 @@ pub(super) fn backfill(s: &Shared, routes: &mut [Routes], stop: &AtomicBool) -> 
         for l in &cache {
             size = size.min((n - l.header.sequence()) as usize);
         }
+        let mut delegate = false;
         {
-            let c = live.lock().map_err(|_| "collector")?;
+            let mut c = live.lock().map_err(|_| "collector")?;
             let at = Instant::now();
             routes.sort_by_key(|r| c.peers.history_rank(&r.peers, n, at));
+            if work == Work::History && c.peers.history_rank(&routes[0].peers, n, at) != 0 {
+                delegate = c.peers.providers(n) > 0;
+                if pace.failures >= 2
+                    && last_discovery
+                        .is_none_or(|t| at.duration_since(t) >= Duration::from_secs(60))
+                    && let Some(addr) = c.peers.claim(Some(n))
+                {
+                    last_discovery = Some(at);
+                    let lane = &mut routes[0];
+                    lane.cursor = lane.peers.len();
+                    lane.peers.push(addr);
+                    lane.session = None;
+                    stats.discovered.fetch_add(1, Relaxed);
+                }
+            }
             let available = routes
                 .iter()
                 .take_while(|r| c.peers.history_rank(&r.peers, n, at) < 3)
@@ -340,15 +449,33 @@ pub(super) fn backfill(s: &Shared, routes: &mut [Routes], stop: &AtomicBool) -> 
             size = size.min(available.max(1));
         }
         require(size > 0, "empty history plan")?;
-        ordered(
-            &mut routes[..size],
-            |i, r| counts.attempt(|| fetch(r, n - i as u32, (i == 0).then_some(hash), work)),
-            |i, result| {
-                batch.accept(i, result, counts, &mut cache, |l| {
-                    commit(s, &live, stop, l, work)
-                })
-            },
-        )?;
+        if delegate {
+            size = 1;
+        }
+        let mut borrowed = false;
+        if delegate && let Some(result) = discovery.offer(n, hash, Duration::from_millis(175)) {
+            borrowed = true;
+            let result = counts.attempt(|| result);
+            batch.accept(0, result, counts, &mut cache, |l| {
+                commit(s, &live, stop, l, work)
+            })?;
+        } else {
+            if delegate
+                && (stop.load(Ordering::Acquire)
+                    || !matches!(plan(s,&live,&mut false)?,Some(p) if p.n==n && p.work==work && p.hash==hash))
+            {
+                continue;
+            }
+            ordered(
+                &mut routes[..size],
+                |i, r| counts.attempt(|| fetch(r, n - i as u32, (i == 0).then_some(hash), work)),
+                |i, result| {
+                    batch.accept(i, result, counts, &mut cache, |l| {
+                        commit(s, &live, stop, l, work)
+                    })
+                },
+            )?;
+        }
         counts.finish(started.elapsed(), batch.failed.is_some());
         let jitter = random.hash_one(started);
         let delay = pace.retry(batch.committed, batch.failed.is_some(), jitter);
@@ -357,7 +484,8 @@ pub(super) fn backfill(s: &Shared, routes: &mut [Routes], stop: &AtomicBool) -> 
                 stats.history_progress(false, Instant::now());
             }
             // Keep healthy prefixes in place. Only demote the route that failed.
-            if reason == Failure::Hash
+            if !borrowed
+                && reason == Failure::Hash
                 && let Some(session) = &routes[i].session
                 && let Ok(addr) = session.stream.get_ref().0.peer_addr()
             {
@@ -366,8 +494,10 @@ pub(super) fn backfill(s: &Shared, routes: &mut [Routes], stop: &AtomicBool) -> 
                     .peers
                     .outcome(addr, false, started.elapsed());
             }
-            routes[i].session = None;
-            routes[i..].rotate_left(1);
+            if !borrowed {
+                routes[i].session = None;
+                routes[i..].rotate_left(1);
+            }
             routes[0].log.event(
                 Info,
                 "InboundLedger",
@@ -410,6 +540,30 @@ pub(super) fn wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observer_job_has_one_owner() {
+        let d = Discovery::default();
+        let hash = xrplite::RawLedgerHeader::try_from(&[0u8; 118][..])
+            .unwrap()
+            .hash();
+        assert!(d.offer(9, hash, Duration::ZERO).is_none());
+        assert!(d.claim(9).is_none());
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| d.offer(10, hash, Duration::from_secs(3)));
+            let start = Instant::now();
+            while d.wanted.load(Ordering::Acquire) == 0 && start.elapsed() < Duration::from_secs(2)
+            {
+                std::thread::yield_now();
+            }
+            assert!(d.claim(9).is_none());
+            let request = d.claim(10).unwrap();
+            assert_eq!(request.hash, hash);
+            assert!(d.claim(10).is_none());
+            assert!(request.reply.send(Err("observer failure".into())).is_ok());
+            assert!(job.join().unwrap().unwrap().is_err());
+        });
+    }
 
     #[test]
     fn disabled_optional_history_preserves_joins_and_repairs() {
