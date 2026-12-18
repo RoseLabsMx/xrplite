@@ -363,6 +363,11 @@ impl Request {
     }
 }
 impl Provider {
+    pub(crate) fn decoding(&self, n: u32) -> bool {
+        self.download.partial.as_ref().is_some_and(|(s, v)| {
+            v.len() == s.size as usize && n >= s.first && n - s.first < s.count
+        })
+    }
     pub(crate) fn pause(&mut self, reason: &str) {
         self.budget.serial();
         if reason == "memory pressure" {
@@ -508,9 +513,7 @@ impl Provider {
             self.diag.stage = "overlapping segment range";
             self.dispatch(req, n, stats)?;
         }
-        let decoding = self.download.partial.as_ref().is_some_and(|(s, v)| {
-            v.len() == s.size as usize && n >= s.first && n - s.first < s.count
-        });
+        let decoding = self.decoding(n);
         let start = Instant::now();
         self.diag.stage = "segment verification";
         if let Some(body) = self.download.cached(n, hash, &mut active)? {

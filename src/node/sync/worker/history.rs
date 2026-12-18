@@ -534,6 +534,23 @@ fn heavy_cooldown_survives_socket_rotation() {
     ));
 }
 
+// A large segment can span a ledger close. Yield without discarding the
+// decoder stack only while live acquisition is the sole blocker. Replan
+// without holding either lock across sleeps. Other blockers cancel at once.
+fn decode_checkpoint(mut eligible: impl FnMut(&mut bool) -> bool, mut wait: impl FnMut()) -> bool {
+    for turn in 0..=200 {
+        let mut live_priority = false;
+        if eligible(&mut live_priority) {
+            return true;
+        }
+        if !live_priority || turn == 200 {
+            return false;
+        }
+        wait();
+    }
+    false
+}
+
 pub(super) fn backfill(
     s: &Shared,
     routes: &mut [Routes],
@@ -621,17 +638,31 @@ pub(super) fn backfill(
             }
             continue;
         }
-        let current = || {
+        let eligible = |priority: &mut bool| {
             !stop.load(Ordering::Acquire)
-                && matches!(plan(s,&live,&mut false), Ok(Some(p)) if p.child==target.child && p.work==work)
+                && matches!(plan(s, &live, priority), Ok(Some(p)) if p.child==target.child && p.work==work)
         };
+        let current = || eligible(&mut false);
         if work == Work::History
             && cache.is_empty()
             && let Some(provider) = provider.as_mut()
         {
             use network::xrpla::Step;
             provider.prefetch_floor = prefetch_floor.max(1);
-            match provider.step(n, hash, stats, current) {
+            let decoding = provider.decoding(n);
+            let checkpoint = || {
+                if !decoding {
+                    return current();
+                }
+                decode_checkpoint(eligible, || {
+                    let start = Instant::now();
+                    pause(50, stop, || false);
+                    counts
+                        .priority_ms
+                        .fetch_add(start.elapsed().as_millis() as u64, Relaxed);
+                })
+            };
+            match provider.step(n, hash, stats, checkpoint) {
                 Step::Ready(body) => {
                     if staged
                         .push(
@@ -874,6 +905,38 @@ pub(super) fn wait(
 mod tests {
     use super::*;
 
+    #[test]
+    fn decoder_resumes_only_after_transient_live_work() {
+        for allowed in [false, true] {
+            let mut rounds = 0;
+            let mut sleeps = 0;
+            assert_eq!(
+                decode_checkpoint(
+                    |priority| {
+                        rounds += 1;
+                        *priority = rounds <= 3;
+                        !*priority && allowed
+                    },
+                    || sleeps += 1
+                ),
+                allowed
+            );
+            assert_eq!(sleeps, 3);
+        }
+        assert!(!decode_checkpoint(
+            |_| false,
+            || panic!("non-live blocker must cancel")
+        ));
+        let mut sleeps = 0;
+        assert!(!decode_checkpoint(
+            |priority| {
+                *priority = true;
+                false
+            },
+            || sleeps += 1
+        ));
+        assert_eq!(sleeps, 200);
+    }
     #[test]
     fn observer_job_has_one_owner() {
         let d = Discovery::default();
