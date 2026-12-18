@@ -138,6 +138,19 @@ fn metrics(state: &Shared) -> Result<String> {
         writeln!(out, "xrplite_available_bytes {}", journal::space(&root)?)?;
     }
     if let Some(t) = traffic {
+        for (key, value) in [
+            ("frames", &t.vote_frames),
+            ("cache_hits", &t.vote_hits),
+            ("verify_ns", &t.verify_ns),
+            ("lock_ns", &t.lock_ns),
+            ("collect_ns", &t.collect_ns),
+        ] {
+            writeln!(
+                out,
+                "xrplite_vote_{key}_total {}",
+                value.load(Ordering::Relaxed)
+            )?;
+        }
         t.acquisition.render(&mut out)?;
         t.latency.render(&mut out)?;
         if let Ok(periodic) = t.periodic.lock() {

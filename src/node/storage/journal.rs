@@ -487,3 +487,40 @@ fn packing_preserves_guard_and_survives_interruptions() {
         assert!(Journal::open(&p, |_| panic!("corrupt")).is_err());
     }
 }
+
+#[test]
+#[ignore = "disposable vote-sized guarded append profile"]
+fn vote_append_profile() {
+    let d = crate::support::Paths::new();
+    let p = policy::Policy {
+        root: d.0.clone(),
+        guard: d.1.clone(),
+        count: 360000,
+        days: 15,
+        freshness: 900,
+        floor: 21,
+        rounds: 2,
+    };
+    let mut j = Journal::open(&p, |_| Ok(())).unwrap();
+    let sample = include_bytes!("../../../tests/fixtures/109037289.val");
+    let mut durations = Vec::new();
+    for _ in 0..64 {
+        let start = Instant::now();
+        j.append(sample).unwrap();
+        durations.push(start.elapsed());
+    }
+    drop(j);
+    let mut replayed = 0;
+    Journal::open(&p, |entry| {
+        assert_eq!(entry, sample);
+        replayed += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(replayed, 64);
+    durations.sort_unstable();
+    eprintln!(
+        "64 guarded sample appends median {:?}, p95 {:?}",
+        durations[31], durations[60]
+    );
+}

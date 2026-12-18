@@ -118,8 +118,57 @@ impl Frame {
         }
     }
 }
+// Cache only the result of parsing and checking an exact signed byte string.
+// Never cache eligibility, receipt time, master resolution or a vote decision.
+#[derive(Default)]
+struct Signatures {
+    slots: std::sync::Mutex<std::collections::BTreeMap<u8, (Vec<u8>, Validation)>>,
+}
+impl Signatures {
+    fn verify(&self, raw: &[u8]) -> Option<(Validation, bool)> {
+        if raw.len() > Validation::MAX_BYTES {
+            return None;
+        }
+        let index = sha2::Sha256::digest(raw)[0];
+        if let Ok(slots) = self.slots.lock()
+            && let Some((prior, v)) = slots.get(&index)
+            && prior == raw
+        {
+            return Some((v.clone(), true));
+        }
+        let v = Validation::verify(raw).ok()?;
+        if let Ok(mut slots) = self.slots.lock() {
+            slots.insert(index, (raw.to_vec(), v.clone()));
+        }
+        Some((v, false))
+    }
+}
+#[test]
+fn signature_reuse() {
+    let cache = Signatures::default();
+    let raw = include_bytes!("../../../tests/fixtures/109037289.val");
+    assert!(!cache.verify(raw).unwrap().1);
+    let start = Instant::now();
+    for _ in 0..256 {
+        assert!(cache.verify(raw).unwrap().1);
+    }
+    let cached = start.elapsed();
+    let start = Instant::now();
+    for _ in 0..256 {
+        Validation::verify(raw).unwrap();
+    }
+    eprintln!(
+        "256 repeated signatures cached {cached:?}, independent {:?}",
+        start.elapsed()
+    );
+    let mut changed = raw.to_vec();
+    changed[8] ^= 1;
+    assert!(cache.verify(&changed).is_none());
+    assert!(cache.verify(&vec![0; Validation::MAX_BYTES + 1]).is_none());
+}
 #[derive(Default)]
 pub struct Stats {
+    traffic: Option<Arc<Traffic>>,
     pub live: Option<live::Shared>,
     frames: u32,
     pings: u32,
@@ -182,16 +231,34 @@ impl Stats {
             }
             41 => {
                 let f = Fields::parse(b, &[], &[1], 0)?;
-                if let Ok(v) = Validation::verify(f.get(1)?) {
+                let raw = f.get(1)?;
+                let start = Instant::now();
+                let verified = if let Some(traffic) = &self.traffic {
+                    traffic.signatures.verify(raw)
+                } else {
+                    Validation::verify(raw).ok().map(|v| (v, false))
+                };
+                if let Some((v, cached)) = verified {
                     self.validations += 1;
                     if v.is_full() && v.current(now()?, now()?) {
                         self.hint = Some(v.sequence());
                         if let Some(c) = &self.live {
-                            c.lock().map_err(|_| "live evidence lock")?.receive_vote(
-                                v,
-                                now()?,
-                                f.get(1)?,
-                            )?;
+                            let checked = Instant::now();
+                            let mut collector = c.lock().map_err(|_| "live evidence lock")?;
+                            let acquired = Instant::now();
+                            collector.receive_vote(v, now()?, raw)?;
+                            let stats = &collector.traffic;
+                            stats.vote_frames.fetch_add(1, Relaxed);
+                            stats.vote_hits.fetch_add(u64::from(cached), Relaxed);
+                            stats
+                                .verify_ns
+                                .fetch_add((checked - start).as_nanos() as u64, Relaxed);
+                            stats
+                                .lock_ns
+                                .fetch_add((acquired - checked).as_nanos() as u64, Relaxed);
+                            stats
+                                .collect_ns
+                                .fetch_add(acquired.elapsed().as_nanos() as u64, Relaxed);
                         }
                     }
                 } else {
@@ -260,6 +327,12 @@ pub fn transport<T>(r: Result<T>) -> Result<T> {
 
 #[derive(Default)]
 pub struct Traffic {
+    signatures: Signatures,
+    pub vote_frames: AtomicU64,
+    pub vote_hits: AtomicU64,
+    pub verify_ns: AtomicU64,
+    pub lock_ns: AtomicU64,
+    pub collect_ns: AtomicU64,
     pub acquisition: Acquisition,
     pub notifications: rpc::server::Signals,
     pub latency: telemetry::latency::Latency,
@@ -391,6 +464,7 @@ impl Session {
         }
     }
     pub fn monitor(&mut self, traffic: Arc<Traffic>) {
+        self.stats.traffic = Some(traffic.clone());
         self.connection = Some(Connection::new(traffic));
     }
     // Preserve the TLS stream across bounded observation windows.
@@ -402,6 +476,7 @@ impl Session {
     fn reset_window(&mut self) {
         self.window = Instant::now() + Duration::from_secs(60);
         self.stats = Stats {
+            traffic: self.stats.traffic.take(),
             live: self.stats.live.take(),
             ..Stats::default()
         };

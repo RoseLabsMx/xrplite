@@ -169,7 +169,7 @@ fn parse(mut bytes: &[u8], template: Template) -> Result<Fields<'_>, Error> {
 }
 
 /// A valid signature, with no statement about the signer's authority.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Validation {
     sequence: u32,
     hash: LedgerHash,
