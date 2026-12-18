@@ -61,3 +61,5 @@ in_flight=1
 ```
 
 The request ceiling is 1–15 per second, with no catch-up credit. The response budget is 1–134217728 payload bytes/s amortized with one bounded response of burst capacity. Account separately for TLS and transport overhead. One outstanding request is supported. HTTPS and WSS RPC require a root URL. Archive mode uses an HTTPS base path and an additional `publisher_key` of 32 bytes in hexadecimal, verified out of band. URLs with credentials or query strings are rejected. Do not duplicate this service through fallback aliases. Optional history must be enabled and a dedicated lane available. Keep these settings out of shipped configurations.
+
+RPC mode keeps a single HTTPS client or WebSocket open. It requests exactly the next missing sequence and treats unavailable replies as range misses, avoiding extra polling. A successful reply needs an explicit validated flag, matching full binary transaction data and the expected parent hash. The local guarded child remains authoritative. HTTP access denial or invalid ledger contents suspend this source until restart. Transient failures return work to paced overlay acquisition.

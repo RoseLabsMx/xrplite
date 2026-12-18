@@ -464,13 +464,7 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
         return Ok(());
     }
     let log = cfg.log;
-    if cfg.xrpla.is_some() {
-        log.event(
-            Level::Warn,
-            "Backfill",
-            format_args!("XRPLA transport inactive pending integration"),
-        );
-    }
+
     if op == "compact" {
         require(
             p.root.join("observations").is_file(),
@@ -578,6 +572,7 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
                             stop.clone(),
                             cfg.outbound - usize::from(cfg.account_proofs),
                             cfg.history_fetch_packs,
+                            cfg.xrpla,
                         );
                     }
                 }

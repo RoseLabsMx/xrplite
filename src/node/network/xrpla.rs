@@ -152,3 +152,199 @@ mod tests {
         assert_eq!(cfg.url.host(), Some("example.org"));
     }
 }
+
+use super::transport;
+use std::sync::atomic::Ordering::Relaxed;
+use telemetry::acquisition::Acquisition;
+use xrplite::{
+    LedgerHash,
+    ingest::{MAX_RESPONSE_BYTES, compare_body_network},
+};
+pub(crate) enum Step {
+    Ready(acquire::Ledger),
+    Wait(u64),
+    Fallback,
+}
+pub(crate) struct Provider {
+    config: Config,
+    budget: Budget,
+    agent: Option<ureq::Agent>,
+    socket: Option<Box<fallback::Socket>>,
+}
+fn retry(value: &str) -> u64 {
+    if let Ok(seconds) = value.trim().parse::<u64>() {
+        return seconds;
+    }
+    // Invalid Retry-After must never cause a premature retry.
+    jiff::fmt::rfc2822::parse(value)
+        .map(|date| {
+            date.timestamp()
+                .as_second()
+                .saturating_sub(jiff::Timestamp::now().as_second())
+                .max(0) as u64
+                + 1
+        })
+        .unwrap_or(u64::MAX)
+}
+fn checked(raw: &[u8], n: u32, expected: LedgerHash) -> Result<acquire::Ledger> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        result: Claim,
+    }
+    #[derive(serde::Deserialize)]
+    struct Claim {
+        validated: bool,
+    }
+    require(
+        serde_json::from_slice::<Envelope>(raw)?.result.validated,
+        "unvalidated provider result",
+    )?;
+    let body = compare_body_network(raw, n, Some(0)).map_err(|_| "invalid XRPLA ledger")?;
+    body.header.check_hash(expected)?;
+    Ok(acquire::Ledger {
+        header: body.header,
+        rows: body.rows,
+    })
+}
+impl Provider {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            budget: Budget::new(Instant::now()),
+            agent: None,
+            socket: None,
+        }
+    }
+    pub fn quarantine(&mut self) {
+        self.budget.disabled = true;
+        self.agent = None;
+        self.socket = None;
+    }
+    fn rpc(&mut self, n: u32) -> Result<Vec<u8>> {
+        let uri = &self.config.url;
+        if uri.scheme_str() == Some("wss") {
+            if self.socket.is_none() {
+                self.socket = Some(Box::new(fallback::connect(uri)?));
+            }
+            return fallback::exchange(self.socket.as_mut().ok_or("no socket")?, n);
+        }
+        if self.agent.is_none() {
+            self.agent = Some(fallback::https(uri)?);
+        }
+        transport::send_ledger(
+            self.agent.as_ref().ok_or("no agent")?,
+            uri,
+            n,
+            |code, after| {
+                self.budget.failed(
+                    Instant::now(),
+                    after.map(retry),
+                    matches!(code, 301..=399 | 401 | 403),
+                );
+            },
+        )
+        .map_err(|_| "XRPLA request refused".into())
+    }
+    pub fn step(&mut self, n: u32, hash: LedgerHash, stats: &Acquisition) -> Step {
+        let now = Instant::now();
+        if self.config.publisher.is_some() || self.budget.disabled {
+            return Step::Fallback;
+        }
+        if !self.budget.reserve(&self.config, now) {
+            if self.budget.failures > 0 {
+                return Step::Fallback;
+            }
+            return Step::Wait(
+                self.budget.next.saturating_duration_since(now).as_millis() as u64 + 1,
+            );
+        }
+        stats.rpc_starts.fetch_add(1, Relaxed);
+        let failures = self.budget.failures;
+        let result = self.rpc(n);
+        self.budget.charge(
+            &self.config,
+            now,
+            result.as_ref().map_or(MAX_RESPONSE_BYTES, Vec::len),
+        );
+        if let Ok(raw) = result {
+            stats.rpc_bytes.fetch_add(raw.len() as u64, Relaxed);
+            if let Ok(body) = checked(&raw, n, hash) {
+                self.budget.failures = 0;
+                return Step::Ready(body);
+            }
+            // Explicit RPC errors can report temporary load or missing ranges.
+            // A success envelope failing verification disables this provider.
+            #[derive(serde::Deserialize)]
+            struct Reply {
+                result: Status,
+            }
+            #[derive(serde::Deserialize)]
+            struct Status {
+                status: String,
+            }
+            if !serde_json::from_slice::<Reply>(&raw).is_ok_and(|r| r.result.status == "error") {
+                self.quarantine();
+            }
+        }
+        self.agent = None;
+        self.socket = None;
+        stats.source_failures.fetch_add(1, Relaxed);
+        if failures == self.budget.failures {
+            self.budget.failed(Instant::now(), None, false)
+        }
+        Step::Fallback
+    }
+}
+#[test]
+fn retry_policy() {
+    assert_eq!(retry("120"), 120);
+    assert_eq!(retry("Wed, 21 Oct 2015 07:28:00 GMT"), 1);
+    assert_eq!(retry("nonsense"), u64::MAX);
+}
+
+#[cfg(test)]
+fn fixture() -> (Vec<u8>, LedgerHash) {
+    let mut lines = include_str!("../../../tests/fixtures/109037289.txt").lines();
+    let mut top = lines.next().unwrap().split_whitespace();
+    let header = top.next().unwrap();
+    let hash = top.next().unwrap();
+    let tx: Vec<_> = lines
+        .map(|row| {
+            let mut parts = row.split_whitespace();
+            serde_json::json!({"tx_blob":parts.next(),"meta_blob":parts.next(),"hash":parts.next()})
+        })
+        .collect();
+    let response = serde_json::json!({"result":{"status":"success","ledger_index":109037289,"ledger_hash":hash,"validated":true,
+        "ledger":{"closed":true,"ledger_data":header,"transactions":tx}}});
+    (
+        serde_json::to_vec(&response).unwrap(),
+        hash.parse().unwrap(),
+    )
+}
+#[test]
+fn correlated_transports() {
+    let (raw, hash) = fixture();
+    let n = 109037289;
+    let a = checked(&raw, n, hash).unwrap();
+    let mut obj: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    obj["result"].as_object_mut().unwrap().remove("status");
+    obj["status"] = "success".into();
+    obj["id"] = n.into();
+    obj["type"] = "response".into();
+    let ws = serde_json::to_vec(&obj).unwrap();
+    assert!(fallback::normalize(&ws, n + 1).is_err());
+    let b = checked(&fallback::normalize(&ws, n).unwrap(), n, hash).unwrap();
+    assert_eq!(a.rows, b.rows);
+    assert_eq!(a.rows.len(), 83);
+    assert!(checked(&raw, n, a.header.parent_hash()).is_err());
+    assert!(checked(&raw, n + 1, hash).is_err());
+    obj["result"]["validated"] = false.into();
+    assert!(
+        checked(
+            &fallback::normalize(&serde_json::to_vec(&obj).unwrap(), n).unwrap(),
+            n,
+            hash
+        )
+        .is_err()
+    );
+}

@@ -31,16 +31,34 @@ fn classify(error: ureq::Error) -> FetchError {
 }
 
 pub(super) fn fetch(agent: &Agent, uri: &Uri, sequence: u32) -> Result<Vec<u8>, FetchError> {
+    send_ledger(agent, uri, sequence, |_, _| {})
+}
+pub(super) fn send_ledger(
+    agent: &Agent,
+    uri: &Uri,
+    sequence: u32,
+    mut rejection: impl FnMut(u16, Option<&str>),
+) -> Result<Vec<u8>, FetchError> {
     let request = format!(
         r#"{{"method":"ledger","params":[{{"api_version":2,"ledger_index":{sequence},"binary":true,"transactions":true,"expand":true}}]}}"#
     );
     let mut response = agent
         .post(uri.clone())
+        .config()
+        .http_status_as_error(false)
+        .build()
         .header("Content-Type", "application/json")
         .header("Accept-Encoding", "identity")
         .send(request.as_bytes())
         .map_err(classify)?;
     if response.status() != 200 {
+        rejection(
+            response.status().as_u16(),
+            response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+        );
         return Err(FetchError::Http(response.status().as_u16()));
     }
     let headers = response.headers();

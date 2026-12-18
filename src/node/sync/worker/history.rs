@@ -481,6 +481,7 @@ fn pack_on(
 #[test]
 fn heavy_cooldown_survives_socket_rotation() {
     let mut heavy = Heavy::default();
+
     let start = Instant::now();
     let mut a: SocketAddr = "192.0.2.1:51235".parse().unwrap();
     assert!(heavy.reserve(a, start));
@@ -499,6 +500,7 @@ pub(super) fn backfill(
     stop: &AtomicBool,
     discovery: &Discovery,
     packs: bool,
+    source: Option<network::xrpla::Config>,
 ) -> Result<()> {
     let live = routes.first().map(|r| r.live.clone()).ok_or("collector")?;
     let traffic = live.lock().map_err(|_| "collector")?.traffic.clone();
@@ -509,6 +511,7 @@ pub(super) fn backfill(
     let mut previous = Work::History;
     let mut cache = Vec::<acquire::Ledger>::new();
     let mut staged = Window::default();
+    let mut provider = source.map(network::xrpla::Provider::new);
     let mut heavy = Heavy::default();
     while !stop.load(Ordering::Acquire) {
         let mut priority = false;
@@ -569,6 +572,41 @@ pub(super) fn backfill(
             }
             staged.0.clear();
             continue;
+        }
+        if work == Work::History
+            && cache.is_empty()
+            && let Some(provider) = provider.as_mut()
+        {
+            use network::xrpla::Step;
+            match provider.step(n, hash, stats) {
+                Step::Ready(body) => {
+                    if staged
+                        .push(
+                            target.child,
+                            body,
+                            &stats.rpc_commits,
+                            Instant::now(),
+                            &stats.staged_peak,
+                        )
+                        .is_err()
+                    {
+                        provider.quarantine();
+                        stats.source_failures.fetch_add(1, Relaxed);
+                    }
+                    continue;
+                }
+                Step::Wait(ms) => {
+                    pause(ms.min(100), stop, || false);
+                    continue;
+                }
+                Step::Fallback => {
+                    if stop.load(Ordering::Acquire)
+                        || !matches!(plan(s,&live,&mut false)?,Some(p) if p.child==target.child && p.work==work)
+                    {
+                        continue;
+                    }
+                }
+            }
         }
         if packs && work == Work::History && cache.is_empty() && pace.failures == 0 {
             let chosen = {

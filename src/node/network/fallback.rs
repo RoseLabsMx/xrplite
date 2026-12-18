@@ -51,7 +51,7 @@ struct Response<'a> {
     #[serde(rename = "warning")]
     _warning: Option<serde::de::IgnoredAny>,
 }
-fn normalize(b: &[u8], seq: u32) -> Result<Vec<u8>> {
+pub(super) fn normalize(b: &[u8], seq: u32) -> Result<Vec<u8>> {
     let r: Response = serde_json::from_slice(b)?;
     require(
         r.api_version.is_none_or(|v| v == 2)
@@ -69,7 +69,9 @@ fn normalize(b: &[u8], seq: u32) -> Result<Vec<u8>> {
         .ok_or("expected object")?;
     Ok(format!(r#"{{"result":{{"status":"success",{inner}}}}}"#).into_bytes())
 }
-fn ws(uri: &Uri, seq: u32) -> Result<Vec<u8>> {
+pub(super) type Socket =
+    tungstenite::WebSocket<rustls::StreamOwned<rustls::ClientConnection, peer::Timed>>;
+pub(super) fn connect(uri: &Uri) -> Result<Socket> {
     let host = uri.host().ok_or("no host")?;
     let addr = peer::resolve(host, uri.port_u16().unwrap_or(443))?
         .into_iter()
@@ -91,8 +93,16 @@ fn ws(uri: &Uri, seq: u32) -> Result<Vec<u8>> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_RESPONSE_BYTES))
         .max_frame_size(Some(MAX_RESPONSE_BYTES));
-    let (mut socket, _) = client_with_config(uri.to_string(), tls, Some(config))
+    let (socket, _) = client_with_config(uri.to_string(), tls, Some(config))
         .map_err(|_| "websocket handshake")?;
+    Ok(socket)
+}
+fn ws(uri: &Uri, seq: u32) -> Result<Vec<u8>> {
+    let mut socket = connect(uri)?;
+    exchange(&mut socket, seq)
+}
+pub(super) fn exchange(socket: &mut Socket, seq: u32) -> Result<Vec<u8>> {
+    socket.get_mut().sock.1 = Instant::now() + Duration::from_secs(20);
     socket.send(Message::text(format!(r#"{{"command":"ledger","id":{seq},"ledger_index":{seq},"transactions":true,"expand":true,"binary":true,"api_version":2}}"#)))?;
     for _ in 0..8 {
         match socket.read()? {

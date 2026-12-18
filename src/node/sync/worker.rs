@@ -812,6 +812,7 @@ pub fn autonomous(
     stop: Arc<AtomicBool>,
     limit: usize,
     packs: bool,
+    source: Option<network::xrpla::Config>,
 ) -> Result<()> {
     // With enough seeds keep a spare address in each acquisition route.
     // Peer advertisements can fill remaining observation slots.
@@ -848,7 +849,7 @@ pub fn autonomous(
             session: None,
         };
         let lanes = workers.len().saturating_sub(2).min(3);
-        if lanes == 0 && packs {
+        if lanes == 0 && (packs || source.is_some()) {
             r.log.event(
                 Warn,
                 "Backfill",
@@ -871,7 +872,7 @@ pub fn autonomous(
             let state = s.clone();
             let flag = stop.clone();
             Some(scope.spawn(move || {
-                let result = backfill(&state, &mut routes, &flag, discovery, packs);
+                let result = backfill(&state, &mut routes, &flag, discovery, packs, source);
                 flag.store(true, Ordering::Release);
                 result
             }))
