@@ -325,7 +325,7 @@ impl Provider {
         if !active() {
             return Ok(Step::Wait(50));
         }
-        if !self.budget.reserve(&self.config, now) {
+        if !self.budget.reserve(now) {
             return Ok(if self.budget.failures > 0 {
                 Step::Fallback
             } else {
@@ -335,11 +335,8 @@ impl Provider {
         stats.archive_starts.fetch_add(1, Relaxed);
         let failures = self.budget.failures;
         let result = self.get(&req);
-        self.budget.charge(
-            &self.config,
-            now,
-            result.as_ref().map_or(req.limit, Vec::len),
-        );
+        self.budget
+            .charge(now, result.as_ref().map_or(req.limit, Vec::len));
         match result {
             Ok(bytes) => {
                 stats.archive_bytes.fetch_add(bytes.len() as u64, Relaxed);

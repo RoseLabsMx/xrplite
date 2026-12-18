@@ -5,22 +5,9 @@ use ureq::http::Uri;
 pub(crate) struct Config {
     pub url: Uri,
     pub publisher: Option<[u8; 32]>,
-    interval: Duration,
-    bytes: u64,
 }
 impl Config {
-    pub fn parse(
-        mode: &str,
-        url: &str,
-        rate: u32,
-        bytes: u64,
-        key: Option<&str>,
-        fallbacks: &[String],
-    ) -> Result<Self> {
-        require(
-            (1..=15).contains(&rate) && (1..=128 << 20).contains(&bytes),
-            "XRPLA budget",
-        )?;
+    pub fn parse(mode: &str, url: &str, key: Option<&str>, fallbacks: &[String]) -> Result<Self> {
         let uri: Uri = url.parse().map_err(|_| "invalid XRPLA URL")?;
         let host = uri.host().ok_or("XRPLA host")?;
         require(
@@ -72,13 +59,13 @@ impl Config {
         Ok(Self {
             url: uri,
             publisher,
-            interval: Duration::from_nanos(1_000_000_000u64.div_ceil(rate as u64)),
-            bytes,
         })
     }
 }
 
-pub(crate) struct Budget {
+struct Budget {
+    interval: Duration,
+    bytes: u64,
     next: Instant,
     failures: u32,
     disabled: bool,
@@ -87,22 +74,26 @@ pub(crate) struct Budget {
 impl Budget {
     pub fn new(t: Instant) -> Self {
         Self {
+            interval: Duration::from_secs(1),
+            bytes: 1 << 20,
             next: t,
             failures: 0,
             disabled: false,
             jitter: RandomState::new(),
         }
     }
-    pub fn reserve(&mut self, c: &Config, t: Instant) -> bool {
+    pub fn reserve(&mut self, t: Instant) -> bool {
         if self.disabled || t < self.next {
             return false;
         }
-        self.next = t + c.interval;
+        self.next = t + self.interval;
         true
     }
     // One response in flight. Pay for all received bytes before another start.
-    pub fn charge(&mut self, c: &Config, start: Instant, len: usize) {
-        let ns = (len as u64).saturating_mul(1_000_000_000).div_ceil(c.bytes);
+    pub fn charge(&mut self, start: Instant, len: usize) {
+        let ns = (len as u64)
+            .saturating_mul(1_000_000_000)
+            .div_ceil(self.bytes);
         if let Some(due) = start.checked_add(Duration::from_nanos(ns)) {
             self.next = self.next.max(due)
         } else {
@@ -127,7 +118,7 @@ mod tests {
     #[test]
     fn provider_limits() {
         let url = "https://example.org/";
-        let config = |url: &str, rate| Config::parse("rpc", url, rate, 1000, None, &[]);
+        let config = |url: &str| Config::parse("rpc", url, None, &[]);
         for bad in [
             "http://example.org/",
             "https://x@y/",
@@ -135,22 +126,21 @@ mod tests {
             "https://x/?a",
             "https://x/path",
         ] {
-            assert!(config(bad, 1).is_err())
+            assert!(config(bad).is_err())
         }
-        assert!(config(url, 16).is_err());
-        assert!(Config::parse("rpc", url, 1, 1, None, &["wss://EXAMPLE.org/".into()]).is_err());
-        let cfg = config(url, 10).unwrap();
+        assert!(Config::parse("rpc", url, None, &["wss://EXAMPLE.org/".into()]).is_err());
+        let cfg = config(url).unwrap();
         let t = Instant::now();
         let mut b = Budget::new(t);
-        assert!(b.reserve(&cfg, t));
-        assert!(!b.reserve(&cfg, t));
-        b.charge(&cfg, t, 2000);
-        assert!(!b.reserve(&cfg, t + Duration::from_secs(1)));
+        assert!(b.reserve(t));
+        assert!(!b.reserve(t));
+        b.charge(t, 2 << 20);
+        assert!(!b.reserve(t + Duration::from_secs(1)));
         b.failed(t, Some(30), false);
-        assert!(!b.reserve(&cfg, t + Duration::from_secs(29)));
-        assert!(b.reserve(&cfg, t + Duration::from_secs(30)));
+        assert!(!b.reserve(t + Duration::from_secs(29)));
+        assert!(b.reserve(t + Duration::from_secs(30)));
         b.failed(t, None, true);
-        assert!(!b.reserve(&cfg, t + Duration::from_secs(600)));
+        assert!(!b.reserve(t + Duration::from_secs(600)));
         assert!(cfg.publisher.is_none());
         assert_eq!(cfg.url.host(), Some("example.org"));
     }
@@ -286,7 +276,7 @@ impl Provider {
                 }
             };
         }
-        if !self.budget.reserve(&self.config, now) {
+        if !self.budget.reserve(now) {
             if self.budget.failures > 0 {
                 return Step::Fallback;
             }
@@ -297,11 +287,8 @@ impl Provider {
         stats.rpc_starts.fetch_add(1, Relaxed);
         let failures = self.budget.failures;
         let result = self.rpc(n);
-        self.budget.charge(
-            &self.config,
-            now,
-            result.as_ref().map_or(MAX_RESPONSE_BYTES, Vec::len),
-        );
+        self.budget
+            .charge(now, result.as_ref().map_or(MAX_RESPONSE_BYTES, Vec::len));
         if let Ok(raw) = result {
             stats.rpc_bytes.fetch_add(raw.len() as u64, Relaxed);
             if let Ok(body) = checked(&raw, n, hash) {
@@ -390,15 +377,17 @@ fn correlated_transports() {
 fn mock_rpc_capacity() {
     let (raw, hash) = fixture();
     for latency in [0, 50, 200] {
-        let config = Config::parse("rpc", "https://example.org/", 15, 64 << 20, None, &[]).unwrap();
         let start = Instant::now();
         let mut b = Budget::new(start);
+        // Historical offline comparison only. Never applied to a network source.
+        b.interval = Duration::from_nanos(1_000_000_000u64.div_ceil(15));
+        b.bytes = 64 << 20;
         for _ in 0..20 {
             std::thread::sleep(b.next.saturating_duration_since(Instant::now()));
             let t = Instant::now();
-            assert!(b.reserve(&config, t));
+            assert!(b.reserve(t));
             std::thread::sleep(Duration::from_millis(latency));
-            b.charge(&config, t, raw.len());
+            b.charge(t, raw.len());
             assert_eq!(checked(&raw, 109037289, hash).unwrap().rows.len(), 83);
         }
         std::thread::sleep(b.next.saturating_duration_since(Instant::now()));

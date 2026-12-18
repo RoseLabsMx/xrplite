@@ -238,9 +238,8 @@ pub fn reason(e: &(dyn std::error::Error + 'static)) -> &'static str {
             "[xrpla] use a public URL without credentials, query or fragment"
         }
         "duplicate history provider" => "[xrpla] cannot share a host with [fallback]",
-        "one XRPLA request at a time" => "[xrpla] set in_flight=1",
-        "XRPLA budget" => {
-            "[xrpla] requests_per_second must be 1–15 and bytes_per_second 1–134217728"
+        "automatic XRPLA pacing" => {
+            "[xrpla] pacing is automatic. Keep only mode, url and (for archive) publisher_key"
         }
         "unknown XRPLA option" => "unknown [xrpla] option. See docs/configuration.md",
         "missing sites"

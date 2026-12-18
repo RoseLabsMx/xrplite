@@ -123,15 +123,21 @@ fn parse(
             let mut values = options(lines)?;
             let mode = field(&mut values, "mode")?;
             let url = field(&mut values, "url")?;
-            let rate = field(&mut values, "requests_per_second")?.parse::<u32>()?;
-            let bytes = field(&mut values, "bytes_per_second")?.parse::<u64>()?;
             require(
-                field(&mut values, "in_flight")? == "1",
-                "one XRPLA request at a time",
+                ![
+                    "requests_per_second",
+                    "bytes_per_second",
+                    "in_flight",
+                    "auto_tune",
+                    "target_ledgers_per_second",
+                ]
+                .iter()
+                .any(|key| values.contains_key(*key)),
+                "automatic XRPLA pacing",
             )?;
             let key = values.remove("publisher_key");
             require(values.is_empty(), "unknown XRPLA option")?;
-            network::xrpla::Config::parse(&mode, &url, rate, bytes, key.as_deref(), &fallback)
+            network::xrpla::Config::parse(&mode, &url, key.as_deref(), &fallback)
         })
         .transpose()?;
     let keys = groups
@@ -608,16 +614,18 @@ fn history_source_selection() {
     let (original, _) = load(&path).unwrap();
     assert!(original.xrpla.is_none() && !original.history_fetch_packs);
     let enabled = defaults.replace("history_fetch_packs=false", "history_fetch_packs=true");
-    let provider = format!(
-        "{enabled}\n[xrpla]\nmode=rpc\nurl=https://example.org/\nrequests_per_second=1\nbytes_per_second=1048576\nin_flight=1\n"
-    );
+    let provider = format!("{enabled}\n[xrpla]\nmode=rpc\nurl=https://example.org/\n");
     std::fs::write(&path, &provider).unwrap();
     let (cfg, _) = load(&path).unwrap();
     assert!(cfg.history_fetch_packs && cfg.xrpla.is_some());
     for invalid in [
         provider.replace("mode=rpc", "mode=archive"),
-        provider.replace("in_flight=1", "in_flight=2"),
-        provider.replace("requests_per_second=1", "requests_per_second=0"),
+        format!("{provider}requests_per_second=1"),
+        format!("{provider}bytes_per_second=1048576"),
+        format!("{provider}in_flight=1"),
+        format!("{provider}auto_tune=true"),
+        format!("{provider}target_ledgers_per_second=15"),
+        format!("{provider}unknown=1"),
     ] {
         std::fs::write(&path, invalid).unwrap();
         assert!(load(&path).is_err());

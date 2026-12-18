@@ -14,11 +14,13 @@ fn xrpla_archive_errors_explain_transport_and_key_without_echoing_settings() {
         ("archive", "https", "bad-key", Some("64 hex digits")),
         ("rpc", "wss", key.as_str(), Some("remove publisher_key")),
         ("rpc", "wss", "", None),
+        ("rpc", "wss", "", Some("automatic")),
         ("archive", "https", key.as_str(), None),
     ] {
-        let mut cfg = format!(
-            "{base}\n[xrpla]\nmode={mode}\nurl={scheme}://example.org/\nrequests_per_second=1\nbytes_per_second=1048576\nin_flight=1\n"
-        );
+        let mut cfg = format!("{base}\n[xrpla]\nmode={mode}\nurl={scheme}://example.org/\n");
+        if expected == Some("automatic") {
+            cfg.push_str("requests_per_second=1\nbytes_per_second=1048576\nin_flight=1\n");
+        }
         if !publisher.is_empty() {
             cfg.push_str(&format!("publisher_key={publisher}\n"));
         }
