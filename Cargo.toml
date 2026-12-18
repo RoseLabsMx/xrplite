@@ -7,7 +7,7 @@ description = "A lightweight, read-only XRP Ledger node"
 license = "MIT"
 
 [dependencies]
-lz4_flex = { version = "=0.13.1", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+lz4_flex = { version = "=0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 rustix = { version = "=1.1.6", features = ["fs", "param", "event"] }
 jiff = { version = "=0.2.46", default-features = false, features = ["std"] }
 signal-hook = { version = "=0.3.18", default-features = false }
