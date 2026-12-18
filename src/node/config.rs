@@ -11,6 +11,7 @@ use std::{
 };
 use worker::{Routes, State};
 struct Settings {
+    xrpla: Option<network::xrpla::Config>,
     metrics: bool,
     early_header: bool,
     early_body: bool,
@@ -116,6 +117,23 @@ fn parse(
         fallback::endpoint(endpoint)?;
     }
 
+    let xrpla = groups
+        .remove("xrpla")
+        .map(|lines| -> Result<_> {
+            let mut values = options(lines)?;
+            let mode = field(&mut values, "mode")?;
+            let url = field(&mut values, "url")?;
+            let rate = field(&mut values, "requests_per_second")?.parse::<u32>()?;
+            let bytes = field(&mut values, "bytes_per_second")?.parse::<u64>()?;
+            require(
+                field(&mut values, "in_flight")? == "1",
+                "one XRPLA request at a time",
+            )?;
+            let key = values.remove("publisher_key");
+            require(values.is_empty(), "unknown XRPLA option")?;
+            network::xrpla::Config::parse(&mode, &url, rate, bytes, key.as_deref(), &fallback)
+        })
+        .transpose()?;
     let keys = groups
         .remove("validator_list_keys")
         .ok_or("missing publisher keys")?;
@@ -226,6 +244,7 @@ fn parse(
         "prometheus needs HTTP listener",
     )?;
     Ok(Settings {
+        xrpla,
         report_seconds,
         metrics,
         early_header,
@@ -445,6 +464,13 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
         return Ok(());
     }
     let log = cfg.log;
+    if cfg.xrpla.is_some() {
+        log.event(
+            Level::Warn,
+            "Backfill",
+            format_args!("XRPLA transport inactive pending integration"),
+        );
+    }
     if op == "compact" {
         require(
             p.root.join("observations").is_file(),

@@ -46,3 +46,18 @@ Paths must not contain parent traversal or symlink components. Keep the node, gu
 Omit list sections to use the two ordered [pinned keys](../src/node/policy.rs) and `https://vl.ripple.com/` and `https://unl.xrplf.org/`. To override sites, supply both `[validator_list_keys]` and `[validator_list_sites]` in matching order with the exact pinned keys, either inline or in a file named by `[validators_file]`. Put `[validator_list_threshold]` in the same location if used. Values 0 and 1 select the supported membership threshold of one. Both sites must still refresh.
 
 The [storage policy](storage.md) binds the publisher keys, both retention floors, list freshness, vote floor and bootstrap rounds at initialization.
+
+## Optional XRPLA provider
+
+Omit `[xrpla]` to disable. Only configure an endpoint with explicit permission and an appropriate bandwidth allowance. Use one provider per node. Example syntax with a reserved example domain follows.
+
+```ini
+[xrpla]
+mode=rpc
+url=https://example.org/
+requests_per_second=1
+bytes_per_second=1048576
+in_flight=1
+```
+
+The request ceiling is 1–15 per second, with no catch-up credit. The response budget is 1–134217728 payload bytes/s amortized with one bounded response of burst capacity. Account separately for TLS and transport overhead. One outstanding request is supported. HTTPS and WSS RPC require a root URL. Archive mode uses an HTTPS base path and an additional `publisher_key` of 32 bytes in hexadecimal, verified out of band. URLs with credentials or query strings are rejected. Do not duplicate this service through fallback aliases. Optional history must be enabled and a dedicated lane available. Keep these settings out of shipped configurations.
