@@ -114,6 +114,8 @@ pub(crate) enum Step {
 }
 pub(crate) struct Provider {
     config: Config,
+    #[cfg(test)]
+    mock: Option<download::Mock>,
     download: download::Download,
     pending: download::Pending,
     pub(crate) prefetch_floor: u32,
@@ -167,6 +169,8 @@ impl Provider {
             pending: Default::default(),
             prefetch_floor: u32::MAX,
             config,
+            #[cfg(test)]
+            mock: None,
             budget: Budget::new(Instant::now()),
             agent: None,
             socket: None,
@@ -218,6 +222,7 @@ impl Provider {
         mut active: impl FnMut() -> bool,
     ) -> Step {
         self.diag.status = None;
+        self.diag.target = None;
         self.diag.reason = None;
         let was_disabled = self.budget.disabled;
         let failures = stats.source_failures.load(Relaxed);
@@ -233,8 +238,9 @@ impl Provider {
                 None if self.budget.disabled => "verification or format check failed",
                 None => "transport failure or timeout",
             });
-            self.diag.issue(n, reason, &self.budget);
-        } else if matches!(step, Step::Ready(_)) {
+            self.diag
+                .issue(self.diag.target.unwrap_or(n), reason, &self.budget);
+        } else if self.budget.failures == 0 && matches!(step, Step::Ready(_)) {
             self.diag.recovered(n);
         }
         step
@@ -262,7 +268,32 @@ impl Provider {
             return match result {
                 Ok(step) => step,
                 Err(_) if cancelled => Step::Wait(50),
-                Err(_) => {
+                Err(e) => {
+                    if self.diag.reason.is_none() {
+                        self.diag.reason = match e.to_string().as_str() {
+                            "catalog rollback" => {
+                                Some("catalog rollback or conflicting generation")
+                            }
+                            "catalog digest" | "catalog mismatch" => {
+                                Some("catalog digest mismatch")
+                            }
+                            "unsupported catalog" => {
+                                Some("unsupported catalog format, network or codec")
+                            }
+                            "segment workspace limit" => {
+                                Some("compressed segment exceeds memory limit")
+                            }
+                            "directory digest" => Some("directory digest mismatch"),
+                            _ if e.is::<ed25519_dalek::SignatureError>() => {
+                                Some("signature rejected, check publisher key")
+                            }
+                            _ if e.is::<xrplite::HashMismatch>() => Some("ledger hash mismatch"),
+                            _ if e.is::<io::Error>() => {
+                                Some("local worker or checkpoint I/O error")
+                            }
+                            _ => None,
+                        };
+                    }
                     self.quarantine();
                     stats.source_failures.fetch_add(1, Relaxed);
                     Step::Fallback

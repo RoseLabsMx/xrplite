@@ -41,3 +41,19 @@ curl -fsS http://127.0.0.1:5005/metrics
 ```
 
 [Metric definitions](rpc-api.md#optional-metrics) describe the optional endpoint. Keep logs and captures private and use rotation. Logs and counters cannot establish ledger authority.
+
+### Reading XRPLA logs
+
+The XRPLA summary covers only the configured provider. Backfill also includes progress from peers and gap recovery. Compare the two before attributing a slow interval to the archive. At info level, watch for the selected mode, the signed catalog generation and advertised range, pacing changes and a summary about every 30 seconds. Debug logs distinguish metadata, ordinary ranges, prefetched ranges and overlapping reads. The logs omit endpoint addresses, publisher keys and response text.
+
+| Observation | Interpretation |
+|---|---|
+| Starts and bytes increase with no commits | A segment may still be incomplete. Check the transfer stage and decode time. |
+| Commits with few starts | The worker is consuming a previously decoded segment. |
+| Waiting for download budget | Earlier responses consumed the shared allowance. A 4 MiB range requires at least four seconds between starts. |
+| Outside archive coverage | Ordinary history can bridge the missing range. The catalog refresh interval is ten minutes. |
+| HTTP 429 or 503 | Wait for automatic backoff and any provider retry instructions. |
+| HTTP 401 or 403, signature rejection or invalid framing | The provider is disabled until restart. Check access, source type and the independently pinned key before restarting. |
+| Optional history paused | The message identifies resource or live pressure. Check Network and Resources for context. |
+
+The reported bytes per commit divide cumulative successful response payloads by durable provider fills. Metadata and discarded successful ranges count. Transfer latency includes completed attempts and excludes time waiting for the pacing clock. Average bytes per commit above roughly 102 KiB would put 10 fills/s out of reach at 1 MiB/s even before other delays.

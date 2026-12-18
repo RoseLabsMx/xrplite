@@ -1196,3 +1196,78 @@ fn xrph_durable_rates() {
         );
     }
 }
+
+#[test]
+#[ignore = "signed local source through tools/check_xrph.py"]
+fn xrph_automatic_archive() {
+    use network::xrpla::{Provider, Step};
+    use std::sync::atomic::Ordering::Relaxed;
+    let root = std::path::PathBuf::from(std::env::var("XRPH_FIXTURES").unwrap());
+    let raw = std::fs::read(root.join("window")).unwrap();
+    let mut reference = network::xrpla::sample_segment(&raw).unwrap();
+    let dir = support::Paths::new();
+    let policy = policy::Policy {
+        root: dir.0.clone(),
+        guard: dir.1.clone(),
+        count: 360000,
+        days: 15,
+        floor: 21,
+        rounds: 2,
+        freshness: 900,
+    };
+    let log = log::Log {
+        level: log::Level::Warn,
+    };
+    let (mut st, mut c) = Chain::open(policy.clone(), log).unwrap();
+    let tip = reference.pop().unwrap();
+    let mut entry = vec![];
+    st.write_body(&tip, &mut entry).unwrap();
+    st.sync_root().unwrap();
+    st.insert(st.read_entry(&mut entry.as_slice()).unwrap())
+        .unwrap();
+    st.through = tip.header.sequence();
+    let stats = telemetry::acquisition::Acquisition::default();
+    let mut provider = Provider::synthetic(dir.0.clone(), &root);
+    let started = Instant::now();
+    let mut commits = Vec::new();
+    let mut prefetched = false;
+    while st.filled < 100 {
+        assert!(started.elapsed() < Duration::from_secs(60));
+        let (n, hash) = st.target().unwrap();
+        let step = provider.step(n, hash, &stats, || true);
+        if n >= 286 && stats.archive_starts.load(Relaxed) == 6 {
+            prefetched = true;
+        }
+        match step {
+            Step::Ready(l) => {
+                assert_eq!(l.header.hash(), reference.pop().unwrap().header.hash());
+                let t = Instant::now();
+                st.fill(&mut c, &l).unwrap();
+                commits.push(t.elapsed());
+                stats.archive_commits.fetch_add(1, Relaxed);
+            }
+            Step::Wait(ms) => std::thread::sleep(Duration::from_millis(ms)),
+            Step::Fallback => panic!("fixture archive failed"),
+        }
+    }
+    let total = started.elapsed();
+    commits.sort_unstable();
+    assert_eq!(stats.archive_starts.load(Relaxed), 6);
+    assert_eq!(stats.source_failures.load(Relaxed), 0);
+    assert!(total >= Duration::from_secs(5));
+    for seq in 256..356 {
+        st.checked_body(seq).unwrap();
+        assert_eq!(st.support(seq).unwrap(), 356);
+    }
+    eprintln!(
+        "Automatic archive, 100 synced fills in {total:?}, {:.3}/s, p95 {:?}, {} bytes, prefetch {prefetched}",
+        100. / total.as_secs_f64(),
+        commits[94],
+        stats.archive_bytes.load(Relaxed)
+    );
+    drop((st, c, provider));
+    assert!(
+        Chain::open(policy, log).is_err(),
+        "synthetic anchor must fail replay"
+    );
+}

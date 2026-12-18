@@ -12,13 +12,13 @@ The synthetic pack tests used real ledger bodies with 83 and 189 transactions. B
 
 ## B. Optional provider
 
-BF7–BF11 add a single-flight provider with explicit budgets and no default endpoint. Choose binary HTTPS or WSS RPC, or signed Mainnet XRPP v1 containers carrying XRPH v2 segments. See [operator settings](configuration.md#optional-xrpla-provider).
+BF7–BF11 introduced a single-flight provider. BF14–BF19 replaced operator budgets with automatic pacing and bounded overlap in archive mode. No endpoint is enabled by default. Choose binary HTTPS or WSS RPC, or signed Mainnet XRPP v1 containers carrying XRPH v2 segments. See [operator settings](configuration.md#optional-xrpla-provider).
 
 * The node requests the exact missing RPC sequence directly. It uses reply errors for availability and performs no additional discovery polling. Local fixture tests cover both response envelopes. A short serial mock at 200 ms simulated response time verified about 4.9 bodies/s before storage.
-* The archive reader checks Ed25519 signatures, generation continuity across restarts, piece and fragment directories, bounded HTTP ranges, compressed frames and canonical record digests. It decodes one bounded segment into volatile memory. Only the current predecessor enters the commit path. Live demand interrupts decoding at checkpoints. Network operations can still take their bounded timeout before the history lane becomes available.
+* The archive reader checks Ed25519 signatures, generation continuity across restarts, piece and fragment directories, bounded HTTP ranges, compressed frames and canonical record digests. It decodes one bounded segment into volatile memory. Only the current predecessor enters the commit path. Live demand interrupts decoding at checkpoints. Archive transport workers return bounded results to the history lane. RPC requests remain synchronous.
 * Both paths preserve the existing trust and durability policy. No transaction execution, state import, inferred historical votes or direct database writes from a provider were added.
 
-The pinned XRPLA Python encoder produced temporary segments from two public transaction fixtures. Both passed the Rust byte comparisons. Catalog, rollover and HTTP framing tests used synthetic inputs. The earlier public RPC checks did not exercise this new persistent client. Real catalog access, provider retention, failure behavior and terms remain unverified. The prior catalog request returned HTTP 403.
+The pinned XRPLA Python encoder produced temporary segments from two public transaction fixtures. Both passed the Rust byte comparisons. Catalog, rollover and HTTP framing tests used synthetic inputs. The earlier public RPC checks did not exercise this new persistent client. An initial catalog request returned HTTP 403. A later metadata-only check retrieved generation 5092 and verified the digest and signature. Provider retention, sustained delivery, failure behavior and permitted limits remain unqualified.
 
 ## C. Local qualification
 
@@ -33,6 +33,12 @@ The following measurements used the macOS development host, release mode and dis
 The 10/s run fell short. These brief paced trials do not measure maximum capacity. A separate unpaced local storage test yielded 59.01 durable fills/s and 3,379.68 verified readbacks/s. Repeated bodies compress unusually well and readback may hit the filesystem cache. Neither test measures source throughput, live contention or production filesystem behavior.
 
 The release test suite, additional storage and interruption checks, retained-index test, signature checks, fixture checksums, reference catalog comparison, independent quorum comparison, Python tests, formatting and Clippy passed. The local configuration passed. The Linux deployment sample passed with its database path redirected to a private test directory. macOS rejects the original /var symlink under the existing path policy. The Docker image was not built.
+
+### BF21 automatic archive trial
+
+Three local runs of the [signed fixture trial](testing.md#automatic-archive-qualification) on macOS committed 100 ledger bodies each. All three issued six requests, received 578,899 bytes and prefetched the older segment. The first took 6.144 seconds (16.28/s) with 21.36 ms p95 fill time. The second took 6.068 seconds (16.48/s) with 18.87 ms p95. The final build took 6.044 seconds (16.55/s) with 19.05 ms p95. The older fixed-spacing 10/s test again missed its target, reaching 9.62/s in the final run.
+
+The local mock uses repeated transaction sets, about 5.7 KiB per ledger, simulated delay and a seeded synthetic child. The rate measures a short run through the provider and durable fill path without live competition. The overlap trial separately confirmed ordered handling of a faster second reply and rejection of invalid segment data. Actual deployment throughput, congestion behavior and tip parity remain open.
 
 ### Remaining qualification
 

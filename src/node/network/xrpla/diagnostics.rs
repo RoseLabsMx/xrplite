@@ -9,6 +9,7 @@ pub(super) struct Diagnostics {
     mode: &'static str,
     pub(super) stage: &'static str,
     pub(super) status: Option<u16>,
+    pub(super) target: Option<u32>,
     pub(super) reason: Option<&'static str>,
     pub(super) last_issue: Option<&'static str>,
     since: Instant,
@@ -32,6 +33,7 @@ impl Diagnostics {
             mode,
             stage: mode,
             status: None,
+            target: None,
             reason: None,
             last_issue: None,
             since: Instant::now(),
@@ -40,6 +42,15 @@ impl Diagnostics {
             latency: Duration::ZERO,
             decode: Duration::ZERO,
         }
+    }
+    pub(super) fn catalog(&self, generation: u64, first: u32, last: u32) {
+        self.log.event(
+            Info,
+            "XRPLA",
+            format_args!(
+                "Verified catalog generation {generation}, advertised ledgers {first}–{last}"
+            ),
+        );
     }
     pub(super) fn transfer(&mut self, n: u32, bytes: usize, elapsed: Duration) {
         self.requests += 1;
@@ -68,7 +79,9 @@ impl Diagnostics {
             .status
             .take()
             .map_or(String::new(), |code| format!(" HTTP {code}"));
-        let action = if b.disabled {
+        let action = if reason == "outside archive coverage" {
+            "waiting for catalog refresh or a covered target".to_owned()
+        } else if b.disabled {
             "disabled until restart".to_owned()
         } else {
             format!(
@@ -142,6 +155,8 @@ impl Diagnostics {
             .map_or("n/a".to_string(), |v| v.to_string());
         let state = if b.disabled {
             "disabled"
+        } else if let Some(reason) = stats.paused() {
+            reason
         } else if b.failures > 0 {
             "backoff"
         } else if starts == 0 && ledgers == 0 {
@@ -149,7 +164,12 @@ impl Diagnostics {
         } else {
             self.stage
         };
-        self.log.event(Info,"XRPLA",format_args!("{} {state}, {starts} starts, {:.1} KiB/s, mean response {latency}, {} ms decode, {ledgers} committed ({:.2}/s), {cost} bytes/commit since start. Pacing {} KiB/s, {} ms spacing",self.mode,bytes as f64/1024./secs,self.decode.as_millis(),ledgers as f64/secs,b.bytes/1024,b.interval.as_millis()));
+        let wait = b.next.saturating_duration_since(Instant::now()).as_millis();
+        self.log.event(Info,"XRPLA",format_args!(
+            "{} {state}, {starts} starts, {:.1} KiB/s, mean response {latency}, {} ms decode, {ledgers} committed ({:.2}/s), {cost} bytes/commit since start. Pacing {} KiB/s, {} ms spacing, {} slots, {wait} ms to next eligible start",
+            self.mode, bytes as f64/1024./secs, self.decode.as_millis(),
+            ledgers as f64/secs, b.bytes/1024, b.interval.as_millis(), b.width()
+        ));
         self.totals = totals;
         self.since = Instant::now();
         self.requests = 0;

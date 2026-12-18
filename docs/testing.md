@@ -149,13 +149,22 @@ BF2 measured 59.03 durable synthetic fills/s for 256 bodies, p50 16.83 ms, p95 1
 
 ### BF9 RPC capacity
 
-Run `cargo test --release --offline --locked --bin xrplite mock_rpc_capacity -- --ignored --nocapture`. The local clocked mock replays the same 189,251-byte binary JSON response 20 times per latency, using the real single-flight limiter and full response verifier. A macOS sample at a 15 requests/s cap measured 14.11 checked/s with zero delay, 14.50 at 50 ms and 4.86 at 200 ms. Scheduling noise affects these short runs. No TLS, network, durability or live traffic is included. This does not qualify 10 durable fills/s or authorize remote testing. Keep one request in flight.
+Run `cargo test --release --offline --locked --bin xrplite mock_rpc_capacity -- --ignored --nocapture`. The local clocked mock replays the same 189,251-byte binary JSON response 20 times per latency, using the limiter with a test-only budget and the full response verifier. A macOS sample at a 15 requests/s cap measured 14.11 checked/s with zero delay, 14.50 at 50 ms and 4.86 at 200 ms. Scheduling noise affects these short runs. No TLS, network, durability or live traffic is included. This does not qualify 10 durable fills/s or authorize remote testing. Keep one request in flight.
 
 ### XRPLA differential check
 
-Install the zstd CLI. Run `python3 -IB tools/check_xrph.py "$XRPLA_SRC"` from the project root with the [pinned source checkout](verification.md#archive-references). The driver checks all three Python module hashes before loading them. It wraps the two public body fixtures separately in upstream XRPH v2, adds a synthetic deletion to each, checks the upstream restoration and compares every reconstructed Rust header, transaction and metadata pair. Generated samples stay in a temporary directory. Interoperability with a deployed catalog, multi-page data and actual provider limits remains unqualified.
+Install the zstd CLI. Run `python3 -IB tools/check_xrph.py "$XRPLA_SRC"` from the project root with the [pinned source checkout](verification.md#archive-references). The driver checks all three Python module hashes before loading them. It wraps the two public body fixtures separately in upstream XRPH v2, adds a synthetic deletion to each, checks the upstream restoration and compares every reconstructed Rust header, transaction and metadata pair. Generated samples stay in a temporary directory. The local cross-check does not establish interoperability with deployed range responses or permission for bulk reads.
 
 The same driver generates a 101-ledger, seven-page XRPH v2 segment, alternating the two public transaction sets while rewriting sequence, parent hash and close times for a synthetic chain. The local capacity test decodes that segment, seeds its top body in temporary storage and drives the existing synchronous fill at requested spacings of 500, 200 and 100 ms. It verifies readback, ledger hash lookup, inherited support and rejection of the unsigned seed on restart. This is a storage and decoding test. It has no network source, live collector load or concurrent RPC traffic. Repetition makes the compression ratio unrepresentative.
+
+### Automatic archive qualification
+
+The same driver runs two additional tests with a test-only source that cannot connect to a network.
+
+* The automatic trial seeds ledger 356 from the synthetic chain. A locally signed catalog points to two independently encoded segments covering 256–285 and 286–355. The transport simulates 50 ms per response. The real scheduler, byte clock, signature checks, decoder and storage fill path run without a ledger-rate target. The test verifies 100 fills, six requests, readback and rejection of the unsigned seed on restart. The measured interval excludes fixture construction, seeding and final readback.
+* The overlap trial primes the estimator with four five-second samples. Two adjacent 4 MiB reads finish in reverse order. The test checks four-second spacing, byte debt, ordered reassembly and quarantine of deliberately invalid XRPH data before staging.
+
+Run `cargo test --offline --locked --release --bin xrplite xrpla` for failure, cooldown, preemption, framing and recovery tests. The `pressure` filter covers the CPU, memory and recent publication checks. The local source bypasses DNS, TLS and socket I/O. Live gates require separate authorized comparisons.
 
 ### Paired speed gate and timeline
 

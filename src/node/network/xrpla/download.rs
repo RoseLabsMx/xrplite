@@ -387,9 +387,16 @@ impl Provider {
         let flag = valid_headers.clone();
         let uri = self.config.url.clone();
         let agent = self.agent.clone();
+        #[cfg(test)]
+        let mock = self.mock.clone();
         let task = std::thread::Builder::new()
             .name("xrpla-read".into())
             .spawn(move || {
+                #[cfg(test)]
+                if let Some(files) = mock {
+                    let result = files.read(req, &flag);
+                    return (start.elapsed(), result);
+                }
                 let result = req.fetch(uri, agent, &flag);
                 (start.elapsed(), result)
             })?;
@@ -407,6 +414,7 @@ impl Provider {
     }
     fn finish(&mut self, job: Job, key: &Hash, stats: &Acquisition) -> Result<Step> {
         self.diag.stage = job.stage;
+        self.diag.target = Some(job.n);
         let (elapsed, reply) = job.task.join().map_err(|_| "archive worker stopped")?;
         let size = match &reply {
             Ok(Reply::Data(_, data)) => data.len(),
@@ -425,7 +433,14 @@ impl Provider {
                 if self.download.partial.is_some() && size == CHUNK as usize {
                     self.budget.range_sample(elapsed);
                 }
+                let initial = self.download.catalog.is_none();
                 self.download.accept(key, job.n, bytes)?;
+                if initial
+                    && let Some(c) = &self.download.catalog
+                    && let Some((first, last)) = c.bounds()
+                {
+                    self.diag.catalog(c.generation, first, last);
+                }
                 self.budget.success();
                 return Ok(Step::Wait(1));
             }
@@ -438,7 +453,11 @@ impl Provider {
                 self.budget
                     .failed(Instant::now(), after, matches!(code, 300..=399 | 401 | 403));
                 if matches!(code, 404 | 416) {
+                    // Retiring a prefetched fragment must not discard the
+                    // previously decoded and independently checked segment.
+                    let rows = std::mem::take(&mut self.download.rows);
                     self.download.reset();
+                    self.download.rows = rows;
                     self.budget.next = self
                         .budget
                         .next
@@ -516,7 +535,8 @@ impl Provider {
             self.diag.stage = "cached segment";
             return Ok(Step::Ready(body));
         }
-        if !self.pending.0.is_empty() {
+        if let Some(job) = self.pending.0.front() {
+            self.diag.stage = job.stage;
             return Ok(Step::Wait(20));
         }
         self.diag.stage = "catalog lookup";
@@ -531,6 +551,7 @@ impl Provider {
             return Ok(Step::Wait(50));
         }
         if !self.budget.reserve(now) {
+            self.diag.stage = "waiting for download budget";
             return Ok(if self.budget.failures > 0 {
                 Step::Fallback
             } else {
@@ -757,3 +778,9 @@ mod tests {
         assert_eq!(d.request(7).unwrap().unwrap().path, "catalog/current.json");
     }
 }
+
+#[cfg(test)]
+#[path = "mock.rs"]
+mod mock;
+#[cfg(test)]
+pub(super) use mock::Mock;

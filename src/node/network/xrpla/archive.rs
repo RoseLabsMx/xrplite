@@ -154,6 +154,9 @@ impl Pointer {
     }
 }
 impl Catalog {
+    pub(super) fn bounds(&self) -> Option<(u32, u32)> {
+        Some((self.first, self.ranges.last()?.last))
+    }
     pub fn covering(&self, n: u32) -> Option<&Range> {
         self.ranges
             .get(self.ranges.partition_point(|r| r.last < n))

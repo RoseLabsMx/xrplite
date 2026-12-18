@@ -61,6 +61,9 @@ def main(root):
             chain.append((seq, bytes(row), []))
         segment, _ = history_codec.encode(chain, Frames(), page_ledgers=16, level=3)
         (work / "window").write_bytes(segment)
+        for name, group in (("older", chain[:30]), ("newer", chain[30:100])):
+            segment, _ = history_codec.encode(group, Frames(), page_ledgers=16, level=3)
+            (work / name).write_bytes(segment)
         subprocess.run(["cargo", "test", "--release", "--offline", "--locked", "--bin", "xrplite",
                         "xrph_", "--", "--ignored", "--nocapture", "--test-threads=1"], check=True,
                        env=dict(os.environ, XRPH_FIXTURES=folder))
