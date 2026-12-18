@@ -428,6 +428,47 @@ impl Book {
                 )
             })
     }
+    pub fn live_route(
+        &self,
+        seeds: &[SocketAddr],
+        cursor: usize,
+        seq: u32,
+        excluded: Option<SocketAddr>,
+        warm: Option<SocketAddr>,
+    ) -> Option<usize> {
+        let at = Instant::now();
+        (0..seeds.len())
+            .map(|i| (i + cursor) % seeds.len())
+            .filter(|&i| excluded.is_none_or(|a| a.ip() != seeds[i].ip()))
+            .filter(|&i| self.quality.get(&seeds[i]).is_none_or(|q| q.retry <= at))
+            .min_by_key(|&i| {
+                let a = seeds[i];
+                // Range advertisements often trail the newest close. Do not
+                // churn a healthy session on the basis of small differences.
+                let rank = match self.ranges.get(&a) {
+                    Some(&(lo, hi, t))
+                        if at.saturating_duration_since(t) < Duration::from_secs(30) =>
+                    {
+                        if lo > seq || seq.saturating_sub(hi) > 2 {
+                            2
+                        } else {
+                            0
+                        }
+                    }
+                    _ => 1,
+                };
+                let cost = self
+                    .quality
+                    .get(&a)
+                    .map_or(1000, |q| q.millis + u64::from(q.failures) * 2000);
+                (rank == 2, Some(a) != warm, rank, cost)
+            })
+    }
+    pub fn busy(&mut self, addr: SocketAddr) {
+        if let Some(q) = self.quality.get_mut(&addr) {
+            q.retry = q.retry.max(Instant::now() + Duration::from_secs(30));
+        }
+    }
     pub fn outcome(&mut self, a: SocketAddr, ok: bool, elapsed: Duration) {
         let now = Instant::now();
         let q = self.quality.entry(a).or_insert(Quality {
@@ -513,6 +554,9 @@ fn scoring_and_recovery() {
     b.range(seeds[0], 1, 10);
     b.range(seeds[1], 11, 12);
     assert_eq!(b.providers(1), 1);
+    assert_eq!(b.live_route(&seeds, 0, 12, None, Some(seeds[0])), Some(0));
+    assert_eq!(b.live_route(&seeds, 0, 13, None, Some(seeds[0])), Some(1));
+    assert_eq!(b.live_route(&seeds, 0, 13, Some(seeds[1]), None), Some(0));
     assert_eq!(b.select(&seeds, 0, Instant::now(), Some(10)), Some(0));
     assert_eq!(
         b.select(

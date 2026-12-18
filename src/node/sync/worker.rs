@@ -44,7 +44,7 @@ impl Routes {
         seq: Option<u32>,
         op: impl FnOnce(&mut wire::Session) -> Result<T>,
     ) -> Result<T> {
-        self.attempt(seq, &mut None, op)
+        self.attempt(seq, false, &mut None, op)
     }
     fn reusable(&self, session: &wire::Session, seq: Option<u32>) -> Result<bool> {
         let Some(n) = seq else { return Ok(true) };
@@ -57,6 +57,7 @@ impl Routes {
     fn attempt<T>(
         &mut self,
         seq: Option<u32>,
+        live: bool,
         used: &mut Option<SocketAddr>,
         op: impl FnOnce(&mut wire::Session) -> Result<T>,
     ) -> Result<T> {
@@ -69,29 +70,65 @@ impl Routes {
                 c.peers.outcome(addr, ok, started.elapsed());
             }
         };
+        let preferred = if live {
+            let warm = self
+                .session
+                .as_ref()
+                .and_then(|s| s.stream.get_ref().0.peer_addr().ok());
+            Some(
+                self.live
+                    .lock()
+                    .map_err(|_| "collector")?
+                    .peers
+                    .live_route(
+                        &self.peers,
+                        self.cursor,
+                        seq.ok_or("no live target")?,
+                        excluded,
+                        warm,
+                    )
+                    .ok_or("peer cooldown")?,
+            )
+        } else {
+            None
+        };
         let mut session = match self.session.take() {
             Some(s)
                 if excluded.is_none()
-                    && ((s.work == Some(Work::Live) && seq.is_none())
-                        || s.deadline.saturating_duration_since(Instant::now())
-                            > Duration::from_secs(10))
-                    && self.reusable(&s, seq)? =>
+                    && match preferred {
+                        Some(i) => s.stream.get_ref().0.peer_addr()? == self.peers[i],
+                        None => {
+                            s.deadline.saturating_duration_since(Instant::now())
+                                > Duration::from_secs(10)
+                                && self.reusable(&s, seq)?
+                        }
+                    } =>
             {
                 s
             }
             _ => {
-                let slot = self
-                    .live
-                    .lock()
-                    .map_err(|_| "collector")?
-                    .peers
-                    .select_except(&self.peers, self.cursor, Instant::now(), seq, excluded)
-                    .ok_or("peer cooldown")?;
+                let slot = if let Some(i) = preferred {
+                    i
+                } else {
+                    self.live
+                        .lock()
+                        .map_err(|_| "collector")?
+                        .peers
+                        .select_except(&self.peers, self.cursor, Instant::now(), seq, excluded)
+                        .ok_or("peer cooldown")?
+                };
                 let addr = *self.peers.get(slot).ok_or("missing peer")?;
                 self.cursor = (slot + 1) % self.peers.len();
                 *used = Some(addr);
                 let stream = wire::transport(peer::connect(addr, self.network, &self.key))
-                    .inspect_err(|_| outcome(addr, false))?;
+                    .inspect_err(|e| {
+                        outcome(addr, false);
+                        if e.to_string() == "upgrade rejected HTTP 503"
+                            && let Ok(mut c) = self.live.lock()
+                        {
+                            c.peers.busy(addr)
+                        }
+                    })?;
                 self.log.event(
                     Info,
                     "Overlay",
@@ -439,7 +476,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
         let busy = live_request || repair.is_some() || history.is_some();
         let run = || -> Result<bool> {
             if let Some(batch) = batch {
-                let bodies = r.attempt(None, &mut used, |session| {
+                let bodies = r.attempt(Some(timing.seq), true, &mut used, |session| {
                     session.begin_live();
                     batch
                         .into_iter()
@@ -514,7 +551,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                     ),
                 );
             } else if let Some(parent) = probe {
-                let disabled = r.attempt(None, &mut used, |session| {
+                let disabled = r.attempt(Some(parent.sequence()), true, &mut used, |session| {
                     session.begin_live();
                     timing.enter(anchor::Phase::Proofs);
                     let paths = proofs.paths(session, &parent)?;
