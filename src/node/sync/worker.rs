@@ -18,7 +18,6 @@ pub struct State {
     pub native: Option<chain::Chain>,
     pub authority: Option<live::Shared>,
     pub network: u32,
-    pub hint: Option<u32>,
     pub max_age: u32,
 }
 pub type Shared = Arc<Mutex<State>>;
@@ -129,13 +128,18 @@ impl Routes {
                             c.peers.busy(addr)
                         }
                     })?;
+                let mut session = wire::Session::new(stream, 60);
+                let session_slot = {
+                    let mut c = self.live.lock().map_err(|_| "collector")?;
+                    session.monitor(c.traffic.clone());
+                    c.hints.new_slot()
+                };
+                session.stats.slot = session_slot;
                 self.log.event(
                     Info,
                     "Overlay",
-                    format_args!("Established signed peer session on slot {slot}"),
+                    format_args!("Established signed peer session in slot {session_slot}"),
                 );
-                let mut session = wire::Session::new(stream, 60);
-                session.monitor(self.live.lock().map_err(|_| "collector")?.traffic.clone());
                 session
             }
         };
@@ -206,26 +210,11 @@ fn diagnostic(
     let live = r.live.clone();
     let log = r.log;
     r.peer(|session| {
-        let mut last = None;
-        let mut next_log = Instant::now();
         while !stop.load(Ordering::Relaxed)
             && session.deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(3)
         {
             session.next()?;
             discovery.serve(session, &live, s, stop)?;
-            if let Some(seq) = session.stats.hint
-                && Some(seq) != last
-                && Instant::now() >= next_log
-            {
-                lock(s)?.hint = Some(seq);
-                log.event(
-                    log::Level::Trace,
-                    "Overlay",
-                    format_args!("Peer reports ledger {seq} without verification"),
-                );
-                next_log = Instant::now() + Duration::from_secs(2);
-                last = Some(seq)
-            }
         }
         log.event(Info, "Overlay", format_args!("{}", session.stats));
         session.renew();

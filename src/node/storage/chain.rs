@@ -1,4 +1,5 @@
 //! Authenticated local decisions and a single copy of every committed body.
+mod scan;
 use crate::*;
 use live::Collector;
 use std::{
@@ -133,6 +134,12 @@ impl Chain {
             transactions: 0,
             filled: 0,
         };
+        let start = Instant::now();
+        log.event(
+            log::Level::Info,
+            "Storage",
+            format_args!("Authenticating and replaying guarded journal"),
+        );
         let j = journal::Journal::open(&policy, |mut raw| {
             let tag = part(&mut raw, 1)?[0];
             let at = num(&mut raw)?;
@@ -153,7 +160,29 @@ impl Chain {
             require(!c.blocked, "replay halted")
         })?;
         require(c.last_event <= now()?, "clock behind journal")?;
-        s.verify_retained();
+        let scan = Instant::now();
+        let bytes: u64 = s.entries.values().map(|e| e.size as u64).sum();
+        log.event(
+            log::Level::Info,
+            "Storage",
+            format_args!(
+                "Journal replay and indexes took {} ms. Checking {} retained bodies ({} bytes)",
+                start.elapsed().as_millis(),
+                s.entries.len(),
+                bytes
+            ),
+        );
+        s.verify_retained(log)?;
+        log.event(
+            log::Level::Info,
+            "Storage",
+            format_args!(
+                "Body scan took {} ms, {} awaiting repair. Total recovery {} ms",
+                scan.elapsed().as_millis(),
+                s.repair.len(),
+                start.elapsed().as_millis()
+            ),
+        );
         s.check_disk(log)?;
         c.log = log;
         c.journal = Some(j);
@@ -178,31 +207,6 @@ impl Chain {
             .entries
             .first_key_value()
             .map(|(&n, _)| n..=self.through))
-    }
-    // The guarded journal binds the exact stored bytes to the header and locators.
-    fn verify_retained(&mut self) {
-        let mut file = None;
-        let mut segment = None;
-        for (&n, e) in &self.entries {
-            if segment != Some(n / 256) {
-                file = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(self.segment(n))
-                    .ok();
-                segment = Some(n / 256);
-            }
-            let matched = file.as_mut().is_some_and(|f| {
-                let mut raw = vec![0; e.size];
-                f.seek(SeekFrom::Start(e.offset)).is_ok()
-                    && f.read_exact(&mut raw).is_ok()
-                    && sha2::Sha256::digest(&raw)[..] == e.body_digest
-            });
-            // Also accepts another valid traversal order after body repair.
-            if !matched && self.body(n).is_err() {
-                self.repair.insert(n);
-            }
-        }
     }
     pub fn body(&self, n: u32) -> Result<Body> {
         let e = self.entries.get(&n).ok_or("missing body")?;
@@ -791,7 +795,10 @@ fn corrupted_body_blocks_coverage_until_verified_repair() {
     s.insert(s.read_entry(&mut bytes.as_slice()).unwrap())
         .unwrap();
     s.through = n;
-    s.verify_retained();
+    s.verify_retained(log::Log {
+        level: log::Level::Warn,
+    })
+    .unwrap();
     assert!(s.repair.is_empty());
     assert_eq!(
         s.entries[&n].body_digest[..],
@@ -805,7 +812,10 @@ fn corrupted_body_blocks_coverage_until_verified_repair() {
         Err(e) if e.to_string() == "missing journal body digest"));
     let mut file = OpenOptions::new().write(true).open(s.segment(n)).unwrap();
     file.write_all(&[255; 8]).unwrap();
-    s.verify_retained();
+    s.verify_retained(log::Log {
+        level: log::Level::Warn,
+    })
+    .unwrap();
     assert!(s.repair.contains(&n));
     s.repair.clear();
     assert!(s.checked_body(n).is_err());
@@ -827,13 +837,19 @@ fn corrupted_body_blocks_coverage_until_verified_repair() {
     s.restore(&public_body()).unwrap();
     assert_eq!(s.coverage().unwrap(), Some(n..=n));
     file.set_len(1).unwrap();
-    s.verify_retained();
+    s.verify_retained(log::Log {
+        level: log::Level::Warn,
+    })
+    .unwrap();
     assert!(s.coverage().is_err());
     // A peer may supply the same committed set in another traversal order.
     let mut reordered = public_body();
     reordered.rows.reverse();
     s.restore(&reordered).unwrap();
-    s.verify_retained();
+    s.verify_retained(log::Log {
+        level: log::Level::Warn,
+    })
+    .unwrap();
     assert_eq!(s.coverage().unwrap(), Some(n..=n));
 }
 

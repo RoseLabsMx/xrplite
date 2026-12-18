@@ -4,7 +4,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
 };
-use telemetry::acquisition::{Acquisition, Work};
+use telemetry::{
+    acquisition::{Acquisition, Work},
+    hints::{Hint, Source},
+};
 use xrplite::evidence::{Manifest, Validation};
 pub fn var(out: &mut Vec<u8>, mut n: u32) {
     while n >= 128 {
@@ -189,13 +192,16 @@ pub struct Stats {
     rejected_validations: u32,
     rejected_manifests: u32,
     list_blobs: u32,
-    pub hint: Option<u32>,
+    pub slot: u64,
+    status_seq: Option<u32>,
+    validation_seq: Option<u32>,
 }
 impl std::fmt::Display for Stats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Unanchored session received {} frames, {} pings, {} validation signatures, {} manifests, {} list blobs. Rejected {} validations and {} manifests",
+            "Unanchored session slot {} received {} frames, {} pings, {} validation signatures, {} manifests, {} list blobs. Rejected {} validations and {} manifests",
+            self.slot,
             self.frames,
             self.pings,
             self.validations,
@@ -204,14 +210,53 @@ impl std::fmt::Display for Stats {
             self.rejected_validations,
             self.rejected_manifests
         )?;
-        if let Some(n) = self.hint {
-            write!(f, ". Last peer hint {n}")?;
+        if let Some(n) = self.status_seq {
+            write!(f, ". Last peer status ledger {n}")?;
+        }
+        if let Some(n) = self.validation_seq {
+            write!(f, ". Last relayed validation ledger {n}")?;
         }
         Ok(())
     }
 }
 impl Stats {
-    fn handle(&mut self, t: u16, b: &[u8]) -> Result<Option<Vec<u8>>> {
+    fn status(&mut self, b: &[u8], source: SocketAddr) -> Result<()> {
+        let f = Fields::parse(b, &[1, 2, 3, 6, 7, 8], &[4, 5], 0)?;
+        for i in [4, 5] {
+            if f.has(i) {
+                require(f.get(i)?.len() == 32, "invalid status hash")?;
+            }
+        }
+        let seq = f.num(3)?.filter(|_| f.has(4));
+        if let Some(n) = seq {
+            self.status_seq = Some(n);
+        }
+        if let Some(live) = &self.live {
+            let mut c = live.lock().map_err(|_| "peer book")?;
+            c.peers.seen(source);
+            if let (Some(first), Some(last)) = (f.num(7)?, f.num(8)?) {
+                c.peers.range(source, first, last);
+            }
+            if let Some(seq) = seq {
+                let log = c.log;
+                let notice = c.hints.record(
+                    Source::Status,
+                    Hint {
+                        slot: self.slot,
+                        seq,
+                        at: Instant::now(),
+                        signer_resolved: None,
+                    },
+                );
+                drop(c);
+                if let Some(n) = notice {
+                    n.log(log);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn handle(&mut self, t: u16, b: &[u8], clock: fn() -> Result<u32>) -> Result<Option<Vec<u8>>> {
         match t {
             3 => {
                 let p = Fields::parse(b, &[1, 2], &[], 0)?;
@@ -228,19 +273,6 @@ impl Stats {
                     _ => return Err("ping type".into()),
                 }
             }
-            34 => {
-                let f = Fields::parse(b, &[1, 2, 3, 6, 7, 8], &[4, 5], 0)?;
-                for i in [4, 5] {
-                    if f.has(i) {
-                        require(f.get(i)?.len() == 32, "invalid status hash")?
-                    }
-                }
-                if let Some(n) = f.num(3)?
-                    && f.has(4)
-                {
-                    self.hint = Some(n)
-                }
-            }
             41 => {
                 let f = Fields::parse(b, &[], &[1], 0)?;
                 let raw = f.get(1)?;
@@ -252,9 +284,13 @@ impl Stats {
                 };
                 if let Some((v, cached)) = verified {
                     self.validations += 1;
-                    if v.is_full() && v.current(now()?, now()?) {
-                        self.hint = Some(v.sequence());
+                    if v.is_full() && v.current(clock()?, clock()?) {
+                        let seq = v.sequence();
+                        self.validation_seq = Some(seq);
                         if let Some(c) = &self.live {
+                            // Another session may drain this vote. Keep the exact signed
+                            // observation for diagnostics only when below the fingerprint.
+                            let low = (seq < anchor::HEIGHT).then(|| v.clone());
                             let checked = Instant::now();
                             // Each session waits for the collector before reading its
                             // next frame. Never hold the queue while waiting for it.
@@ -270,7 +306,7 @@ impl Stats {
                             }
                             let mut collector = c.lock().map_err(|_| "live evidence lock")?;
                             let acquired = Instant::now();
-                            let seen = now()?;
+                            let seen = clock()?;
                             if let Some(t) = &self.traffic {
                                 let batch = std::mem::take(
                                     &mut *t.pending_votes.lock().map_err(|_| "vote queue")?,
@@ -296,6 +332,23 @@ impl Stats {
                             stats
                                 .collect_ns
                                 .fetch_add(acquired.elapsed().as_nanos() as u64, Relaxed);
+                            let signer_resolved = low
+                                .as_ref()
+                                .map(|v| collector.history.resolve(v, seen, seen).is_ok());
+                            let log = collector.log;
+                            let notice = collector.hints.record(
+                                Source::Validation,
+                                Hint {
+                                    slot: self.slot,
+                                    seq,
+                                    at: Instant::now(),
+                                    signer_resolved,
+                                },
+                            );
+                            drop(collector);
+                            if let Some(n) = notice {
+                                n.log(log);
+                            }
                         }
                     }
                 } else {
@@ -309,7 +362,7 @@ impl Stats {
                         if let Some(c) = &self.live {
                             c.lock()
                                 .map_err(|_| "live evidence lock")?
-                                .receive_manifest(&m, now()?, f.get(1)?)?;
+                                .receive_manifest(&m, clock()?, f.get(1)?)?;
                         }
                         self.manifests += 1
                     } else {
@@ -518,6 +571,7 @@ impl Session {
     fn reset_window(&mut self) {
         self.window = Instant::now() + Duration::from_secs(60);
         self.stats = Stats {
+            slot: self.stats.slot,
             traffic: self.stats.traffic.take(),
             live: self.stats.live.take(),
             ..Stats::default()
@@ -641,23 +695,22 @@ impl Session {
             conn.0.received.fetch_add((b.len() + 6) as u64, Relaxed);
         }
         self.stats.frames += 1;
-        if let Some(live) = &self.stats.live {
+        if t == 34 {
+            self.stats
+                .status(&b, self.stream.get_ref().0.peer_addr()?)?;
+            return Ok((t, b));
+        }
+        if let Some(live) = &self.stats.live
+            && (t == 15 || self.stats.frames % 64 == 1)
+        {
             let source = self.stream.get_ref().0.peer_addr()?;
-            if matches!(t, 15 | 34) || self.stats.frames % 64 == 1 {
-                let mut c = live.lock().map_err(|_| "peer book")?;
-                c.peers.seen(source);
-                if t == 34 {
-                    let status = Fields::parse(&b, &[1, 2, 3, 6, 7, 8], &[4, 5], 0)?;
-                    if let (Some(first), Some(last)) = (status.num(7)?, status.num(8)?) {
-                        c.peers.range(source, first, last);
-                    }
-                }
-                if t == 15 {
-                    c.peers.advertise(source, &b)?;
-                }
+            let mut c = live.lock().map_err(|_| "peer book")?;
+            c.peers.seen(source);
+            if t == 15 {
+                c.peers.advertise(source, &b)?;
             }
         }
-        if let Some(reply) = self.stats.handle(t, &b)? {
+        if let Some(reply) = self.stats.handle(t, &b, now)? {
             self.send(t, &reply)?
         }
         Ok((t, b))
@@ -704,14 +757,107 @@ mod tests {
         assert_eq!(left, 0);
     }
     #[test]
+    fn separate_status_and_validation_observations() {
+        use xrplite::evidence::{History, SignedList};
+        let f = support::fixture();
+        let pin = f["publisher"].as_str().unwrap().parse().unwrap();
+        let mut history = History::new(&[pin], 800, 1300).unwrap();
+        let mut c = live::Collector::new(
+            history.clone(),
+            1,
+            1,
+            log::Log {
+                level: log::Level::Warn,
+            },
+        );
+        let mut session = Stats {
+            slot: c.hints.new_slot(),
+            traffic: Some(c.traffic.clone()),
+            ..Default::default()
+        };
+        let live = Arc::new(std::sync::Mutex::new(c));
+        session.live = Some(live.clone());
+        let addr = "1.1.1.1:1".parse().unwrap();
+        let mut status = Vec::new();
+        number(&mut status, 3, 583_130);
+        session.status(&status, addr).unwrap();
+        let mut invalid = status.clone();
+        bytes(&mut invalid, 4, &[0; 31]);
+        assert!(session.status(&invalid, addr).is_err());
+        assert!(
+            live.lock()
+                .unwrap()
+                .hints
+                .recent(Instant::now())
+                .next()
+                .is_none()
+        );
+        bytes(&mut status, 4, &[0; 32]);
+        number(&mut status, 7, 100);
+        number(&mut status, 8, 200);
+        session.status(&status, addr).unwrap();
+        let mut frame = Vec::new();
+        bytes(&mut frame, 1, &support::bytes(&f["headers"][0]["vote"]));
+        session.handle(41, &frame, || Ok(1200)).unwrap();
+        let mut invalid = frame.clone();
+        invalid[8] ^= 1;
+        session.handle(41, &invalid, || Ok(992)).unwrap();
+        assert_eq!(
+            live.lock().unwrap().hints.below_fingerprint_counts(),
+            (1, 0, 0)
+        );
+        session.handle(41, &frame, || Ok(992)).unwrap();
+        {
+            let mut c = live.lock().unwrap();
+            let samples: Vec<_> = c.hints.recent(Instant::now()).collect();
+            assert_eq!(samples.len(), 2);
+            assert_eq!(samples[0].0, "below_fingerprint_status");
+            assert_eq!(samples[0].1.seq, 583_130);
+            assert_eq!(samples[0].1.signer_resolved, None);
+            assert_eq!(samples[1].0, "below_fingerprint_validation");
+            assert_eq!(samples[1].1.seq, 42);
+            assert_eq!(samples[1].1.signer_resolved, Some(false));
+            assert_eq!(c.hints.latest(Instant::now()), None);
+            assert_eq!(c.last_event, 0);
+            history
+                .apply(
+                    &SignedList::verify(&serde_json::to_vec(&f["listing"]).unwrap(), pin).unwrap()
+                        [0],
+                    900,
+                )
+                .unwrap();
+            c.history = history;
+        }
+        session.handle(41, &frame, || Ok(992)).unwrap();
+        let c = live.lock().unwrap();
+        assert_eq!(c.hints.below_fingerprint_counts(), (1, 2, 1));
+        assert_eq!(
+            c.hints
+                .recent(Instant::now())
+                .last()
+                .unwrap()
+                .1
+                .signer_resolved,
+            Some(true)
+        );
+        assert_eq!(c.last_event, 992);
+        assert!(!c.blocked);
+        let summary = session.to_string();
+        assert!(summary.contains("session slot 1"));
+        assert!(summary.contains("peer status ledger 583130"));
+        assert!(summary.contains("relayed validation ledger 42"));
+        assert!(!summary.contains(&addr.to_string()));
+    }
+
+    #[test]
     fn observations() {
         let mut s = Stats::default();
         assert_eq!(
-            s.handle(3, &[8, 0, 16, 128, 1]).unwrap().unwrap(),
+            s.handle(3, &[8, 0, 16, 128, 1], now).unwrap().unwrap(),
             [8, 1, 16, 128, 1]
         );
         for bad in [&[8, 1, 8, 0][..], &[8, 128, 0], &[16, 0], &[8, 2]] {
-            assert!(s.handle(3, bad).is_err())
+            assert!(s.handle(3, bad, now).is_err())
         }
         let mut b = Vec::new();
         bytes(
@@ -719,9 +865,9 @@ mod tests {
             1,
             include_bytes!("../../../tests/fixtures/109037289.val"),
         );
-        s.handle(41, &b).unwrap();
+        s.handle(41, &b, now).unwrap();
         b[8] ^= 1;
-        s.handle(41, &b).unwrap();
+        s.handle(41, &b, now).unwrap();
         assert_eq!(
             (s.validations, s.rejected_validations, s.rejected_manifests),
             (1, 1, 0)

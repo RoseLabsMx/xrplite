@@ -92,7 +92,13 @@ protocol=http
                         raise ValueError("trial budget exceeded")
                     print(dict(stage=stage, elapsed=round(time.monotonic()-begin),
                                state=info["server_state"], coverage=info["complete_ledgers"],
-                               tip=seq, segments=size, journal=evidence), flush=True)
+                               tip=seq, segments=size, journal=evidence,
+                               peer_hints=info.get("peer_hints", {}),
+                               low_status=metrics.get("xrplite_below_fingerprint_status_total"),
+                               low_validation=metrics.get("xrplite_below_fingerprint_validation_total"),
+                               low_resolved=metrics.get(
+                                   "xrplite_below_fingerprint_resolved_validation_total")),
+                          flush=True)
                     if args.compare and seq and time.monotonic()-last_compare >= 45:
                         proof = call(port, "ledger_provenance", {"ledger_index": seq})
                         if proof["supporting_sequence"] < seq:

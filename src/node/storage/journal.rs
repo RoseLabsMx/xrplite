@@ -71,7 +71,7 @@ pub fn interrupt(stage: &str) {
 const BLOCK: usize = 4 << 20;
 // An unpacked unit is either one original frame or a bounded group of
 // complete frames. Authenticate the original logical chain in both cases.
-fn packet(file: &mut File, left: u64) -> Result<Vec<u8>> {
+fn packet(file: &mut impl Read, left: u64) -> Result<Vec<u8>> {
     let mut bytes = [0; 4];
     file.read_exact(&mut bytes)?;
     let word = u32::from_be_bytes(bytes);
@@ -239,10 +239,11 @@ impl Journal {
         let mut size = 0;
 
         self.file.rewind()?;
+        let mut reader = io::BufReader::with_capacity(256 << 10, &mut self.file);
         let mut left = self.len;
         let mut digest = [0; 32];
         while left > 0 {
-            let packet = packet(&mut self.file, left)?;
+            let packet = packet(&mut reader, left)?;
             let mut data = packet.as_slice();
             while !data.is_empty() {
                 digest = chain(digest, frame(&mut data)?);
@@ -255,6 +256,9 @@ impl Journal {
                 size = 0;
             }
         }
+        // Read-ahead may include an unguarded tail. Truncate at the logical cursor.
+        let end = reader.stream_position()?;
+        self.file.seek(SeekFrom::Start(end))?;
         require(digest == self.digest, "journal integrity")?;
         Ok(blocks)
     }
@@ -264,12 +268,13 @@ impl Journal {
         mut visit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         self.file.rewind()?;
+        let mut reader = io::BufReader::with_capacity(256 << 10, &mut self.file);
         let mut digest = [0; 32];
         for &(size, expected) in blocks {
             // Recheck whole record-aligned blocks in memory before decoding.
             let mut block = Vec::with_capacity(size);
             while block.len() < size {
-                block.extend(packet(&mut self.file, (size - block.len()) as u64)?);
+                block.extend(packet(&mut reader, (size - block.len()) as u64)?);
             }
             let mut data = block.as_slice();
             while !data.is_empty() {
@@ -281,6 +286,9 @@ impl Journal {
                 visit(frame(&mut data)?)?;
             }
         }
+        // Read-ahead may include an unguarded tail. Truncate at the logical cursor.
+        let end = reader.stream_position()?;
+        self.file.seek(SeekFrom::Start(end))?;
         require(digest == self.digest, "missing replay data")
     }
     pub fn stable(&self) -> Result<()> {
@@ -419,6 +427,7 @@ fn guarded_prefix() {
     })
     .unwrap();
     assert_eq!(n, 1);
+    assert_eq!(j.file.metadata().unwrap().len(), j.len);
     let blocks = j.authenticate().unwrap();
     j.file.seek(SeekFrom::End(-1)).unwrap();
     j.file.write_all(b"Z").unwrap();

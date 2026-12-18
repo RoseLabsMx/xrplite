@@ -29,6 +29,21 @@ When `server_state` is `waiting_for_lists`, inspect `list_wait_reason`, `list_re
 
 The coordinator checks the clock every five seconds even during peer requests and retry waits. A failed clock check suspends publication until a new complete refresh. A clock fault can bring the next regular check forward once 60 seconds have elapsed since the last successful refresh. Failed downloads retain their bounded retry schedule. A refresh spanning a clock fault cannot restore trust. Once the lists recover, `syncing` may persist while the node obtains fresh support and joins a gap. Keep the journal and guard intact.
 
+## Diagnosing low peer sequences
+
+If a sequence such as 583130 appears in an Overlay log, check `result.state.peer_hints` in `server_state` or `result.info.peer_hints` in `server_info`. For example, a single session might supply both of these observations.
+
+```json
+{
+  "status": {"seq": 109037289, "slot": 3, "age": 1},
+  "below_fingerprint_validation": {"seq": 583130, "slot": 3, "age": 2, "signer_resolved": false}
+}
+```
+
+Here the peer reported a recent status and delivered a low validation whose signer XRPLite could not link to a listed master. The session slot identifies a connection within this process. It survives observation window renewals and changes on reconnect. It cannot identify the validator. Check the [hint categories](rpc-api.md) and compare `validated_ledger.seq` and `validated_ledger.age` over time.
+
+The node logs a below-fingerprint observation at INFO at most once per 30 seconds per message type across all slots. Session summaries show the last status and validation separately. The counters `xrplite_below_fingerprint_status_total` and `xrplite_below_fingerprint_validation_total` count deliveries since startup, including duplicates. `xrplite_below_fingerprint_resolved_validation_total` counts the subset of low validations with a resolved signer. The `xrplite_unanchored_hint` gauge follows the RPC field and disappears when it is null. Historical requests and advertised history ranges are separate from these diagnostics.
+
 ## Logs and metrics
 
 Logs go to stderr in UTC with a component, severity and message. Levels are `FTL`, `ERR`, `WRN`, `NFO`, `DBG` and `TRC`. Set `log=info` for periodic Network, Backfill and Resources summaries. The network summary distinguishes held sessions from peers active in the last 20 seconds. Backfill progress is the smaller of the count and elapsed-time fractions. A negative tip age indicates a future close timestamp.

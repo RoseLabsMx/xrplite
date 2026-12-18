@@ -2,7 +2,7 @@
 //! It confers no authority over a later ledger by itself.
 use crate::*;
 use xrplite::{LedgerHash, RawLedgerHeader, protocol::Object, quorum::compare_state_path};
-const HEIGHT: u32 = 109_037_056;
+pub(crate) const HEIGHT: u32 = 109_037_056;
 const MAIN: &str = "B1FA1E7F9BB89B44404117BF9F67D09A66872EE40909053F1BF0885819A39C74";
 fn key() -> [u8; 32] {
     let mut out = [0; 32];

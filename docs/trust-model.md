@@ -12,6 +12,8 @@ A validated response means that the local node accepted the ledger under its Mai
 
 Both publishers must refresh successfully. A validator needs membership under the configured threshold, a valid delegation and a current eligible signed vote. Duplicate deliveries and rotated keys cannot increase a master's weight. The collector excludes equivocators and halts on evidence that makes conflicting certificates possible. Expired trust, clock gaps and insufficient diversity block progress. The node must recover fresh evidence before resuming.
 
+A peer can deliver another node's validation. A low sequence in [peer diagnostics](operations.md#diagnosing-low-peer-sequences) does not identify the signer or establish equivocation. The collector ignores votes it cannot link to a listed master. Diagnostics never exclude a master, change the quorum denominator or bypass conflict checks.
+
 The live quorum is at least the configured floor and uses the larger of 80% of enabled validators and 60% of trusted validators, rounded up using the reference implementation's binary32 products. Negative UNL exclusions require authenticated parent state. Preliminary support can start acquisition but cannot authorize a commit.
 
 ## Historical limits

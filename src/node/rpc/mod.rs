@@ -489,9 +489,22 @@ fn dispatch_with_clock(
         return Ok(json!({}));
     }
     if matches!(method, "server_info" | "server_state") {
-        let mut info = json!({"build_version":concat!("XRPLite/",env!("CARGO_PKG_VERSION")),"network_id":s.network,"server_state":"disconnected","complete_ledgers":"empty","unanchored_peer_hint":s.hint});
+        let mut info = json!({"build_version":concat!("XRPLite/",env!("CARGO_PKG_VERSION")),"network_id":s.network,"server_state":"disconnected","complete_ledgers":"empty","unanchored_peer_hint":null,"peer_hints":{}});
         if let Some(c) = &s.authority {
             let c = c.lock().map_err(|_| "notReady")?;
+            let observed = Instant::now();
+            info["unanchored_peer_hint"] = c.hints.latest(observed).into();
+            for (name, hint) in c.hints.recent(observed) {
+                let mut detail = json!({
+                    "seq": hint.seq,
+                    "slot": hint.slot,
+                    "age": observed.saturating_duration_since(hint.at).as_secs(),
+                });
+                if let Some(resolved) = hint.signer_resolved {
+                    detail["signer_resolved"] = resolved.into();
+                }
+                info["peer_hints"][name] = detail;
+            }
             info["peer_subnets"] = c.peers.diversity().into();
             if let Some(st) = &s.native {
                 if let Some((n, _)) = st.target() {
@@ -822,10 +835,62 @@ fn fixture_state(dir: Option<&support::Paths>, age: u32) -> Shared {
         optional_history: true,
         accounts: None,
         network: 0,
-        hint: None,
         max_age: age,
     }))
 }
+#[test]
+fn peer_hints_are_diagnostic_only() {
+    use telemetry::hints::{Hint, Source};
+    let dir = support::Paths::new();
+    let state = fixture_state(Some(&dir), u32::MAX);
+    let mut s = lock(&state).unwrap();
+    let before = dispatch(&mut s, "server_info", Params::default(), None).unwrap();
+    assert_eq!(before["info"]["peer_hints"], json!({}));
+    assert_eq!(before["info"]["unanchored_peer_hint"], Value::Null);
+    {
+        let mut c = s.authority.as_ref().unwrap().lock().unwrap();
+        for (source, seq, signer_resolved) in [
+            (Source::Status, 109_037_289, None),
+            (Source::Validation, 109_037_290, None),
+            (Source::Status, 583_130, None),
+            (Source::Validation, 583_131, Some(false)),
+        ] {
+            let slot = c.hints.new_slot();
+            c.hints.record(
+                source,
+                Hint {
+                    seq,
+                    slot,
+                    at: Instant::now(),
+                    signer_resolved,
+                },
+            );
+        }
+    }
+    for (method, field) in [("server_info", "info"), ("server_state", "state")] {
+        let reply = dispatch(&mut s, method, Params::default(), None).unwrap();
+        let info = &reply[field];
+        assert_eq!(info["validated_ledger"], before["info"]["validated_ledger"]);
+        assert_eq!(info["server_state"], "tracking");
+        assert_eq!(info["unanchored_peer_hint"], 109_037_290);
+        let hints = &info["peer_hints"];
+        assert_eq!(hints["status"]["seq"], 109_037_289);
+        assert_eq!(hints["validation"]["seq"], 109_037_290);
+        assert_eq!(hints["below_fingerprint_status"]["slot"], 3);
+        assert_eq!(hints["below_fingerprint_status"]["seq"], 583_130);
+        assert!(
+            hints["below_fingerprint_status"]
+                .get("signer_resolved")
+                .is_none()
+        );
+        assert_eq!(
+            hints["below_fingerprint_validation"]["signer_resolved"],
+            false
+        );
+        assert!(hints["below_fingerprint_validation"]["age"].is_u64());
+    }
+}
+
 #[test]
 fn list_wait_preserves_history_and_withholds_latest() {
     let dir = support::Paths::new();

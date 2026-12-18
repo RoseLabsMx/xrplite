@@ -70,13 +70,23 @@ fn metrics(state: &Shared) -> Result<String> {
         "xrplite_optional_history_enabled {}",
         u8::from(s.optional_history)
     )?;
-    if let Some(h) = s.hint {
-        writeln!(out, "xrplite_unanchored_hint {h}")?;
-    }
     let mut traffic = None;
     if let Some(live) = &s.authority {
         let c = live.lock().map_err(|_| "live evidence lock")?;
         traffic = Some(c.traffic.clone());
+        if let Some(h) = c.hints.latest(Instant::now()) {
+            writeln!(out, "xrplite_unanchored_hint {h}")?;
+        }
+        let (status, validation, resolved) = c.hints.below_fingerprint_counts();
+        writeln!(out, "xrplite_below_fingerprint_status_total {status}")?;
+        writeln!(
+            out,
+            "xrplite_below_fingerprint_resolved_validation_total {resolved}"
+        )?;
+        writeln!(
+            out,
+            "xrplite_below_fingerprint_validation_total {validation}"
+        )?;
         writeln!(
             out,
             "xrplite_early_header_enabled {}",
@@ -617,7 +627,6 @@ mod tests {
             native: None,
             authority: None,
             network: 1,
-            hint: Some(100),
             max_age: 30,
         }));
         assert!(metrics(&state).is_err());
@@ -667,7 +676,8 @@ mod tests {
         write!(m, "GET /metrics HTTP/1.1\r\nHost: {scrape_host}\r\n\r\n").unwrap();
         let mut reply = String::new();
         m.read_to_string(&mut reply).unwrap();
-        assert!(reply.contains("xrplite_unanchored_hint 100"));
+        assert!(reply.contains("xrplite_network_id 1"));
+        assert!(!reply.contains("xrplite_unanchored_hint"));
         assert!(!reply.contains("xrplite_bodies_through"));
         for extra in ["Origin: https://example.org", "Host: other.example.org"] {
             let mut client = TcpStream::connect(a).unwrap();
@@ -716,8 +726,20 @@ mod tests {
 fn bounded_acquisition_scrape() {
     use telemetry::acquisition::Work;
     let dir = crate::support::Paths::new();
-    let (st, c) = chain::rpc_fixture(&dir);
+    let (st, mut c) = chain::rpc_fixture(&dir);
     let at = Instant::now();
+    use telemetry::hints::{Hint, Source};
+    for seq in [109_037_289, 583_130] {
+        c.hints.record(
+            Source::Status,
+            Hint {
+                seq,
+                slot: 1,
+                at,
+                signer_resolved: None,
+            },
+        );
+    }
     c.traffic.latency.record(telemetry::latency::Publication {
         seq: 1,
         support: Some(at),
@@ -741,11 +763,14 @@ fn bounded_acquisition_scrape() {
         native: Some(st),
         authority: Some(Arc::new(std::sync::Mutex::new(c))),
         network: 0,
-        hint: None,
         max_age: 30,
     }));
     let scrape = metrics(&state).unwrap();
     assert!(!scrape.contains("arbitrary"));
+    assert!(scrape.contains("xrplite_unanchored_hint 109037289\n"));
+    assert!(scrape.contains("xrplite_below_fingerprint_status_total 1\n"));
+    assert!(scrape.contains("xrplite_below_fingerprint_validation_total 0\n"));
+    assert!(scrape.contains("xrplite_below_fingerprint_resolved_validation_total 0\n"));
     assert!(scrape.contains("xrplite_direct_support_to_unlock_ms_p95 0\n"));
     assert!(scrape.contains("xrplite_history_errors_total{reason=\"other\"} 1\n"));
     assert!(scrape.contains("xrplite_history_failed_batches_total 1\n"));

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Separate peer status and relayed validation hints in health RPC and logs. Report observations below the Mainnet fingerprint separately and expire hints after 60 seconds.
+
 * Add experimental xrpld fetch packs and optional XRPLA binary RPC or signed archive reads for older history. Both modes default to off. See the [qualification limits](docs/backfill-results.md).
 
 * Add paired Mainnet observations, direct publication timings, peer pressure counters and Linux cgroup resource measurements.

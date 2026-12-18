@@ -48,7 +48,18 @@ Each line in a request block is a separate request. The examples with ledger 44 
 {"id":"closed","command":"ledger_closed"}
 ```
 
-`ping` returns an empty result apart from HTTP status. The other health methods return `result.info` or `result.state` with `build_version`, `network_id`, `server_state`, `complete_ledgers` and `unanchored_peer_hint`. The optional hint value can be null. It has no authority.
+`ping` returns an empty result apart from HTTP status. The other health methods return `result.info` or `result.state` with `build_version`, `network_id`, `server_state`, `complete_ledgers`, `unanchored_peer_hint` and `peer_hints`. Use `validated_ledger` to monitor the verified tip.
+
+`peer_hints` contains the latest observation per category across monitored sessions. Each entry contains the ledger sequence `seq`, anonymous connection `slot` and `age` in whole seconds since local observation. Entries expire after 60 seconds. An empty object means no recent observations.
+
+| Category | Observation |
+|---|---|
+| `status` | A peer reported a sequence with a 32-byte ledger hash. |
+| `validation` | A peer supplied a full validation with a valid signature and a signing time within the local clock window. |
+| `below_fingerprint_status` | A status report below the Mainnet fingerprint at ledger 109037056. |
+| `below_fingerprint_validation` | A validation below that fingerprint. The extra boolean `signer_resolved` indicates whether local evidence linked the signing key to a master listed by at least one active publisher at observation time. |
+
+Below-fingerprint reports appear only in their separate categories. `unanchored_peer_hint` is the sequence of the most recent remaining status or validation, or null if neither is recent. No hint grants authority. A peer can relay validations from many signers. Resolving a signer alone does not establish vote eligibility or support. See [diagnosing low sequences](operations.md#diagnosing-low-peer-sequences).
 
 | `server_state` | Meaning |
 |---|---|

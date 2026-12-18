@@ -538,7 +538,6 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
         metrics: cfg.metrics,
         optional_history: cfg.optional_history,
         network: 0,
-        hint: None,
         max_age: cfg.max_age,
     }));
     std::thread::scope(|scope| -> Result<()> {
