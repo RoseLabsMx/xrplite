@@ -44,10 +44,180 @@ fn decode<'a>(raw: &'a [u8], child: &Hash, n: u32) -> Result<Vec<Object<'a>>> {
     Ok(objects)
 }
 
+use xrplite::LedgerHash;
+pub(crate) struct Pack {
+    pub bodies: Vec<Ledger>,
+    pub state_bytes: u64,
+}
+pub(crate) fn bodies(raw: &[u8], child: &Hash, n: u32, mut expected: LedgerHash) -> Result<Pack> {
+    let mut groups = BTreeMap::<u32, (Option<RawLedgerHeader>, Nodes)>::new();
+    let mut state_bytes = 0;
+    for Object { seq, hash, data } in decode(raw, child, n)? {
+        let (prefix, payload) = data.split_at(4);
+        let (header, nodes) = groups.entry(seq).or_default();
+        let tag = match prefix {
+            b"LWR\0" => {
+                let h = RawLedgerHeader::try_from(payload)?;
+                require(
+                    h.sequence() == seq && header.replace(h).is_none(),
+                    "ambiguous pack header",
+                )?;
+                continue;
+            }
+            b"MLN\0" => {
+                state_bytes += data.len() as u64;
+                continue;
+            }
+            b"MIN\0" if payload.len() == 512 => 2,
+            b"SND\0" if payload.len() > 32 => 4,
+            _ => return Err("bad pack prefix".into()),
+        };
+        // Node-store inners always contain all 16 hashes. Convert sparse
+        // branches to canonical overlay encoding before ordinary traversal.
+        let mut node = Vec::new();
+        if tag == 2 && payload.chunks_exact(32).filter(|v| *v != [0; 32]).count() < 12 {
+            for (slot, h) in payload.chunks_exact(32).enumerate() {
+                if h != [0; 32] {
+                    node.extend(h);
+                    node.push(slot as u8);
+                }
+            }
+            node.push(3);
+        } else {
+            node.extend(payload);
+            node.push(tag);
+        }
+        nodes.insert(hash, node);
+    }
+    let mut bodies = Vec::with_capacity(3);
+    for (seq, (header, nodes)) in groups.into_iter().rev().take(3) {
+        require(n - seq == bodies.len() as u32, "gap in pack")?;
+        let h = header.ok_or("no pack header")?;
+        h.check_hash(expected)?;
+        expected = h.parent_hash();
+        let body = rows_cached(h, None, nodes, |_| Err("incomplete pack".into()));
+        match body {
+            Ok(body) => bodies.push(body),
+            Err(_) if !bodies.is_empty() => break,
+            Err(e) => return Err(e),
+        }
+    }
+    require(!bodies.is_empty(), "empty pack")?;
+    Ok(Pack {
+        bodies,
+        state_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const CHILD: Hash = *b"0123456789abcdef0123456789abcdef";
+
+    fn object(raw: &mut Vec<u8>, seq: u32, data: &[u8]) -> Hash {
+        let hash = digest(b"", data);
+        let mut obj = vec![];
+        bytes(&mut obj, 1, &hash);
+        bytes(&mut obj, 4, data);
+        number(&mut obj, 5, seq);
+        bytes(raw, 6, &obj);
+        hash
+    }
+    fn put_vl(buf: &mut Vec<u8>, data: &[u8]) {
+        let n = data.len();
+        if n <= 192 {
+            buf.push(n as u8)
+        } else if n <= 12480 {
+            let v = n - 193;
+            buf.extend([193 + (v >> 8) as u8, v as u8]);
+        } else {
+            let v = n - 12481;
+            buf.extend([241 + (v >> 16) as u8, (v >> 8) as u8, v as u8]);
+        }
+        buf.extend(data);
+    }
+    fn tree(raw: &mut Vec<u8>, n: u32, depth: usize, pairs: &[(Hash, Hash)]) -> Hash {
+        if depth > 0 && pairs.len() == 1 {
+            return pairs[0].1;
+        }
+        let mut inner = b"MIN\0".to_vec();
+        for i in 0..16 {
+            let part: Vec<_> = pairs
+                .iter()
+                .copied()
+                .filter(|(id, _)| (id[depth / 2] >> (4 * (1 - depth % 2))) & 15 == i)
+                .collect();
+            inner.extend(if part.is_empty() {
+                [0; 32]
+            } else {
+                tree(raw, n, depth + 1, &part)
+            });
+        }
+        object(raw, n, &inner)
+    }
+    #[test]
+    fn public_trees() {
+        for (text, count) in [
+            (include_str!("../../../../tests/fixtures/109037289.txt"), 83),
+            (
+                include_str!("../../../../tests/fixtures/109053423.txt"),
+                189,
+            ),
+        ] {
+            let mut lines = text.lines();
+            let header =
+                input::decode(lines.next().unwrap().split_whitespace().next().unwrap()).unwrap();
+            let h = RawLedgerHeader::try_from(header.as_slice()).unwrap();
+            let n = h.sequence();
+            let mut r = query(&CHILD);
+            r[3] = 0;
+            let mut pairs = vec![];
+            let mut rows = vec![];
+            for line in lines {
+                let mut p = line.split_whitespace();
+                let tx = input::decode(p.next().unwrap()).unwrap();
+                let meta = input::decode(p.next().unwrap()).unwrap();
+                let id = digest(b"TXN\0", &tx);
+                if let Some(expected) = p.next() {
+                    assert_eq!(id.as_slice(), input::decode(expected).unwrap());
+                }
+                let mut data = b"SND\0".to_vec();
+                put_vl(&mut data, &tx);
+                put_vl(&mut data, &meta);
+                data.extend(id);
+                pairs.push((id, object(&mut r, n, &data)));
+                rows.push((tx, meta));
+            }
+            object(&mut r, n, &[&b"LWR\0"[..], &header].concat());
+            assert!(bodies(&r, &CHILD, n, h.hash()).is_err());
+            assert_eq!(&tree(&mut r, n, 0, &pairs), h.transaction_root().as_bytes());
+            object(&mut r, n, b"MLN\0ignored");
+            let mut result = bodies(&r, &CHILD, n, h.hash()).unwrap();
+            assert_eq!(result.state_bytes, 11);
+            assert_eq!(result.bodies[0].rows.len(), count);
+            rows.sort();
+            result.bodies[0].rows.sort();
+            assert_eq!(rows, result.bodies[0].rows);
+            assert!(bodies(&r, &CHILD, n, h.parent_hash()).is_err());
+        }
+    }
+    #[test]
+    fn empty_chain() {
+        let mut r = query(&CHILD);
+        r[3] = 0;
+        let mut parent = [0; 32];
+        for n in 1u32..=4 {
+            let mut data = vec![0; 122];
+            data[..4].copy_from_slice(b"LWR\0");
+            data[4..8].copy_from_slice(&n.to_be_bytes());
+            data[16..48].copy_from_slice(&parent);
+            parent = object(&mut r, n, &data);
+            if n == 4 {
+                let hash = RawLedgerHeader::try_from(&data[4..]).unwrap().hash();
+                assert_eq!(bodies(&r, &CHILD, 4, hash).unwrap().bodies.len(), 3);
+            }
+        }
+    }
     #[test]
     fn envelope() {
         assert_eq!(query(&CHILD),b"\x08\x06\x10\x01\x22\x20\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39abcdef0123456789abcdef");

@@ -39,3 +39,5 @@ e5534e0efa2e70744bb04e9c66a9b944d920e417ec6d5b3fd4169e6605bcba03  include/xrpl/s
 5126da33b706dc7d2fe1e54cb88013e610edf3d5e484f99bb8a91bfbc605c58f  src/xrpld/app/ledger/detail/LedgerMaster.cpp
 3ed406cb1f104b65b171535830fc14fd2e90d34797ff57cfac08b81ab4e0487a  src/xrpld/overlay/detail/PeerImp.cpp
 ~~~
+
+The public-tree regression generates synthetic packs from both pinned transaction fixtures. It encodes VL transaction and metadata pairs, derives TXN identifiers, constructs a 16-way tree by hexadecimal prefix and checks the pinned header roots. Sparse full-width inner objects must be converted to canonical sparse overlay nodes before traversal. Treating these as dense nodes caused InvalidProof on the first fixture.

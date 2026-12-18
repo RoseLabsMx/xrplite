@@ -237,6 +237,14 @@ fn vl<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
 fn rows(
     header: RawLedgerHeader,
     seed: Option<Vec<u8>>,
+    fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>,
+) -> Result<Ledger> {
+    rows_cached(header, seed, Nodes::new(), fetch)
+}
+fn rows_cached(
+    header: RawLedgerHeader,
+    seed: Option<Vec<u8>>,
+    mut cache: Nodes,
     mut fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>,
 ) -> Result<Ledger> {
     let root = *header.transaction_root().as_bytes();
@@ -248,7 +256,6 @@ fn rows(
     if root != [0; 32] {
         todo.push_back(([0; 33], root))
     }
-    let mut cache = Nodes::new();
     if let Some(node) = seed {
         require(node_hash(1, &node)? == root, "wrong transaction seed")?;
         cache.insert(root, node);
