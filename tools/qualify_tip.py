@@ -60,7 +60,7 @@ def assessment(report, history=False):
                 same_tip_pct=round(100*ties/scheduled, 4))
 
 
-def trial(reference, ws, seconds, history=False):
+def trial(reference, ws, seconds, history=False, relative_timings=False):
     with tempfile.TemporaryDirectory(prefix="xrplite-tip-") as temp:
         config = Path(temp) / "local.cfg"
         text = Path("deploy/local.cfg").read_text().replace("ip=0.0.0.0", "ip=" + LOCAL)
@@ -91,7 +91,7 @@ def trial(reference, ws, seconds, history=False):
                     pass
             else:
                 raise RuntimeError("local warmup incomplete, last state " + state)
-            result = observe(lite, reference, seconds, (stream, ws))
+            result = observe(lite, reference, seconds, (stream, ws), relative_timings)
             result["qualification"] = assessment(result, history)
             return result
         finally:
@@ -114,11 +114,13 @@ if __name__ == "__main__":
     parser.add_argument("--reference", type=int, required=True)
     parser.add_argument("--reference-ws", type=int, required=True)
     parser.add_argument("--seconds", type=int, choices=(60, 600, 3600), default=600)
+    parser.add_argument("--history", action="store_true", help="Enable optional backfill on the disposable node")
+    parser.add_argument("--relative-timings", action="store_true")
     args = parser.parse_args()
     host = str(args.reference_host)
     if not (args.reference_host.is_loopback or any(args.reference_host in ipaddress.ip_network(net)
             for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))) or not (
             0 < args.reference <= 65535 and 0 < args.reference_ws <= 65535 and args.reference != args.reference_ws):
         parser.error("expected authorized private or loopback host with distinct ports")
-    result = trial((host, args.reference), (host, args.reference_ws), args.seconds)
+    result = trial((host, args.reference), (host, args.reference_ws), args.seconds, args.history, args.relative_timings)
     print(json.dumps(result))

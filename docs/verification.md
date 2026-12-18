@@ -9,7 +9,7 @@
 
 ## Network scheduling
 
-The writer uses one active acquisition route. On the first socket timeout it can try a different eligible IP after 200 ms if trust and diversity remain sufficient. A failed alternate returns to normal backoff. Peer cooldowns remain in force. Storage, clock, proof and signature failures do not qualify for prompt failover.
+The writer uses one active acquisition route. See [M27 scheduling](m27.md) for rolling live budgets and optional, untrusted candidate preparation. On the first socket timeout it can try a different eligible IP after 200 ms if trust and diversity remain sufficient. A failed alternate returns to normal backoff. Peer cooldowns remain in force. Storage, clock, proof and signature failures do not qualify for prompt failover.
 
 History uses up to three speculative lanes with ordered checks and commits. Requests are spaced by at least 125 ms on a session and 85 ms across history sessions. Supported live work stops new optional history batches. Required joins and repairs take priority. HTTP and WebSocket fallback can supply matching bodies only. A fallback cannot supply trust.
 

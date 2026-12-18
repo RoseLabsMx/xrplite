@@ -1,4 +1,4 @@
-"""Bounded, read-only paired Mainnet observations. Output only aggregate statistics."""
+"""Bounded, read-only paired Mainnet observations. Aggregate statistics and optional relative arrival timings."""
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -88,6 +88,9 @@ class Node:
             row = dict(start=start, end=end)
             tip = info.get("validated_ledger")
             if tip is None:
+                state = info.get("server_state")
+                if state in ("waiting_for_lists", "syncing", "connecting", "halted", "disconnected"):
+                    row["unavailable_state"] = state
                 return row
             seq, digest = identity(tip["seq"], tip["hash"])
             age = tip["age"]
@@ -182,6 +185,7 @@ def report(pairs, measures=(), max_age=30):
         counts["reference_healthy"] += 1
         if not ok[0]:
             counts["local_unavailable"] += 1
+            counts["unavailable_" + a.get("unavailable_state", "other")] += 1
             outage += 1
             longest = max(longest, outage)
             continue
@@ -260,7 +264,7 @@ def listen(endpoint, stop, sink):
             delay = min(delay*2, 60)
 
 
-def streams_report(streams, pairs):
+def streams_report(streams, pairs, relative_timings=False):
     seen, closes = {}, {}
     arrivals, health = [], []
     for _, a, b in pairs:
@@ -301,9 +305,16 @@ def streams_report(streams, pairs):
         distribution.update(min=delays[0], median=median(delays), max=delays[-1],
                             p95=delays[math.ceil(.95*len(delays))-1],
                             p99=delays[math.ceil(.99*len(delays))-1])
-    return dict(lite=health[0], reference=health[1], delay_s=distribution,
-                reference_closes=len(b), unmatched_reference=len(b)-len(delays),
-                unmatched_lite=len(a)-len(delays))
+    result = dict(lite=health[0], reference=health[1], delay_s=distribution,
+                  reference_closes=len(b), unmatched_reference=len(b)-len(delays),
+                  unmatched_lite=len(a)-len(delays))
+    if relative_timings:
+        # Emit no absolute timestamps, endpoint information or ledger identifiers.
+        origin = next(iter(b.values()), 0)
+        result["relative_ms"] = [
+            [round(1000*(t-origin)), round(1000*(a[n]-t)) if n in a else None]
+            for n, t in b.items()]
+    return result
 
 
 def diagnostics(report):
@@ -337,7 +348,7 @@ def diagnostics(report):
                 limitations=issues)
 
 
-def observe(lite, reference, seconds, sockets=()):
+def observe(lite, reference, seconds, sockets=(), relative_timings=False):
     stop = Event()
     queues = [Queue(maxsize=8192) for _ in sockets]
     for endpoint, sink in zip(sockets, queues):
@@ -352,7 +363,7 @@ def observe(lite, reference, seconds, sockets=()):
     if sockets:
         require(not any(q.full() for q in queues))
         events = [[q.get_nowait() for _ in range(q.qsize())] for q in queues]
-        result["streams"] = streams_report(events, pairs)
+        result["streams"] = streams_report(events, pairs, relative_timings)
     result["diagnostics"] = diagnostics(result)
     return result
 
@@ -391,6 +402,7 @@ def main():
     p.add_argument("--reference", type=int, required=True)
     p.add_argument("--seconds", type=int, default=120)
     p.add_argument("--ws", nargs=2, type=int, metavar=("LITE", "REFERENCE"))
+    p.add_argument("--relative-timings", action="store_true")
     args = p.parse_args()
     try:
         host = ipaddress.IPv4Address(args.host)
@@ -403,7 +415,7 @@ def main():
         p.error("expected a private IPv4 host, distinct ports and 60–3600 seconds")
     sockets = [(str(host), port) for port in args.ws or []]
     print(json.dumps(observe((str(host), args.lite), (str(host), args.reference),
-                             args.seconds, sockets), indent=2))
+                             args.seconds, sockets, args.relative_timings), indent=2))
 
 
 if __name__ == "__main__":

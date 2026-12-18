@@ -40,3 +40,26 @@ class Qualification(unittest.TestCase):
         result = sample()
         result["history"]["delta"]["history_committed_total"] = 1
         self.assertEqual(assessment(result)["issues"], ["history_activity"])
+
+class ConcurrentHistory(unittest.TestCase):
+    def test_checks_both_modes_and_increment(self):
+        from compare_tip_windows import compare
+        import json
+        live, loaded = sample(), sample()
+        for report in (live, loaded):
+            report.update(paired=3600, missed_metrics=0)
+            report["streams"]["delay_s"]["median"] = .1
+        live["streams"]["delay_s"]["p95"] = .5
+        loaded["history"]["optional_history_enabled"] = 1
+        loaded["history"]["delta"]["history_committed_total"] = 300
+        result = compare(json.loads(json.dumps(live)), loaded)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["additional_p95_ms"], 250)
+        live["streams"]["delay_s"]["p95"] = .499
+        self.assertEqual(compare(live, loaded)["issues"], ["p95_increase"])
+        loaded["history"]["delta"]["history_committed_total"] = 0
+        loaded["qualification"] = {"passed": True}
+        self.assertIn("loaded_window", compare(live, loaded)["issues"])
+        loaded["paired"] = 4000
+        with self.assertRaises(ValueError):
+            compare(live, loaded)

@@ -107,6 +107,9 @@ class Streams(unittest.TestCase):
         result = streams_report((a, b), [])
         self.assertEqual(result["lite"], dict(snapshots=2, duplicates=1, errors=1, skipped=1))
         self.assertEqual(result["unmatched_reference"], 2)
+        self.assertNotIn("relative_ms", result)
+        self.assertEqual(streams_report((a, b), [], True)["relative_ms"],
+                         [[0, -200], [2800, None], [5800, None], [6800, 1000]])
         self.assertAlmostEqual(result["delay_s"]["min"], -.2)
         self.assertEqual(result["delay_s"]["p99"], 1)
 
