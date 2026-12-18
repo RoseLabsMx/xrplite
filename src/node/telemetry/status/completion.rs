@@ -87,6 +87,7 @@ fn strict_floors_once_and_restart() {
         target: 110,
         days: 1,
         committed: 4,
+        pending: 0.,
     };
     assert!(tracker.sample(Some(p), Some(30)).is_none());
     p.at += Duration::from_secs(10);

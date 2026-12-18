@@ -227,6 +227,16 @@ impl Provider {
         let was_disabled = self.budget.disabled;
         let failures = stats.source_failures.load(Relaxed);
         let step = self.advance(n, hash, stats, &mut active);
+        if self.archive() {
+            stats.archive_work(
+                n,
+                if self.budget.disabled || matches!(step, Step::Fallback) {
+                    0.
+                } else {
+                    self.download.work(n)
+                },
+            );
+        }
         if !was_disabled
             && (self.budget.disabled || stats.source_failures.load(Relaxed) != failures)
         {

@@ -132,6 +132,29 @@ pub(super) struct Download {
     rows: Vec<acquire::Ledger>,
 }
 impl Download {
+    // Advisory ledger equivalents. Only the remaining suffix from the
+    // selected target and its contiguous predecessor can contribute.
+    pub(super) fn work(&self, n: u32) -> f64 {
+        let decoded = self
+            .rows
+            .first()
+            .zip(self.rows.last())
+            .filter(|(a, b)| (a.header.sequence()..=b.header.sequence()).contains(&n))
+            .map_or(0, |(a, _)| n - a.header.sequence() + 1);
+        let Some(next) = n.checked_sub(decoded) else {
+            return 0.;
+        };
+        let compressed = self
+            .interrupted
+            .iter()
+            .chain(&self.partial)
+            .find(|(s, _)| next >= s.first && next - s.first < s.count && s.size > 0)
+            .map_or(0., |(s, raw)| {
+                f64::from(next - s.first + 1) * raw.len() as f64 / s.size as f64
+            });
+        0.75 * f64::from(decoded) + 0.5 * compressed
+    }
+
     fn request(&mut self, n: u32) -> Result<Option<Request>> {
         let Some(ptr) = &self.pointer else {
             return Ok(Some(Request::small("catalog/current.json".into(), 4096)));
@@ -805,6 +828,11 @@ mod tests {
             assert_eq!(d.rows.len(), 2);
             assert_eq!(d.partial.as_ref().unwrap().1.len(), 4);
         }
+        // Two decoded ledgers and three downloaded, none committed.
+        assert_eq!(d.work(9), 3.);
+        d.partial.as_mut().unwrap().1.truncate(2);
+        assert_eq!(d.work(9), 2.25);
+        assert_eq!(d.work(4), 0.);
         assert!(d.cached(8, target).is_err());
     }
     #[test]

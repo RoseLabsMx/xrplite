@@ -153,14 +153,9 @@ pub fn watch(s: worker::Shared, stop: Arc<AtomicBool>, log: Log, seconds: u64, p
     let mut eta = None;
     while !stop.load(Ordering::Relaxed) {
         if Instant::now() >= poll {
-            let point = worker::lock(&s).ok().and_then(|state| {
-                let committed = traffic
-                    .acquisition
-                    .get(Work::History)
-                    .committed
-                    .load(Ordering::Relaxed);
-                Point::read(state.native.as_ref()?, committed)
-            });
+            let point = worker::lock(&s)
+                .ok()
+                .and_then(|state| Point::read(state.native.as_ref()?, &traffic.acquisition));
             let mut out = String::new();
             eta = window.update(point, &mut out);
             usage = sampler.sample();

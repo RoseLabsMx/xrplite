@@ -158,6 +158,8 @@ pub struct Acquisition {
     pub rpc_starts: AtomicU64,
     pub rpc_bytes: AtomicU64,
     pub rpc_commits: AtomicU64,
+    // ETA only. A snapshot is valid for one optional target.
+    archive_work: std::sync::Mutex<Option<(Instant, u32, f64)>>,
     pub archive_starts: AtomicU64,
     pub archive_bytes: AtomicU64,
     pub archive_commits: AtomicU64,
@@ -180,6 +182,22 @@ pub struct Acquisition {
     over_60s: AtomicU64,
 }
 impl Acquisition {
+    pub fn archive_work(&self, target: u32, credit: f64) {
+        if let Ok(mut work) = self.archive_work.lock() {
+            *work = (credit > 0.).then(|| (Instant::now(), target, credit));
+        }
+    }
+    pub fn pending_work(&self, target: u32, now: Instant) -> f64 {
+        self.archive_work
+            .lock()
+            .ok()
+            .and_then(|v| *v)
+            .filter(|&(at, n, _)| {
+                n == target && now.saturating_duration_since(at) < Duration::from_secs(15)
+            })
+            .map_or(0., |(_, _, credit)| credit)
+    }
+
     pub fn paused(&self) -> Option<&'static str> {
         self.history_pause
             .lock()
@@ -331,4 +349,16 @@ fn acquisition_failure_labels() {
         let err: Box<dyn std::error::Error> = message.into();
         assert_eq!(Failure::classify(err.as_ref()), reason);
     }
+}
+
+#[test]
+fn archive_estimate_expires_and_requires_current_target() {
+    let a = Acquisition::default();
+    a.archive_work(8, 3.);
+    let t = Instant::now();
+    assert_eq!(a.pending_work(8, t), 3.);
+    assert_eq!(a.pending_work(7, t), 0.);
+    assert_eq!(a.pending_work(8, t + Duration::from_secs(15)), 0.);
+    a.archive_work(8, 0.);
+    assert_eq!(a.pending_work(8, t), 0.);
 }

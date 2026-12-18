@@ -192,7 +192,9 @@ For each of `history` (optional ancestors), `join` (required gap), `live` (inclu
 
 `xrplite_history_stalled_ms` times an optional history failure episode from the end of the first failed batch with zero commits through the next durable optional commit. This includes intervening retries, priority waits and pauses. `xrplite_history_recoveries_total` counts completed episodes. `xrplite_history_recoveries_ge_15s_total` and `xrplite_history_recoveries_ge_60s_total` count those lasting at least 15 and 60 seconds respectively.
 
-`xrplite_history_eta_seconds` uses the longer available window. It takes the larger of the time needed to reach the count floor and to exceed the strict elapsed-time floor, measured from actual growth in count and close-time span after protecting two successors. It is zero when both are met and omitted during warmup, missing coverage or stalled growth toward either unmet floor. It estimates time to retained coverage, without predicting future traffic or guaranteeing freshness.
+`xrplite_history_eta_seconds` uses up to 15 minutes of continuous samples after a minute of warmup. It takes the longer forecast for the count and strict close-time floors, protecting two successors. It reports zero immediately when both floors are met. Missing coverage, a pending join or a sampling gap over 15 seconds resets the window. A positive forecast requires actual optional commits and growth toward each unmet floor. It is suppressed after five minutes without commits or net archive progress.
+
+Only the estimated rate uses work in progress. Decoded rows remaining at the target count at 75% weight and the downloaded fraction of the next compressed segment at 50%. These are heuristic weights. The change in weighted work adjusts the estimated slope by at most half the smaller of net count growth and optional commits. Samples expire after 15 seconds or a target change. Pending data cannot reduce the actual remaining distance, increase reported commit rates or establish coverage.
 
 | Process gauge or counter | Meaning |
 |---|---|
