@@ -239,6 +239,7 @@ pub fn transport<T>(r: Result<T>) -> Result<T> {
 #[derive(Default)]
 pub struct Traffic {
     pub acquisition: Acquisition,
+    pub notifications: rpc::server::Signals,
     pub latency: telemetry::latency::Latency,
     pub periodic: std::sync::Mutex<String>,
     pub sessions: AtomicUsize,

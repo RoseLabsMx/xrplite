@@ -252,6 +252,7 @@ pub(super) fn commit(
         return Ok(false);
     }
     st.fill(&mut c, body)?;
+    let published = join && st.pending.is_none();
     let traffic = c.traffic.clone();
     traffic
         .acquisition
@@ -260,6 +261,9 @@ pub(super) fn commit(
         .fetch_add(1, Relaxed);
     drop(c);
     drop(state);
+    if published {
+        traffic.notifications.publish();
+    }
     if work == Work::History {
         traffic.acquisition.history_progress(true, Instant::now());
     }

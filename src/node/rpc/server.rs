@@ -213,6 +213,89 @@ fn http(mut stream: Timed, state: &Shared, bind: SocketAddr, log: Log) -> Result
     stream.write_all(&body)?;
     Ok(())
 }
+use std::{
+    os::unix::net::UnixDatagram,
+    sync::{Mutex, Weak},
+};
+
+// One local wake socket per bounded WS client. No event payload or cursor
+// crosses this boundary. Slow readers can always recover from the store.
+#[derive(Default)]
+pub struct Signals(Mutex<Vec<Weak<UnixDatagram>>>);
+impl Signals {
+    fn register(&self, tx: &Arc<UnixDatagram>) -> Result<()> {
+        let mut clients = self.0.lock().map_err(|_| "WS registration")?;
+        clients.retain(|w| w.strong_count() > 0);
+        clients.push(Arc::downgrade(tx));
+        Ok(())
+    }
+    pub fn publish(&self) {
+        if let Ok(mut clients) = self.0.lock() {
+            clients.retain(|w| {
+                if let Some(tx) = w.upgrade() {
+                    let _ = tx.send(&[1]);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+}
+
+struct Client {
+    stream: Timed,
+    rx: UnixDatagram,
+    tx: Arc<UnixDatagram>,
+    registered: bool,
+}
+impl Client {
+    fn new(stream: Timed) -> io::Result<Self> {
+        let (rx, tx) = UnixDatagram::pair()?;
+        rx.set_nonblocking(true)?;
+        tx.set_nonblocking(true)?;
+        Ok(Self {
+            stream,
+            rx,
+            tx: Arc::new(tx),
+            registered: false,
+        })
+    }
+}
+impl Read for Client {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.registered {
+            use rustix::event::{PollFd, PollFlags, Timespec, poll};
+            let mut fds = [
+                PollFd::new(&self.stream.0, PollFlags::IN),
+                PollFd::new(&self.rx, PollFlags::IN),
+            ];
+            let delay = self.stream.1.saturating_duration_since(Instant::now());
+            let wait = Timespec {
+                tv_sec: delay.as_secs() as _,
+                tv_nsec: delay.subsec_nanos() as _,
+            };
+            if poll(&mut fds, Some(&wait))? == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            if !fds[1].revents().is_empty() {
+                let _ = self.rx.recv(&mut [0]);
+                if fds[0].revents().is_empty() {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+            }
+        }
+        self.stream.read(buf)
+    }
+}
+impl Write for Client {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.stream.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
 fn ws(
     stream: Timed,
     state: &Shared,
@@ -227,7 +310,7 @@ fn ws(
         .write_buffer_size(0)
         .max_write_buffer_size(18 << 20);
     let mut socket = tungstenite::accept_hdr_with_config(
-        stream,
+        Client::new(stream)?,
         |r: &Request, response: Response| {
             let headers = r.headers();
             if r.uri() != "/"
@@ -247,20 +330,25 @@ fn ws(
         Some(cfg),
     )
     .map_err(|_| "websocket upgrade")?;
+    if let Some(authority) = worker::lock(state)?.authority.clone() {
+        let traffic = authority.lock().map_err(|_| "collector")?.traffic.clone();
+        traffic.notifications.register(&socket.get_ref().tx)?;
+        socket.get_mut().registered = true;
+    }
     let until = Instant::now() + Duration::from_secs(3600);
     let mut sub = rpc::Subscription::default();
     let mut count = 0;
     while Instant::now() < until && count < 4096 && !stop.load(Ordering::Relaxed) {
-        socket.get_mut().1 = Instant::now() + Duration::from_millis(300);
+        socket.get_mut().stream.1 = Instant::now() + Duration::from_millis(300);
         let msg = socket.read();
-        socket.get_mut().1 = Instant::now() + Duration::from_secs(5);
+        socket.get_mut().stream.1 = Instant::now() + Duration::from_secs(5);
         match msg {
             Ok(Message::Text(s)) => {
                 require(budget.lock().map_err(|_| "RPC budget")?.take(), "RPC rate")?;
                 count += 1;
                 let reply =
                     String::from_utf8(rpc::response(state, s.as_bytes(), Some(&mut sub), log))?;
-                socket.get_mut().1 = Instant::now() + Duration::from_secs(5);
+                socket.get_mut().stream.1 = Instant::now() + Duration::from_secs(5);
                 socket.send(Message::text(reply))?
             }
             Ok(Message::Ping(_) | Message::Pong(_)) => {
@@ -279,8 +367,15 @@ fn ws(
                 ) => {}
             _ => return Err("websocket read".into()),
         }
-        for event in rpc::notifications(state, &mut sub)? {
-            socket.send(Message::text(serde_json::to_string(&event)?))?
+        // Limit catch-up per iteration and recheck freshness for every ledger.
+        for _ in 0..4 {
+            let prior = sub.cursor;
+            for event in rpc::notifications(state, &mut sub)? {
+                socket.send(Message::text(serde_json::to_string(&event)?))?
+            }
+            if prior == sub.cursor {
+                break;
+            }
         }
     }
     let _ = socket.close(None);
@@ -622,4 +717,25 @@ fn bounded_acquisition_scrape() {
     assert!(scrape.contains("xrplite_repair_committed_total 0\n"));
     assert!(scrape.contains("xrplite_live_attempts_total 0\n"));
     assert!(scrape.len() + 20 * scrape.lines().count() + 1024 < 12288);
+}
+
+#[test]
+fn publication_wakes_idle_client() {
+    let signals = Signals::default();
+    let (rx, tx) = UnixDatagram::pair().unwrap();
+    tx.set_nonblocking(true).unwrap();
+    let tx = Arc::new(tx);
+    signals.register(&tx).unwrap();
+    rx.set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    let start = Instant::now();
+    signals.publish();
+    assert_eq!(rx.recv(&mut [0]).unwrap(), 1);
+    eprintln!("Local publication signal {:?}", start.elapsed());
+    for _ in 0..1000 {
+        signals.publish();
+    }
+    drop(tx);
+    signals.publish();
+    assert!(signals.0.lock().unwrap().is_empty());
 }

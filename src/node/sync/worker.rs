@@ -475,6 +475,9 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 drop(c);
                 drop(state);
                 let released = Instant::now();
+                if !pending {
+                    traffic.notifications.publish();
+                }
                 if !first && !pending && timing.seq == through {
                     r.log.event(log::Level::Debug, "Acquisition", format_args!("Published ledger {through}, support to unlock {:?}, before attempt {:?}, network {:?}, locks {:?}, commit {:?}, prune {:?}", support.and_then(|t| released.checked_duration_since(t)), support.and_then(|t| started.checked_duration_since(t)),timing.network(),locked-locking,committed-locked,released-committed));
                     traffic.latency.record(telemetry::latency::Publication {
