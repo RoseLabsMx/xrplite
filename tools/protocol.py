@@ -69,6 +69,12 @@ for kind, macro, common, count in [
     out.append("_=>None,}}")
     assert len(names) == count
     table(kind + "_name", names)
+permissions = (source / "detail/permissions.macro").read_text()
+granular = re.findall(r"^GRANULAR_PERMISSION\((\w+),\s*\w+,\s*(\d+),", permissions, re.M)
+names = {int(code): name for name, code in granular}
+assert len(names) == len(granular) == 12 and min(names) > 65536
+table("granular_permission_name", names, "u32")
+
 results = re.findall(r"^\s*(te[cs]\w+)\s*=\s*(\d+)", (source / "TER.h").read_text(), re.M)
 table("result_name", {int(n): name for name,n in results}, "u8")
 

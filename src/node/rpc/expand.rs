@@ -212,6 +212,13 @@ fn additional_types() {
         assert_eq!(number(&v).unwrap(), s);
     }
 }
+// xrpld numbers transaction permissions from one. Unknown values stay numeric.
+fn permission_value(code: u32) -> Value {
+    let name = granular_permission_name(code)
+        .or_else(|| transaction_name(u16::try_from(code.checked_sub(1)?).ok()?));
+    name.map_or_else(|| code.into(), Value::from)
+}
+
 fn object(fields: &[Field<'_>]) -> Result<Value> {
     let mut o = json!({});
     for f in fields {
@@ -224,6 +231,7 @@ fn object(fields: &[Field<'_>]) -> Result<Value> {
                 "LedgerEntryType" => entry_name(small()?).ok_or("notSupported")?.into(),
                 _ => small()?.into(),
             },
+            2 if name == "PermissionValue" => permission_value(u32::from_be_bytes(v.try_into()?)),
             2 => u32::from_be_bytes(v.try_into()?).into(),
             3 => {
                 let n = u64::from_be_bytes(v.try_into()?);
@@ -369,17 +377,21 @@ pub fn rows(pairs: &[(&[u8], &[u8])]) -> Result<Vec<Value>> {
         if status == "tesSUCCESS" && kind == "MPTokenIssuanceCreate" {
             m["mpt_issuance_id"] = issuance(&m)?.into();
         }
-        if status == "tesSUCCESS" && kind == "NFTokenCreateOffer" {
-            let id = m["AffectedNodes"]
+        if status == "tesSUCCESS"
+            && (kind == "NFTokenCreateOffer"
+                || (kind == "NFTokenMint" && t.get("Amount").is_some()))
+        {
+            let offer = m["AffectedNodes"]
                 .as_array()
-                .and_then(|nodes| {
-                    nodes
-                        .iter()
-                        .find(|v| v["CreatedNode"]["LedgerEntryType"] == "NFTokenOffer")
-                })
-                .ok_or("notSupported")?["CreatedNode"]["LedgerIndex"]
-                .clone();
-            m["offer_id"] = id;
+                .ok_or("notSupported")?
+                .iter()
+                .map(|node| &node["CreatedNode"])
+                .find(|node| node["LedgerEntryType"] == "NFTokenOffer");
+            if let Some(offer) = offer {
+                m["offer_id"] = offer["LedgerIndex"].clone();
+            } else {
+                require(kind != "NFTokenCreateOffer", "notSupported")?;
+            }
         }
         if status == "tesSUCCESS"
             && matches!(
@@ -431,5 +443,67 @@ fn public_projection() {
         assert_eq!(all.len(), count);
         let digest = hex(&sha2::Sha256::digest(serde_json::to_vec(&all).unwrap()));
         assert_eq!(digest, expected);
+    }
+}
+
+#[test]
+fn permission_values_in_transactions_and_affected_nodes() {
+    // Permissions with two transaction codes, a granular permission and an unknown code.
+    let permissions = "F01DEF20340000001AE1EF20340000000BE1EF203400010009E1EF2034FFFFFFFFE1F1";
+    let expected = json!([
+        {"Permission":{"PermissionValue":"NFTokenMint"}},
+        {"Permission":{"PermissionValue":"TicketCreate"}},
+        {"Permission":{"PermissionValue":"PaymentMint"}},
+        {"Permission":{"PermissionValue":u32::MAX}}
+    ]);
+    let project = |wire: &str| {
+        let raw = input::decode(wire).unwrap();
+        object(Object::decode(&raw).unwrap().fields()).unwrap()
+    };
+    let tx = project(&format!("240000001A{permissions}"));
+    assert_eq!(tx["Sequence"], 26);
+    assert_eq!(tx["Permissions"], expected);
+    let meta = project(&format!(
+        "F8E3E8{permissions}E1E1E5E6{permissions}E1E7{permissions}E1E1E4E7{permissions}E1E1F1"
+    ));
+    let nodes = &meta["AffectedNodes"];
+    for fields in [
+        &nodes[0]["CreatedNode"]["NewFields"],
+        &nodes[1]["ModifiedNode"]["PreviousFields"],
+        &nodes[1]["ModifiedNode"]["FinalFields"],
+        &nodes[2]["DeletedNode"]["FinalFields"],
+    ] {
+        assert_eq!(fields["Permissions"], expected);
+    }
+}
+
+#[test]
+fn nft_offer_id_from_created_offer() {
+    let token = "AB".repeat(32);
+    let index = "CD".repeat(32);
+    let page = format!("E311005056{}E8FAEC5A{token}E1F1E1E1", "EF".repeat(32));
+    let offer = format!("E311003756{index}E1");
+    let amount = "614000000000000001";
+    let mint = "1200192400000001202A00000000";
+    let create = format!("12001B24000000015A{token}");
+    for (prefix, price, nodes, result, expected) in [
+        (create.as_str(), amount, offer.clone(), "00", true),
+        (mint, "", page.clone(), "00", false),
+        (mint, amount, page.clone(), "00", false),
+        (mint, amount, format!("{page}{offer}"), "00", true),
+        (mint, amount, offer.clone(), "64", false),
+    ] {
+        let tx = input::decode(&format!(
+            "{prefix}{price}68400000000000000A73008114{}",
+            "11".repeat(20)
+        ))
+        .unwrap();
+        let meta = input::decode(&format!("201C00000000F8{nodes}F10310{result}")).unwrap();
+        let projected = rows(&[(&tx, &meta)]).unwrap();
+        let m = &projected[0]["metaData"];
+        assert_eq!(m.get("offer_id"), expected.then(|| json!(index)).as_ref());
+        if prefix == mint && result == "00" {
+            assert_eq!(m["nftoken_id"], token);
+        }
     }
 }

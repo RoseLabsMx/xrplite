@@ -33,6 +33,25 @@ python3 -B tools/audit_manifest.py --verify "$tmp/manifest.json"
 
 For an independent audit compare a second checkout against a separately supplied manifest. The manifest covers committed files only.
 
+### Expanded ledger comparison
+
+On 2026-12-18 the authorized Mainnet nodes reported `3.5.0` (xrpld) and `XRPLite/0.1.0` via `server_info`. Local XRPLite 0.1.0 at `a054ba3` reproduced the live differences. The last column uses the patched local RPC projection on the same binary inputs. Neither deployment changed.
+
+| Ledger | Transaction hash prefix | Before, in array order | Differences after |
+|---|---|---|---:|
+| 108852937 | 4EECAAD5F8FB | Transaction and created new fields each had 26, 11 instead of NFTokenMint, TicketCreate | 0 |
+| 108897923 | 658CC05A9043 | Transaction and modified final fields had 26, 62, 11 instead of NFTokenMint, NFTokenModify, TicketCreate. Previous fields had 26, 11 instead of NFTokenMint, TicketCreate | 0 |
+| 108912294 | B6A45EA07823 | Two deleted final field sets each had 38, 1, 39, 21 instead of AMMWithdraw, Payment, AMMVote, TrustSet | 0 |
+| 109077763 | 1670E976F5EC | Transaction and created new fields each had 28 instead of NFTokenCreateOffer | 0 |
+| 108839016 | F83C366B45C0 | Missing string `metaData.offer_id` beginning `9D9F6887D264` | 0 |
+| 109078636 | 8CAB5CBCCEAC | Missing string `metaData.offer_id` beginning `6ECE8138E107` | 0 |
+
+Use the [expanded and pairs requests](rpc-api.md#ledger-reads) for each sequence and its immediate predecessor. Require validated replies for the requested sequence. Both nodes agreed on ledger hashes, transaction roots, unique transaction membership and all 1,270 binary transaction and metadata pairs. The comparison recomputed header hashes, transaction IDs and transaction roots, then compared expanded rows by full transaction hash, including JSON types and array order. All six preceding ledgers matched before and after. No other expanded transaction differences remained in this sample.
+
+The shared decoder emitted numbers for all 22 affected permission values. xrpld returns strings for known permissions. Transaction permission codes equal the transaction type plus one. The generator takes granular names and codes from `permissions.macro`. Unknown codes remain numeric. Both missing IDs came from successful `NFTokenMint` transactions with `Amount`. Each reference ID equaled the full `LedgerIndex` of the created `NFTokenOffer`. The old projection only considered explicit offer creation.
+
+Run `cargo test --offline --locked --release --bin xrplite rpc::expand` for synthetic wire regressions. The [source pins](../tools/protocol.sha256) cover the xrpld mappings and offer selection rules.
+
 ## Live checks
 
 These commands are optional and contact public Mainnet services. Run one at a time. The restart test uses a disposable database and a random loopback port. The other probes expect an existing local Mainnet node with metrics enabled. Never use production data for interruption tests.

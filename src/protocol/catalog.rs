@@ -1375,6 +1375,23 @@ pub fn entry_name(code: u16) -> Option<&'static str> {
         _ => None,
     }
 }
+pub fn granular_permission_name(code: u32) -> Option<&'static str> {
+    match code {
+        65537 => Some("TrustlineAuthorize"),
+        65538 => Some("TrustlineFreeze"),
+        65539 => Some("TrustlineUnfreeze"),
+        65540 => Some("AccountDomainSet"),
+        65541 => Some("AccountEmailHashSet"),
+        65542 => Some("AccountMessageKeySet"),
+        65543 => Some("AccountTransferRateSet"),
+        65544 => Some("AccountTickSizeSet"),
+        65545 => Some("PaymentMint"),
+        65546 => Some("PaymentBurn"),
+        65547 => Some("MPTokenIssuanceLock"),
+        65548 => Some("MPTokenIssuanceUnlock"),
+        _ => None,
+    }
+}
 pub fn result_name(code: u8) -> Option<&'static str> {
     match code {
         0 => Some("tesSUCCESS"),
