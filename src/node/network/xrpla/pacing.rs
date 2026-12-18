@@ -8,6 +8,8 @@ const STEP: u64 = MAX_BYTES / 8;
 
 pub(super) struct Budget {
     clean: u8,
+    stable: u8,
+    baseline: Option<Duration>,
     pub(super) interval: Duration,
     pub(super) bytes: u64,
     pub(super) next: Instant,
@@ -19,6 +21,8 @@ impl Budget {
     pub(super) fn new(t: Instant) -> Self {
         Self {
             clean: 0,
+            stable: 0,
+            baseline: None,
             interval: Duration::from_secs(1),
             bytes: MAX_BYTES,
             next: t,
@@ -63,7 +67,42 @@ impl Budget {
         // One request per MiB of budget, rounded toward a longer wait.
         self.interval = Duration::from_nanos((1_000_000_000 * MAX_BYTES).div_ceil(self.bytes));
     }
+    // Compare only complete 4 MiB transfers. Never infer available capacity
+    // from metadata or from one unexpectedly slow response.
+    pub(super) fn range_sample(&mut self, elapsed: Duration) {
+        let old = self.baseline.unwrap_or(elapsed);
+        if elapsed > old + old / 2 + Duration::from_millis(250) {
+            self.slow_down();
+            return;
+        }
+        self.stable = if elapsed.abs_diff(old) <= old / 5 {
+            self.stable.saturating_add(1)
+        } else {
+            0
+        };
+        self.baseline = Some((old * 3 + elapsed) / 4);
+    }
+    pub(super) fn width(&self) -> usize {
+        if self.disabled {
+            return 0;
+        }
+        if self.stable >= 4
+            && self.bytes == MAX_BYTES
+            && self.baseline.is_some_and(|d| {
+                (Duration::from_millis(4250)..=Duration::from_secs(8)).contains(&d)
+            })
+        {
+            2
+        } else {
+            1
+        }
+    }
+    pub(super) fn serial(&mut self) {
+        self.baseline = None;
+        self.stable = 0;
+    }
     fn slow_down(&mut self) {
+        self.serial();
         self.clean = 0;
         self.rate(self.bytes / 2);
     }
@@ -118,6 +157,29 @@ mod tests {
         assert!(!b.reserve(idle + Duration::from_millis(999)));
     }
 
+    #[test]
+    fn only_stable_bandwidth_limited_ranges_open_a_second_slot() {
+        let t = Instant::now();
+        let mut b = Budget::new(t);
+        for _ in 0..8 {
+            b.range_sample(Duration::from_millis(200));
+        }
+        assert_eq!(b.width(), 1);
+        b.range_sample(Duration::from_secs(6));
+        assert_eq!(b.width(), 1);
+        assert_eq!(b.bytes, MAX_BYTES / 2);
+        for _ in 0..16 {
+            b.success();
+        }
+        for _ in 0..3 {
+            b.range_sample(Duration::from_secs(5));
+        }
+        assert_eq!(b.width(), 1);
+        b.range_sample(Duration::from_secs(5));
+        assert_eq!(b.width(), 2);
+        b.failed(t, Some(30), false);
+        assert_eq!(b.width(), 1);
+    }
     #[test]
     fn repeated_failures_and_denial() {
         let t = Instant::now();

@@ -4,6 +4,7 @@ use std::{
     fs::{File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
 };
 const CHUNK: u64 = 4 << 20;
 
@@ -227,6 +228,31 @@ impl Download {
         self.catalog.as_ref()?.covering(n)?;
         Some(n)
     }
+    // The caller has exactly one outstanding full range at the current
+    // offset. Never cross the signed segment boundary or skip unissued bytes.
+    fn following(&self, n: u32) -> Result<Option<Request>> {
+        let Some((s, data)) = &self.partial else {
+            return Ok(None);
+        };
+        if n < s.first || n - s.first >= s.count {
+            return Ok(None);
+        }
+        let offset = data.len() as u64 + CHUNK;
+        if offset >= s.size {
+            return Ok(None);
+        }
+        let r = self
+            .catalog
+            .as_ref()
+            .and_then(|c| c.covering(n))
+            .ok_or("range catalog")?;
+        let start = s.offset.checked_add(offset).ok_or("range offset")?;
+        Ok(Some(Request::slice(
+            r,
+            start,
+            (s.size - offset).min(CHUNK),
+        )?))
+    }
     fn cached(
         &mut self,
         n: u32,
@@ -280,6 +306,8 @@ struct Job {
     stage: &'static str,
     start: Instant,
     limit: usize,
+    valid_headers: Arc<AtomicBool>,
+    discard: bool,
     task: std::thread::JoinHandle<(Duration, Result<Reply>)>,
 }
 #[derive(Default)]
@@ -292,7 +320,7 @@ impl Drop for Pending {
     }
 }
 impl Request {
-    fn fetch(self, uri: Uri, agent: Option<ureq::Agent>) -> Result<Reply> {
+    fn fetch(self, uri: Uri, agent: Option<ureq::Agent>, valid: &AtomicBool) -> Result<Reply> {
         let req = &self;
         let agent = match agent {
             Some(a) => a,
@@ -321,6 +349,7 @@ impl Request {
         if req.validate(code, response.headers()).is_err() {
             return Ok(Reply::Invalid);
         }
+        valid.store(true, Relaxed);
         let data = response
             .body_mut()
             .with_config()
@@ -335,14 +364,23 @@ impl Request {
 }
 impl Provider {
     fn dispatch(&mut self, req: Request, n: u32, stats: &Acquisition) -> Result<()> {
+        require(
+            self.pending.0.len() < self.budget.width(),
+            "archive concurrency limit",
+        )?;
         let start = Instant::now();
         let limit = req.limit;
+        if req.range.is_some() {
+            self.budget.charge(start, limit);
+        }
+        let valid_headers = Arc::new(AtomicBool::new(false));
+        let flag = valid_headers.clone();
         let uri = self.config.url.clone();
         let agent = self.agent.clone();
         let task = std::thread::Builder::new()
             .name("xrpla-read".into())
             .spawn(move || {
-                let result = req.fetch(uri, agent);
+                let result = req.fetch(uri, agent, &flag);
                 (start.elapsed(), result)
             })?;
         self.pending.0.push_back(Job {
@@ -350,6 +388,8 @@ impl Provider {
             stage: self.diag.stage,
             start,
             limit,
+            valid_headers,
+            discard: false,
             task,
         });
         stats.archive_starts.fetch_add(1, Relaxed);
@@ -367,8 +407,14 @@ impl Provider {
             .charge(job.start, if size == 0 { job.limit } else { size });
         match reply {
             Ok(Reply::Data(agent, bytes)) => {
-                self.agent = Some(agent);
                 stats.archive_bytes.fetch_add(bytes.len() as u64, Relaxed);
+                if job.discard {
+                    return Ok(Step::Fallback);
+                }
+                self.agent = Some(agent);
+                if self.download.partial.is_some() && size == CHUNK as usize {
+                    self.budget.range_sample(elapsed);
+                }
                 self.download.accept(key, job.n, bytes)?;
                 self.budget.success();
                 return Ok(Step::Wait(1));
@@ -391,6 +437,11 @@ impl Provider {
             }
             Err(_) => self.budget.failed(Instant::now(), None, false),
         }
+        // Drain a speculative suffix for its HTTP status even when the
+        // predecessor failed. Its bytes cannot fill a hole or cross a reset.
+        for pending in &mut self.pending.0 {
+            pending.discard = true;
+        }
         self.agent = None;
         stats.source_failures.fetch_add(1, Relaxed);
         Ok(Step::Fallback)
@@ -411,6 +462,22 @@ impl Provider {
         {
             let job = self.pending.0.pop_front().ok_or("missing download")?;
             return self.finish(job, &key, stats);
+        }
+        if self.pending.0.len() == 1
+            && self.budget.width() == 2
+            && let Some(first) = self.pending.0.front()
+            && !first.discard
+            && first.limit == CHUNK as usize
+            && first.valid_headers.load(Relaxed)
+            && first.n == n
+            && first.start.elapsed() < Duration::from_secs(8)
+            && Instant::now() >= self.budget.next
+            && let Some(req) = self.download.following(n)?
+            && active()
+            && self.budget.reserve(Instant::now())
+        {
+            self.diag.stage = "overlapping segment range";
+            self.dispatch(req, n, stats)?;
         }
         let decoding = self.download.partial.as_ref().is_some_and(|(s, v)| {
             v.len() == s.size as usize && n >= s.first && n - s.first < s.count
@@ -497,6 +564,8 @@ mod tests {
             stage: "segment download",
             start: Instant::now(),
             limit: 4,
+            valid_headers: Arc::new(AtomicBool::new(false)),
+            discard: false,
             task: std::thread::spawn(move || (Duration::from_millis(1), Ok(read()))),
         }
     }
@@ -524,6 +593,30 @@ mod tests {
         assert!(p.budget.next >= before + Duration::from_secs(60));
         assert_eq!(stats.source_failures.load(Relaxed), 1);
         assert_eq!(stats.archive_starts.load(Relaxed), 0);
+    }
+    #[test]
+    fn failed_range_invalidates_queued_suffix_without_losing_retry_after() {
+        let mut p = provider();
+        let stats = Acquisition::default();
+        let first = job(7, || Reply::Refused(503, Some(60)));
+        p.pending
+            .0
+            .push_back(job(7, || Reply::Data(transport::agent(), vec![1; 4])));
+        let t = Instant::now();
+        assert!(matches!(
+            p.finish(first, &[0; 32], &stats).unwrap(),
+            Step::Fallback
+        ));
+        let second = p.pending.0.pop_front().unwrap();
+        assert!(second.discard);
+        assert!(matches!(
+            p.finish(second, &[0; 32], &stats).unwrap(),
+            Step::Fallback
+        ));
+        assert!(!p.budget.reserve(t + Duration::from_secs(59)));
+        assert_eq!(stats.archive_bytes.load(Relaxed), 4);
+        assert!(p.download.pointer.is_none());
+        assert_eq!(p.budget.failures, 1);
     }
     #[test]
     fn strict_partial_response() {
@@ -595,16 +688,16 @@ mod tests {
         dir.extend(5u32.to_le_bytes());
         dir.extend(4u32.to_le_bytes());
         dir.extend(196u64.to_le_bytes());
-        dir.extend(100u64.to_le_bytes());
+        dir.extend((100 + CHUNK).to_le_bytes());
         dir.extend([0; 32]);
-        dir.extend(296u64.to_le_bytes());
+        dir.extend((296 + CHUNK).to_le_bytes());
         dir.extend(20u64.to_le_bytes());
         dir.extend([0; 32]);
         let raw=serde_json::to_vec(&serde_json::json!({
             "format":"xrpla-catalog-v1","generation":5,"network_id":0,"first":5,"tip":null,
             "codec":{"format":"xrph-v2","hash_recipes":10},"ranges":[],"tail":{
             "tip":{"seq":8,"ledger_hash":hash},"ranges":[{"first":5,"last":8,"object":"fragments/example.xrpp",
-            "kind":"fragment","sha256":hash,"parent_hash":hash,"last_hash":hash,"segments":1,"size":348,
+            "kind":"fragment","sha256":hash,"parent_hash":hash,"last_hash":hash,"segments":1,"size":348+CHUNK,
             "directory_sha256":hex(&sha(&dir)),"transactions":0}]}})).unwrap();
         let pointer=serde_json::to_vec(&serde_json::json!({"generation":5,"object":"catalog/00000005.json","sha256":hex(&sha(&raw))})).unwrap();
         let sig = sk.sign(&raw).to_bytes();
@@ -626,9 +719,22 @@ mod tests {
         assert_eq!(d.ahead(8), Some(8));
         d.rows.clear();
         assert!(d.request(9).unwrap().is_none());
-        assert_eq!(d.request(7).unwrap().unwrap().range, Some((0, 195, 348)));
+        assert_eq!(
+            d.request(7).unwrap().unwrap().range,
+            Some((0, 195, 348 + CHUNK))
+        );
         d.accept(&key, 7, dir).unwrap();
-        assert_eq!(d.request(7).unwrap().unwrap().range, Some((196, 295, 348)));
+        assert_eq!(
+            d.request(7).unwrap().unwrap().range,
+            Some((196, 195 + CHUNK, 348 + CHUNK))
+        );
+        assert_eq!(
+            d.following(7).unwrap().unwrap().range,
+            Some((196 + CHUNK, 295 + CHUNK, 348 + CHUNK))
+        );
+        assert!(d.following(9).unwrap().is_none());
+        d.accept(&key, 7, vec![0; CHUNK as usize]).unwrap();
+        assert!(d.following(7).unwrap().is_none());
         d.accept(&key, 7, vec![0; 100]).unwrap();
         let h = xrplite::RawLedgerHeader::try_from(&[0; 118][..]).unwrap();
         assert!(d.cached(7, h.hash(), || true).is_err());

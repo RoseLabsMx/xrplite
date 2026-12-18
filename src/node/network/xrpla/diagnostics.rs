@@ -5,6 +5,7 @@ use log::{Level::*, Log};
 
 pub(super) struct Diagnostics {
     log: Log,
+    last_limits: (u64, usize),
     mode: &'static str,
     pub(super) stage: &'static str,
     pub(super) status: Option<u16>,
@@ -27,6 +28,7 @@ impl Diagnostics {
         );
         Self {
             log,
+            last_limits: (1 << 20, 1),
             mode,
             stage: mode,
             status: None,
@@ -93,6 +95,20 @@ impl Diagnostics {
         }
     }
     pub(super) fn report(&mut self, stats: &Acquisition, b: &Budget) {
+        let limits = (b.bytes, b.width());
+        if limits != self.last_limits {
+            self.log.event(
+                Info,
+                "XRPLA",
+                format_args!(
+                    "Automatic pacing changed to {} KiB/s, {} ms spacing, {} request slots",
+                    b.bytes / 1024,
+                    b.interval.as_millis(),
+                    b.width()
+                ),
+            );
+            self.last_limits = limits;
+        }
         let elapsed = self.since.elapsed();
         if elapsed < Duration::from_secs(30) {
             return;
