@@ -41,3 +41,15 @@ e5534e0efa2e70744bb04e9c66a9b944d920e417ec6d5b3fd4169e6605bcba03  include/xrpl/s
 ~~~
 
 The public-tree regression generates synthetic packs from both pinned transaction fixtures. It encodes VL transaction and metadata pairs, derives TXN identifiers, constructs a 16-way tree by hexadecimal prefix and checks the pinned header roots. Sparse full-width inner objects must be converted to canonical sparse overlay nodes before traversal. Treating these as dense nodes caused InvalidProof on the first fixture.
+
+### Archive references
+
+The optional reader targets the [XRPLA publication layout](https://github.com/first-ledger/xrpla/blob/e87e975f4ddbde89012d7f7f26d72d3c275c5ad6/docs/PUBLICATION.md) and XRPH v2 only. The upstream README identifies MIT. The inspected source subset did not include a license file. No upstream implementation or catalog data is bundled. Independently verify redistribution rights before importing third-party fixtures. The implementation follows the binary fields, signed bytes and checksums of these files at that revision.
+
+~~~
+592df40d165bc7e8bf63e607be4f81f8ba41584b0f30a122329e7eab00012a29  tools/piece_publisher.py
+6467b436a3ac826cef9913759d38dd5bce2c5b770a1cdeac272c078fde0ee0f8  tools/xrpp.py
+cd82a9665dd45ea9642b8f161f0a79bad279170cf04c51248ef0f5203eb55791  tools/history_codec.py
+a344f658367b7119f9b15d7665a394b63e3b8d14b041c41e098e6eadd7e51bfb  tools/field_codec.py
+e28daa0f593e1b0079767c240ed5b6439f77edc23552d261d7217e06326b7c71  tools/fast_archive.py
+~~~
