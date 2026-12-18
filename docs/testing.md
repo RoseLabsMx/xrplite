@@ -156,3 +156,14 @@ Run `cargo test --release --offline --locked --bin xrplite mock_rpc_capacity -- 
 Install the zstd CLI. Run `python3 -IB tools/check_xrph.py "$XRPLA_SRC"` from the project root with the [pinned source checkout](verification.md#archive-references). The driver checks all three Python module hashes before loading them. It wraps the two public body fixtures separately in upstream XRPH v2, adds a synthetic deletion to each, checks the upstream restoration and compares every reconstructed Rust header, transaction and metadata pair. Generated samples stay in a temporary directory. Interoperability with a deployed catalog, multi-page data and actual provider limits remains unqualified.
 
 The same driver generates a 101-ledger, seven-page XRPH v2 segment, alternating the two public transaction sets while rewriting sequence, parent hash and close times for a synthetic chain. The local capacity test decodes that segment, seeds its top body in temporary storage and drives the existing synchronous fill at requested spacings of 500, 200 and 100 ms. It verifies readback, ledger hash lookup, inherited support and rejection of the unsigned seed on restart. This is a storage and decoding test. It has no network source, live collector load or concurrent RPC traffic. Repetition makes the compression ratio unrepresentative.
+
+### Paired speed gate and timeline
+
+For each live-only and loaded pair, collect the same one-hour comparison with `--relative-timings` and a confirmed backlog. Supply the loaded report to the plotter. It writes a new SVG and prints sampled minute and five-minute rates. The x axis starts at the first metrics sample. Delays are signed. A red vertical mark indicates a missing stream match. Retained coverage includes growth at the live end. The durable rate excludes live growth. Gaps in polling remain part of the existing availability checks.
+
+```sh
+python3 -B tools/compare_tip_windows.py live.json loaded.json --minimum-rate 10
+python3 -B tools/backfill_plot.py loaded.json backfill.svg
+```
+
+The optional speed gate checks the actual durable count over the measured interval, requires a complete metrics window and retains all live gates. Repeat for three pairs. Results still require review of source permissions, sender cost, resource pressure and a cold fill. A short sample cannot substitute for an hour.

@@ -55,6 +55,10 @@ class ConcurrentHistory(unittest.TestCase):
         result = compare(json.loads(json.dumps(live)), loaded)
         self.assertTrue(result["passed"])
         self.assertEqual(result["additional_p95_ms"], 250)
+        self.assertIn("incomplete_rate_window", compare(live, loaded, 10)["issues"])
+        loaded["missed_metrics"] = 0
+        loaded["history"].update(seconds=3600, sources={"commits": {"archive": 300}})
+        self.assertEqual(compare(live, loaded, 10)["issues"], ["backfill_rate"])
         live["streams"]["delay_s"]["p95"] = .499
         self.assertEqual(compare(live, loaded)["issues"], ["p95_increase"])
         loaded["history"]["delta"]["history_committed_total"] = 0

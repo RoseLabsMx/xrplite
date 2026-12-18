@@ -30,7 +30,7 @@ OPTIONAL = COST_KEYS + ("early_header_enabled", "early_header_attempts_total", "
             "process_write_bytes_total", "cgroup_memory_high_total", "cgroup_oom_kill_total",
             "cgroup_cpu_throttled_us_total",
             'history_errors_total{reason="busy"}', 'live_errors_total{reason="busy"}')
-GAUGES = ("history_staged_peak_bytes", "process_resident_bytes", "process_cpu_millicores", "cgroup_memory_current_bytes",
+GAUGES = ("first_retained", "bodies_through", "history_staged_peak_bytes", "process_resident_bytes", "process_cpu_millicores", "cgroup_memory_current_bytes",
           "cgroup_memory_peak_bytes", "cgroup_inactive_file_bytes", "history_stalled_ms",
           "history_paused", "peer_sessions", "cgroup_memory_limit_bytes",
           "cgroup_cpu_limit_millicores")
@@ -266,7 +266,7 @@ def listen(endpoint, stop, sink):
             delay = min(delay*2, 60)
 
 
-def streams_report(streams, pairs, relative_timings=False):
+def streams_report(streams, pairs, relative_timings=False, measures=()):
     seen, closes = {}, {}
     arrivals, health = [], []
     for _, a, b in pairs:
@@ -312,7 +312,18 @@ def streams_report(streams, pairs, relative_timings=False):
                   unmatched_lite=len(a)-len(delays))
     if relative_timings:
         # Emit no absolute timestamps, endpoint information or ledger identifiers.
-        origin = next(iter(b.values()), 0)
+        origin = next(iter(b.values()), measures[0][0] if measures else 0)
+        if measures:
+            baseline = measures[0][1]["history_committed_total"]
+            result["history_series"] = [
+                [round(1000*(t-origin)), m["history_committed_total"]-baseline,
+                 m["bodies_through"]-m["first_retained"]+1
+                 if "bodies_through" in m and "first_retained" in m else None]
+                for t, m in measures]
+            result["availability"] = [
+                [round(1000*(a.get("end", ref.get("end"))-origin)),
+                 int(bool(a.get("ready") and a.get("age", 31) <= 30))]
+                for _, a, ref in pairs if "end" in a or "end" in ref]
         result["relative_ms"] = [
             [round(1000*(t-origin)), round(1000*(a[n]-t)) if n in a else None]
             for n, t in b.items()]
@@ -365,7 +376,7 @@ def observe(lite, reference, seconds, sockets=(), relative_timings=False):
     if sockets:
         require(not any(q.full() for q in queues))
         events = [[q.get_nowait() for _ in range(q.qsize())] for q in queues]
-        result["streams"] = streams_report(events, pairs, relative_timings)
+        result["streams"] = streams_report(events, pairs, relative_timings, measures)
     result["diagnostics"] = diagnostics(result)
     return result
 
