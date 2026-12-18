@@ -1,4 +1,5 @@
 //! Authenticated local decisions and a single copy of every committed body.
+mod replay;
 mod scan;
 use crate::*;
 use live::Collector;
@@ -79,6 +80,7 @@ pub struct Chain {
     hashes: BTreeMap<[u8; 32], u32>,
     index: locator::Index,
     transactions: usize,
+    replay_index: Option<Duration>,
     pub filled: u64,
 }
 fn part<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -132,6 +134,7 @@ impl Chain {
             hashes: Default::default(),
             index: Default::default(),
             transactions: 0,
+            replay_index: Some(Duration::ZERO),
             filled: 0,
         };
         let start = Instant::now();
@@ -140,25 +143,15 @@ impl Chain {
             "Storage",
             format_args!("Authenticating and replaying guarded journal"),
         );
-        let j = journal::Journal::open(&policy, |mut raw| {
-            let tag = part(&mut raw, 1)?[0];
-            let at = num(&mut raw)?;
-            require(at >= c.last_event, "replay time")?;
-            match tag {
-                1 => c.receive_manifest(&Manifest::verify(raw)?, at, raw)?,
-                2 => c.receive_vote(Validation::verify(raw)?, at, raw)?,
-                3 | 4 => c.list(usize::from(tag - 3), at, raw)?,
-                5 => c.refreshed_at(at)?,
-                6 => c.refreshed = false,
-                7 => s.apply(&c, at, raw)?,
-                9 => s.prepend(raw)?,
-                10 => s.retire(raw)?,
-                8 => return Err("durable trust halt".into()),
-                _ => return Err("unknown event".into()),
-            }
-            c.last_event = at;
-            require(!c.blocked, "replay halted")
-        })?;
+        let mut profile = replay::Profile::default();
+        let (j, timing) =
+            journal::Journal::open_profiled(&policy, |raw| profile.event(&mut s, &mut c, raw))?;
+        profile.report(
+            log,
+            &timing,
+            s.replay_index.take().unwrap_or_default(),
+            s.transactions,
+        );
         require(c.last_event <= now()?, "clock behind journal")?;
         let scan = Instant::now();
         let bytes: u64 = s.entries.values().map(|e| e.size as u64).sum();
@@ -341,6 +334,7 @@ impl Chain {
         })
     }
     fn insert(&mut self, mut e: Entry) -> Result<()> {
+        let start = self.replay_index.map(|_| Instant::now());
         let n = e.h.sequence();
         require(
             self.transactions + e.ids.len() <= locator::LIMIT
@@ -354,6 +348,9 @@ impl Chain {
         self.index.insert(n, std::mem::take(&mut e.ids));
         self.hashes.insert(*e.h.hash().as_bytes(), n);
         self.entries.insert(n, e);
+        if let (Some(total), Some(start)) = (&mut self.replay_index, start) {
+            *total += start.elapsed();
+        }
         Ok(())
     }
     fn apply(&mut self, c: &Collector, at: u32, mut data: &[u8]) -> Result<()> {

@@ -36,6 +36,14 @@ fn open(path: &Path, new: bool) -> Result<File> {
     Ok(f)
 }
 type Hash = [u8; 32];
+#[derive(Default)]
+pub(super) struct Timing {
+    pub authenticate: Duration,
+    pub replay: Duration,
+    pub disk: u64,
+    pub logical: u64,
+    pub blocks: usize,
+}
 pub struct Journal {
     file: File,
     path: PathBuf,
@@ -173,7 +181,15 @@ impl Journal {
         interrupt("packed_dir");
         Ok((self.disk, next.disk))
     }
-    pub fn open(p: &policy::Policy, mut replay: impl FnMut(&[u8]) -> Result<()>) -> Result<Self> {
+    #[cfg(test)]
+    pub fn open(p: &policy::Policy, replay: impl FnMut(&[u8]) -> Result<()>) -> Result<Self> {
+        Self::open_profiled(p, replay).map(|(journal, _)| journal)
+    }
+    pub(super) fn open_profiled(
+        p: &policy::Policy,
+        mut replay: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<(Self, Timing)> {
+        let mut timing = Timing::default();
         p.validate()?;
         let new = !p.root.try_exists()?;
         require(
@@ -218,7 +234,11 @@ impl Journal {
             j.len = u64::from_be_bytes(head[..8].try_into()?);
             j.digest = head[8..40].try_into()?;
             require(j.len >= 68, "short journal")?;
+            let start = Instant::now();
             let blocks = j.authenticate()?;
+            timing.authenticate = start.elapsed();
+            timing.blocks = blocks.len();
+            let start = Instant::now();
             let mut first = true;
             j.replay(&blocks, |raw| {
                 if first {
@@ -228,11 +248,14 @@ impl Journal {
                     replay(raw)
                 }
             })?;
+            timing.replay = start.elapsed();
             j.disk = j.file.stream_position()?;
             j.file.set_len(j.disk)?;
         }
         j.stable()?;
-        Ok(j)
+        timing.disk = j.disk;
+        timing.logical = j.len;
+        Ok((j, timing))
     }
     fn authenticate(&mut self) -> Result<Vec<(usize, Hash)>> {
         let mut blocks = Vec::new();
