@@ -71,9 +71,14 @@ fn request(
             },
         )
     }
-    let result = session
-        .send(31, &query)
-        .and_then(|_| reply(seq, kind, hash, |until| session.next_before(until)));
+    let result = session.send(31, &query).and_then(|_| {
+        let started = Instant::now();
+        let response = reply(seq, kind, hash, session.reply_budget(kind), |until| {
+            session.next_before(until)
+        })?;
+        session.replied(kind, started.elapsed());
+        Ok(response)
+    });
     session.request_result(result.is_ok());
     result
 }
@@ -81,10 +86,11 @@ fn reply(
     seq: u32,
     kind: u32,
     hash: Option<Hash>,
+    budget: Duration,
     mut read: impl FnMut(Instant) -> Result<(u16, Vec<u8>)>,
 ) -> Result<(Hash, Vec<Vec<u8>>)> {
     // Pings and unrelated validation frames must never extend this request.
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + budget;
     loop {
         let (t, b) = read(until)?;
         if t != 32 {
@@ -380,7 +386,7 @@ mod tests {
     fn unrelated_frames_cannot_extend_a_request() {
         let mut first = None;
         let mut frames = 0;
-        let r = reply(109048652, 0, None, |until| {
+        let r = reply(109048652, 0, None, Duration::from_millis(1500), |until| {
             assert_eq!(*first.get_or_insert(until), until);
             frames += 1;
             if frames < 4 {

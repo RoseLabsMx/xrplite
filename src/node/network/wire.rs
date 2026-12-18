@@ -306,7 +306,43 @@ fn pace_request(
     *session = at + Duration::from_millis(125);
 }
 
+#[derive(Default)]
+struct ResponseWindow {
+    ms: [u64; 16],
+    next: usize,
+}
+impl ResponseWindow {
+    fn observe(&mut self, elapsed: Duration) {
+        self.ms[self.next] = elapsed.as_millis().clamp(1, 5000) as u64;
+        self.next = (self.next + 1) % self.ms.len();
+    }
+    fn budget(&self, body: bool) -> Duration {
+        if self.ms[7] == 0 {
+            return Duration::from_secs(5);
+        }
+        let peak = self.ms.iter().copied().max().unwrap_or(5000);
+        Duration::from_millis((peak * 4 + 250).clamp(if body { 3000 } else { 1500 }, 5000))
+    }
+}
+#[test]
+fn conservative_deadlines() {
+    let mut w = ResponseWindow::default();
+    for _ in 0..8 {
+        assert_eq!(w.budget(false), Duration::from_secs(5));
+        w.observe(Duration::from_millis(135));
+    }
+    assert_eq!(w.budget(false), Duration::from_millis(1500));
+    assert_eq!(w.budget(true), Duration::from_secs(3));
+    w.observe(Duration::from_secs(2));
+    assert_eq!(w.budget(false), Duration::from_secs(5));
+    for _ in 0..16 {
+        w.observe(Duration::from_millis(500));
+    }
+    assert_eq!(w.budget(false), Duration::from_millis(2250));
+}
+
 pub struct Session {
+    responses: [ResponseWindow; 3],
     connection: Option<Connection>,
     pub stream: peer::Stream,
     pub deadline: Instant,
@@ -323,6 +359,7 @@ impl Session {
         stream.get_mut().1 = deadline;
         Self {
             stream,
+            responses: Default::default(),
             connection: None,
             deadline,
             window: deadline,
@@ -331,6 +368,21 @@ impl Session {
             work: None,
             left: 96 * 1024 * 1024,
             stats: Stats::default(),
+        }
+    }
+    pub fn reply_budget(&self, kind: u32) -> Duration {
+        if self.work == Some(Work::Live)
+            && let Some(window) = self.responses.get(kind as usize)
+        {
+            return window.budget(kind == 1);
+        }
+        Duration::from_secs(5)
+    }
+    pub fn replied(&mut self, kind: u32, elapsed: Duration) {
+        if self.work == Some(Work::Live)
+            && let Some(window) = self.responses.get_mut(kind as usize)
+        {
+            window.observe(elapsed)
         }
     }
     pub fn request_result(&self, ok: bool) {
