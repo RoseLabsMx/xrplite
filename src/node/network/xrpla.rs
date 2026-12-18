@@ -1,6 +1,5 @@
 //! Operator-provisioned optional source. Never authorizes a ledger.
 use crate::*;
-use std::hash::{BuildHasher, RandomState};
 use ureq::http::Uri;
 pub(crate) struct Config {
     pub url: Uri,
@@ -63,55 +62,9 @@ impl Config {
     }
 }
 
-struct Budget {
-    interval: Duration,
-    bytes: u64,
-    next: Instant,
-    failures: u32,
-    disabled: bool,
-    jitter: RandomState,
-}
-impl Budget {
-    pub fn new(t: Instant) -> Self {
-        Self {
-            interval: Duration::from_secs(1),
-            bytes: 1 << 20,
-            next: t,
-            failures: 0,
-            disabled: false,
-            jitter: RandomState::new(),
-        }
-    }
-    pub fn reserve(&mut self, t: Instant) -> bool {
-        if self.disabled || t < self.next {
-            return false;
-        }
-        self.next = t + self.interval;
-        true
-    }
-    // One response in flight. Pay for all received bytes before another start.
-    pub fn charge(&mut self, start: Instant, len: usize) {
-        let ns = (len as u64)
-            .saturating_mul(1_000_000_000)
-            .div_ceil(self.bytes);
-        if let Some(due) = start.checked_add(Duration::from_nanos(ns)) {
-            self.next = self.next.max(due)
-        } else {
-            self.disabled = true
-        }
-    }
-    pub fn failed(&mut self, t: Instant, retry: Option<u64>, permanent: bool) {
-        self.failures = (self.failures + 1).min(8);
-        let delay =
-            Duration::from_millis((1000u64 << self.failures) + self.jitter.hash_one(t) % 1000);
-        self.disabled |= permanent;
-        if let Some(next) = t.checked_add(delay.max(Duration::from_secs(retry.unwrap_or(0)))) {
-            self.next = self.next.max(next)
-        } else {
-            self.disabled = true
-        }
-    }
-}
+mod pacing;
+use pacing::Budget;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +206,17 @@ impl Provider {
         stats: &Acquisition,
         mut active: impl FnMut() -> bool,
     ) -> Step {
+        let step = self.advance(n, hash, stats, &mut active);
+        self.budget.report(stats);
+        step
+    }
+    fn advance(
+        &mut self,
+        n: u32,
+        hash: LedgerHash,
+        stats: &Acquisition,
+        mut active: impl FnMut() -> bool,
+    ) -> Step {
         let now = Instant::now();
         if self.budget.disabled {
             return Step::Fallback;
@@ -292,7 +256,7 @@ impl Provider {
         if let Ok(raw) = result {
             stats.rpc_bytes.fetch_add(raw.len() as u64, Relaxed);
             if let Ok(body) = checked(&raw, n, hash) {
-                self.budget.failures = 0;
+                self.budget.success();
                 return Step::Ready(body);
             }
             // Explicit RPC errors can report temporary load or missing ranges.
@@ -380,8 +344,7 @@ fn mock_rpc_capacity() {
         let start = Instant::now();
         let mut b = Budget::new(start);
         // Historical offline comparison only. Never applied to a network source.
-        b.interval = Duration::from_nanos(1_000_000_000u64.div_ceil(15));
-        b.bytes = 64 << 20;
+        b.mock_capacity();
         for _ in 0..20 {
             std::thread::sleep(b.next.saturating_duration_since(Instant::now()));
             let t = Instant::now();

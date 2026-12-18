@@ -341,7 +341,7 @@ impl Provider {
             Ok(bytes) => {
                 stats.archive_bytes.fetch_add(bytes.len() as u64, Relaxed);
                 self.download.accept(&key, n, bytes)?;
-                self.budget.failures = 0;
+                self.budget.success();
                 Ok(Step::Wait(1))
             }
             Err(_) => {

@@ -155,6 +155,8 @@ pub struct Acquisition {
     pub rpc_starts: AtomicU64,
     pub rpc_bytes: AtomicU64,
     pub rpc_commits: AtomicU64,
+    pub xrpla_interval_ms: AtomicU64,
+    pub xrpla_bytes_per_second: AtomicU64,
     pub archive_starts: AtomicU64,
     pub archive_bytes: AtomicU64,
     pub archive_commits: AtomicU64,
@@ -229,6 +231,16 @@ impl Acquisition {
         ] {
             writeln!(out, "xrplite_{name}_total {}", value.load(Relaxed))?;
         }
+        writeln!(
+            out,
+            "xrplite_xrpla_interval_ms {}",
+            self.xrpla_interval_ms.load(Relaxed)
+        )?;
+        writeln!(
+            out,
+            "xrplite_xrpla_bytes_per_second {}",
+            self.xrpla_bytes_per_second.load(Relaxed)
+        )?;
         writeln!(
             out,
             "xrplite_history_staged_peak_bytes {}",
