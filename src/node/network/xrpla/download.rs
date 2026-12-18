@@ -1,0 +1,433 @@
+//! At most one bounded fetch per scheduler pass. No remote cursor grants coverage.
+use super::{archive::*, *};
+use std::{
+    fs::{File, OpenOptions},
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+};
+const CHUNK: u64 = 4 << 20;
+
+struct Request {
+    path: String,
+    range: Option<(u64, u64, u64)>,
+    limit: usize,
+}
+impl Request {
+    fn small(path: String, limit: usize) -> Self {
+        Self {
+            path,
+            range: None,
+            limit,
+        }
+    }
+    fn slice(r: &Range, start: u64, len: u64) -> Result<Self> {
+        let end = start.checked_add(len).ok_or("range overflow")?;
+        require(
+            len > 0 && end <= r.size && len <= CHUNK,
+            "bad archive range",
+        )?;
+        Ok(Self {
+            path: r.object.clone(),
+            range: Some((start, end - 1, r.size)),
+            limit: len as usize,
+        })
+    }
+    fn validate(&self, status: u16, headers: &ureq::http::HeaderMap) -> Result<()> {
+        for name in [
+            "content-encoding",
+            "content-range",
+            "content-length",
+            "transfer-encoding",
+        ] {
+            require(
+                headers.get_all(name).iter().count() <= 1,
+                "ambiguous archive headers",
+            )?;
+        }
+        require(
+            headers
+                .get("content-encoding")
+                .is_none_or(|v| v.as_bytes().eq_ignore_ascii_case(b"identity")),
+            "encoded archive response",
+        )?;
+        if let Some((a, b, total)) = self.range {
+            require(
+                status == 206
+                    && headers.get("content-range").is_some_and(|v| {
+                        v.as_bytes() == format!("bytes {a}-{b}/{total}").as_bytes()
+                    }),
+                "incorrect HTTP range",
+            )?;
+        } else {
+            require(
+                status == 200 && !headers.contains_key("content-range"),
+                "archive status",
+            )?;
+        }
+        match (
+            headers.get("content-length"),
+            headers.get("transfer-encoding"),
+        ) {
+            (Some(n), None) => {
+                let length = n.to_str()?.parse::<usize>()?;
+                require(
+                    length <= self.limit && (self.range.is_none() || length == self.limit),
+                    "archive content length",
+                )
+            }
+            (None, Some(v)) if v.as_bytes().eq_ignore_ascii_case(b"chunked") => Ok(()),
+            _ => Err("unframed archive".into()),
+        }
+    }
+}
+fn checkpoint(root: &Path, key: &Hash, new: Option<(u64, Hash)>) -> Result<Option<(u64, Hash)>> {
+    let path = root.join(format!("xrpla-{}.generation", hex(&sha(key))));
+    if let Some((generation, digest)) = new {
+        let tmp = path.with_extension("pending");
+        // The database owner is exclusive. Discard only an unfinished marker.
+        if tmp.try_exists()? {
+            std::fs::remove_file(&tmp)?;
+        }
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&generation.to_be_bytes())?;
+        f.write_all(&digest)?;
+        f.sync_all()?;
+        std::fs::rename(tmp, path)?;
+        File::open(root)?.sync_all()?;
+        return Ok(new);
+    }
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let info = f.metadata()?;
+    require(info.is_file() && info.len() == 40, "catalog marker")?;
+    let mut g = [0; 8];
+    let mut hash = [0; 32];
+    f.read_exact(&mut g)?;
+    f.read_exact(&mut hash)?;
+    Ok(Some((u64::from_be_bytes(g), hash)))
+}
+
+#[derive(Default)]
+pub(super) struct Download {
+    pub root: PathBuf,
+    pointer: Option<Pointer>,
+    raw: Option<Vec<u8>>,
+    catalog: Option<Catalog>,
+    refresh: Option<Instant>,
+    directory: Option<(u32, Vec<Segment>)>,
+    partial: Option<(Segment, Vec<u8>)>,
+    rows: Vec<acquire::Ledger>,
+}
+impl Download {
+    fn request(&mut self, n: u32) -> Result<Option<Request>> {
+        let Some(ptr) = &self.pointer else {
+            return Ok(Some(Request::small("catalog/current.json".into(), 4096)));
+        };
+        let Some(catalog) = &self.catalog else {
+            return Ok(Some(if self.raw.is_none() {
+                Request::small(ptr.object.clone(), 4 << 20)
+            } else {
+                Request::small(format!("{}.sig", ptr.object), 64)
+            }));
+        };
+        let Some(r) = catalog.covering(n) else {
+            if self.refresh.is_some_and(|t| Instant::now() >= t) {
+                self.reset();
+            }
+            return Ok(None);
+        };
+        let Some((_, dir)) = self
+            .directory
+            .as_ref()
+            .filter(|(first, _)| *first == r.first)
+        else {
+            self.partial = None;
+            return Ok(Some(Request::slice(r, 0, r.directory_len())?));
+        };
+        let entry = dir
+            .iter()
+            .find(|s| n >= s.first && n - s.first < s.count)
+            .ok_or("missing segment")?;
+        require(entry.size <= 128 << 20, "segment workspace limit")?;
+        if !self
+            .partial
+            .as_ref()
+            .is_some_and(|(s, _)| s.first == entry.first)
+        {
+            self.partial = Some((entry.clone(), Vec::new()));
+        }
+        let (_, bytes) = self.partial.as_ref().ok_or("missing workspace")?;
+        let received = bytes.len() as u64;
+        Ok(Some(Request::slice(
+            r,
+            entry.offset + received,
+            (entry.size - received).min(CHUNK),
+        )?))
+    }
+    fn reset(&mut self) {
+        let root = std::mem::take(&mut self.root);
+        *self = Self {
+            root,
+            ..Self::default()
+        };
+    }
+    fn accept(&mut self, key: &Hash, n: u32, bytes: Vec<u8>) -> Result<()> {
+        let Some(p) = &self.pointer else {
+            self.pointer = Some(Pointer::parse(&bytes)?);
+            return Ok(());
+        };
+        let Some(catalog) = &self.catalog else {
+            if let Some(raw) = self.raw.take() {
+                let old = checkpoint(&self.root, key, None)?;
+                let catalog = p.verify(&raw, &bytes, key, old)?;
+                if old.is_none_or(|v| v.0 < catalog.generation) {
+                    checkpoint(&self.root, key, Some((catalog.generation, sha(&raw))))?;
+                }
+                self.catalog = Some(catalog);
+                self.refresh = Some(Instant::now() + Duration::from_secs(600));
+            } else {
+                require(sha(&bytes) == digest(&p.sha256)?, "catalog mismatch")?;
+                self.raw = Some(bytes);
+            }
+            return Ok(());
+        };
+        let r = catalog.covering(n).ok_or("catalog miss")?;
+        if let Some((s, partial)) = &mut self.partial {
+            require(
+                partial.len() + bytes.len() <= s.size as usize,
+                "segment overrun",
+            )?;
+            partial.extend(bytes);
+        } else {
+            self.directory = Some((r.first, r.directory(&bytes)?));
+        }
+        Ok(())
+    }
+    fn cached(
+        &mut self,
+        n: u32,
+        hash: LedgerHash,
+        mut active: impl FnMut() -> bool,
+    ) -> Result<Option<acquire::Ledger>> {
+        if let Some((s, raw)) = &self.partial
+            && raw.len() == s.size as usize
+        {
+            if n >= s.first && n - s.first < s.count {
+                self.rows = codec::unpack(raw, s, &mut active)?;
+            }
+            self.partial = None;
+        }
+        while self
+            .rows
+            .last()
+            .is_some_and(|body| body.header.sequence() > n)
+        {
+            self.rows.pop();
+        }
+        if self
+            .rows
+            .last()
+            .is_some_and(|body| body.header.sequence() == n)
+        {
+            let body = self.rows.pop().ok_or("segment exhausted")?;
+            body.header.check_hash(hash)?;
+            return Ok(Some(body));
+        }
+        self.rows.clear();
+        Ok(None)
+    }
+}
+impl Provider {
+    fn get(&mut self, req: &Request) -> Result<Vec<u8>> {
+        if self.agent.is_none() {
+            self.agent = Some(fallback::https(&self.config.url)?);
+        }
+        let url = format!(
+            "{}/{}",
+            self.config.url.to_string().trim_end_matches('/'),
+            req.path
+        );
+        let mut get = self
+            .agent
+            .as_ref()
+            .ok_or("archive agent")?
+            .get(url)
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .header("Accept-Encoding", "identity");
+        if let Some((start, end, _)) = req.range {
+            get = get.header("Range", format!("bytes={start}-{end}"));
+        }
+        let mut response = get.call()?;
+        let code = response.status().as_u16();
+        if !matches!(code, 200 | 206) {
+            let after = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(retry);
+            self.budget
+                .failed(Instant::now(), after, matches!(code, 300..=399 | 401 | 403));
+            if matches!(code, 404 | 416) {
+                self.download.reset();
+            }
+            return Err("archive unavailable".into());
+        }
+        if req.validate(code, response.headers()).is_err() {
+            self.quarantine();
+            return Err("archive HTTP framing".into());
+        }
+        let data = response
+            .body_mut()
+            .with_config()
+            .limit(req.limit as u64)
+            .read_to_vec()?;
+        require(
+            !data.is_empty() && (req.range.is_none() || data.len() == req.limit),
+            "short archive range",
+        )?;
+        Ok(data)
+    }
+    pub(super) fn archive_step(
+        &mut self,
+        key: Hash,
+        n: u32,
+        hash: LedgerHash,
+        stats: &Acquisition,
+        mut active: impl FnMut() -> bool,
+    ) -> Result<Step> {
+        if let Some(body) = self.download.cached(n, hash, &mut active)? {
+            return Ok(Step::Ready(body));
+        }
+        let Some(req) = self.download.request(n)? else {
+            return Ok(Step::Fallback);
+        };
+        let now = Instant::now();
+        if !active() {
+            return Ok(Step::Wait(50));
+        }
+        if !self.budget.reserve(&self.config, now) {
+            return Ok(if self.budget.failures > 0 {
+                Step::Fallback
+            } else {
+                Step::Wait(50)
+            });
+        }
+        stats.archive_starts.fetch_add(1, Relaxed);
+        let failures = self.budget.failures;
+        let result = self.get(&req);
+        self.budget.charge(
+            &self.config,
+            now,
+            result.as_ref().map_or(req.limit, Vec::len),
+        );
+        match result {
+            Ok(bytes) => {
+                stats.archive_bytes.fetch_add(bytes.len() as u64, Relaxed);
+                self.download.accept(&key, n, bytes)?;
+                self.budget.failures = 0;
+                Ok(Step::Wait(1))
+            }
+            Err(_) => {
+                self.agent = None;
+                stats.source_failures.fetch_add(1, Relaxed);
+                if failures == self.budget.failures {
+                    self.budget.failed(Instant::now(), None, false);
+                }
+                Ok(Step::Fallback)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    #[test]
+    fn strict_partial_response() {
+        let req = Request {
+            path: String::new(),
+            range: Some((7, 9, 20)),
+            limit: 3,
+        };
+        let mut h = ureq::http::HeaderMap::new();
+        h.insert("content-length", "3".parse().unwrap());
+        assert!(req.validate(206, &h).is_err());
+        h.insert("content-range", "bytes 7-9/20".parse().unwrap());
+        req.validate(206, &h).unwrap();
+        for code in [200, 403, 416, 429, 503] {
+            assert!(req.validate(code, &h).is_err());
+        }
+        h.insert("content-range", "bytes 6-8/20".parse().unwrap());
+        assert!(req.validate(206, &h).is_err());
+        h.insert("content-range", "bytes 7-9/20".parse().unwrap());
+        h.append("content-length", "3".parse().unwrap());
+        assert!(req.validate(206, &h).is_err());
+    }
+    #[test]
+    fn fragment_rollover_and_restart() {
+        let paths = support::Paths::new();
+        std::fs::create_dir(&paths.0).unwrap();
+        let mut d = Download {
+            root: paths.0.clone(),
+            ..Default::default()
+        };
+        let sk = SigningKey::from_bytes(&[8; 32]);
+        let key = sk.verifying_key().to_bytes();
+        let hash = "00".repeat(32);
+        let mut dir = b"XRPP\x01\0\0\0".to_vec();
+        for n in [5u32, 8, 1] {
+            dir.extend(n.to_le_bytes());
+        }
+        dir.extend([0; 72]);
+        dir.extend(5u32.to_le_bytes());
+        dir.extend(4u32.to_le_bytes());
+        dir.extend(196u64.to_le_bytes());
+        dir.extend(100u64.to_le_bytes());
+        dir.extend([0; 32]);
+        dir.extend(296u64.to_le_bytes());
+        dir.extend(20u64.to_le_bytes());
+        dir.extend([0; 32]);
+        let raw=serde_json::to_vec(&serde_json::json!({
+            "format":"xrpla-catalog-v1","generation":5,"network_id":0,"first":5,"tip":null,
+            "codec":{"format":"xrph-v2","hash_recipes":10},"ranges":[],"tail":{
+            "tip":{"seq":8,"ledger_hash":hash},"ranges":[{"first":5,"last":8,"object":"fragments/example.xrpp",
+            "kind":"fragment","sha256":hash,"parent_hash":hash,"last_hash":hash,"segments":1,"size":348,
+            "directory_sha256":hex(&sha(&dir)),"transactions":0}]}})).unwrap();
+        let pointer=serde_json::to_vec(&serde_json::json!({"generation":5,"object":"catalog/00000005.json","sha256":hex(&sha(&raw))})).unwrap();
+        let sig = sk.sign(&raw).to_bytes();
+        for (name, data) in [
+            ("catalog/current.json", pointer),
+            ("catalog/00000005.json", raw.clone()),
+            ("catalog/00000005.json.sig", sig.to_vec()),
+        ] {
+            assert_eq!(d.request(7).unwrap().unwrap().path, name);
+            d.accept(&key, 7, data).unwrap();
+        }
+        assert!(d.request(9).unwrap().is_none());
+        assert_eq!(d.request(7).unwrap().unwrap().range, Some((0, 195, 348)));
+        d.accept(&key, 7, dir).unwrap();
+        assert_eq!(d.request(7).unwrap().unwrap().range, Some((196, 295, 348)));
+        d.accept(&key, 7, vec![0; 100]).unwrap();
+        let h = xrplite::RawLedgerHeader::try_from(&[0; 118][..]).unwrap();
+        assert!(d.cached(7, h.hash(), || true).is_err());
+        d.reset();
+        assert!(d.partial.is_none());
+        assert_eq!(
+            checkpoint(&paths.0, &key, None).unwrap(),
+            Some((5, sha(&raw)))
+        );
+        assert_eq!(d.request(7).unwrap().unwrap().path, "catalog/current.json");
+    }
+}

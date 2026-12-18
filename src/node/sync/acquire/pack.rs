@@ -100,9 +100,17 @@ fn recover(
         // Node-store inners always contain all 16 hashes. Convert sparse
         // branches to canonical overlay encoding before ordinary traversal.
         let mut node = Vec::new();
-        if tag == 2 && payload.chunks_exact(32).filter(|v| *v != [0; 32]).count() < 12 {
-            for (slot, h) in payload.chunks_exact(32).enumerate() {
-                if h != [0; 32] {
+        if tag == 2
+            && payload
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .filter(|v| **v != [0; 32])
+                .count()
+                < 12
+        {
+            for (slot, h) in payload.as_chunks::<32>().0.iter().enumerate() {
+                if *h != [0; 32] {
                     node.extend(h);
                     node.push(slot as u8);
                 }

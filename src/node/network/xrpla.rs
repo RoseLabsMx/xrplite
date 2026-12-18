@@ -167,6 +167,7 @@ pub(crate) enum Step {
 }
 pub(crate) struct Provider {
     config: Config,
+    download: download::Download,
     budget: Budget,
     agent: Option<ureq::Agent>,
     socket: Option<Box<fallback::Socket>>,
@@ -207,8 +208,11 @@ fn checked(raw: &[u8], n: u32, expected: LedgerHash) -> Result<acquire::Ledger> 
     })
 }
 impl Provider {
-    pub fn new(config: Config) -> Self {
+    pub fn new((config, root): (Config, std::path::PathBuf)) -> Self {
+        let mut download = download::Download::default();
+        download.root = root;
         Self {
+            download,
             config,
             budget: Budget::new(Instant::now()),
             agent: None,
@@ -245,10 +249,39 @@ impl Provider {
         )
         .map_err(|_| "XRPLA request refused".into())
     }
-    pub fn step(&mut self, n: u32, hash: LedgerHash, stats: &Acquisition) -> Step {
+    pub fn archive(&self) -> bool {
+        self.config.publisher.is_some()
+    }
+    pub fn step(
+        &mut self,
+        n: u32,
+        hash: LedgerHash,
+        stats: &Acquisition,
+        mut active: impl FnMut() -> bool,
+    ) -> Step {
         let now = Instant::now();
-        if self.config.publisher.is_some() || self.budget.disabled {
+        if self.budget.disabled {
             return Step::Fallback;
+        }
+        if !active() {
+            return Step::Wait(50);
+        }
+        if let Some(key) = self.config.publisher {
+            let mut cancelled = false;
+            let result = self.archive_step(key, n, hash, stats, || {
+                cancelled |= !active();
+                !cancelled
+            });
+            return match result {
+                Ok(step) => step,
+                Err(_) if cancelled => Step::Wait(50),
+                Err(_) => {
+                    self.quarantine();
+                    self.download = download::Download::default();
+                    stats.source_failures.fetch_add(1, Relaxed);
+                    Step::Fallback
+                }
+            };
         }
         if !self.budget.reserve(&self.config, now) {
             if self.budget.failures > 0 {
@@ -374,7 +407,6 @@ fn mock_rpc_capacity() {
     }
 }
 
-#[allow(dead_code)]
 mod archive;
-#[allow(dead_code)]
 mod codec;
+mod download;

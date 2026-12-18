@@ -500,7 +500,7 @@ pub(super) fn backfill(
     stop: &AtomicBool,
     discovery: &Discovery,
     packs: bool,
-    source: Option<network::xrpla::Config>,
+    source: Option<(network::xrpla::Config, std::path::PathBuf)>,
 ) -> Result<()> {
     let live = routes.first().map(|r| r.live.clone()).ok_or("collector")?;
     let traffic = live.lock().map_err(|_| "collector")?.traffic.clone();
@@ -578,13 +578,13 @@ pub(super) fn backfill(
             && let Some(provider) = provider.as_mut()
         {
             use network::xrpla::Step;
-            match provider.step(n, hash, stats) {
+            match provider.step(n, hash, stats,|| !stop.load(Ordering::Acquire) && matches!(plan(s,&live,&mut false),Ok(Some(p)) if p.child==target.child && p.work==work)) {
                 Step::Ready(body) => {
                     if staged
                         .push(
                             target.child,
                             body,
-                            &stats.rpc_commits,
+                            if provider.archive(){&stats.archive_commits}else{&stats.rpc_commits},
                             Instant::now(),
                             &stats.staged_peak,
                         )

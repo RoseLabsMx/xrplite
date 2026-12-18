@@ -572,7 +572,7 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
                             stop.clone(),
                             cfg.outbound - usize::from(cfg.account_proofs),
                             cfg.history_fetch_packs,
-                            cfg.xrpla,
+                            cfg.xrpla.map(|config| (config, p.root.clone())),
                         );
                     }
                 }

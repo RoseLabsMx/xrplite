@@ -812,7 +812,7 @@ pub fn autonomous(
     stop: Arc<AtomicBool>,
     limit: usize,
     packs: bool,
-    source: Option<network::xrpla::Config>,
+    source: Option<(network::xrpla::Config, std::path::PathBuf)>,
 ) -> Result<()> {
     // With enough seeds keep a spare address in each acquisition route.
     // Peer advertisements can fill remaining observation slots.
