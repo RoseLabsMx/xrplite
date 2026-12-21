@@ -76,6 +76,11 @@ fn metrics(state: &Shared) -> Result<String> {
         traffic = Some(c.traffic.clone());
         writeln!(
             out,
+            "xrplite_observer_batches_enabled {}",
+            u8::from(c.observer_batches)
+        )?;
+        writeln!(
+            out,
             "xrplite_idle_proofs_enabled {}",
             u8::from(c.idle_proofs)
         )?;

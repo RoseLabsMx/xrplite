@@ -24,7 +24,7 @@ COUNTERS = ("history_committed_total", "history_failed_batches_total",
 from history_cost import COST_KEYS, breakdown
 
 OPTIONAL = COST_KEYS + ("early_header_enabled", "early_header_attempts_total", "early_header_reused_total",
-            "announcement_waits_total", "idle_proofs_enabled", "idle_proof_rounds_total", "idle_proof_ready_total", "idle_proof_failures_total",
+            "observer_batches_enabled", "announcement_waits_total", "idle_proofs_enabled", "idle_proof_rounds_total", "idle_proof_ready_total", "idle_proof_failures_total",
             "live_failed_batches_total", "live_backoff_ms_total",
             "early_body_enabled", "early_body_attempts_total", "early_body_reused_total",
             "preclose_cache_enabled", "preclose_seen_total", "preclose_hit_total", "preclose_saved_total",
@@ -138,7 +138,7 @@ def history(samples):
     require(end > start)
     delta = {k: last[k]-first[k] for k in sorted(counters)}
     enabled = first.get("optional_history_enabled")
-    if any(delta.pop(key, 0) for key in ("idle_proofs_enabled", "early_header_enabled", "early_body_enabled", "preclose_cache_enabled")):
+    if any(delta.pop(key, 0) for key in ("observer_batches_enabled", "idle_proofs_enabled", "early_header_enabled", "early_body_enabled", "preclose_cache_enabled")):
         raise ValueError("candidate configuration changed")
     if delta.pop("optional_history_enabled", 0):
         raise ValueError("history configuration changed")
@@ -150,6 +150,7 @@ def history(samples):
                 final_direct_window={k: v for k, v in last.items() if k in DIRECT},
                 requests_per_commit=round(requests/commits, 3) if commits else None,
                 optional_history_enabled=enabled if "optional_history_enabled" in counters else None,
+                observer_batches_enabled=first.get("observer_batches_enabled") if "observer_batches_enabled" in counters else None,
                 idle_proofs_enabled=first.get("idle_proofs_enabled") if "idle_proofs_enabled" in counters else None,
                 early_header_enabled=first.get("early_header_enabled") if "early_header_enabled" in counters else None,
                 early_body_enabled=first.get("early_body_enabled") if "early_body_enabled" in counters else None,

@@ -268,6 +268,98 @@ impl Stats {
         }
         Ok(())
     }
+    fn validations<'a>(
+        &mut self,
+        frames: impl IntoIterator<Item = &'a [u8]>,
+        clock: fn() -> Result<u32>,
+    ) -> Result<()> {
+        let start = Instant::now();
+        let mut votes = Vec::new();
+        let mut hits = 0;
+        // A malformed suffix must not discard earlier signed observations.
+        let parsed: Result<()> = (|| {
+            for b in frames {
+                let raw = Fields::parse(b, &[], &[1], 0)?.get(1)?;
+                let verified = if let Some(traffic) = &self.traffic {
+                    traffic.signatures.verify(raw)
+                } else {
+                    Validation::verify(raw).ok().map(|v| (v, false))
+                };
+                let Some((v, cached)) = verified else {
+                    self.rejected_validations += 1;
+                    continue;
+                };
+                self.validations += 1;
+                if v.is_full() && v.current(clock()?, clock()?) {
+                    self.validation_seq = Some(v.sequence());
+                    hits += u64::from(cached);
+                    votes.push((v, raw));
+                }
+            }
+            Ok(())
+        })();
+        if !votes.is_empty()
+            && let Some(c) = &self.live
+        {
+            let checked = Instant::now();
+            // Reserve the entire group or keep it local. Never wait for the
+            // collector under the queue lock or exceed the journal frame cap.
+            let mut queued = false;
+            if let Some(t) = &self.traffic {
+                let mut pending = t.pending_votes.lock().map_err(|_| "vote queue")?;
+                if pending.len() + votes.len() <= 64 {
+                    pending.extend(votes.iter().map(|(v, b)| (v.clone(), b.to_vec())));
+                    queued = true;
+                }
+            }
+            let mut collector = c.lock().map_err(|_| "live evidence lock")?;
+            let acquired = Instant::now();
+            let seen = clock()?;
+            if let Some(t) = &self.traffic {
+                let batch = std::mem::take(&mut *t.pending_votes.lock().map_err(|_| "vote queue")?);
+                collector
+                    .receive_group(batch.iter().map(|(v, b)| (v.clone(), b.as_slice())), seen)?;
+            }
+            if !queued {
+                collector.receive_group(votes.iter().cloned(), seen)?;
+            }
+            let stats = &collector.traffic;
+            stats.vote_frames.fetch_add(votes.len() as u64, Relaxed);
+            stats.vote_hits.fetch_add(hits, Relaxed);
+            stats
+                .verify_ns
+                .fetch_add((checked - start).as_nanos() as u64, Relaxed);
+            stats
+                .lock_ns
+                .fetch_add((acquired - checked).as_nanos() as u64, Relaxed);
+            stats
+                .collect_ns
+                .fetch_add(acquired.elapsed().as_nanos() as u64, Relaxed);
+            let log = collector.log;
+            let mut notices = Vec::new();
+            for (v, _) in votes {
+                let seq = v.sequence();
+                let signer_resolved = (seq < anchor::HEIGHT)
+                    .then(|| collector.history.resolve(&v, seen, seen).is_ok());
+                if let Some(n) = collector.hints.record(
+                    Source::Validation,
+                    Hint {
+                        slot: self.slot,
+                        seq,
+                        at: Instant::now(),
+                        signer_resolved,
+                    },
+                ) {
+                    notices.push(n);
+                }
+            }
+            drop(collector);
+            for n in notices {
+                n.log(log);
+            }
+        }
+        parsed
+    }
     fn handle(&mut self, t: u16, b: &[u8], clock: fn() -> Result<u32>) -> Result<Option<Vec<u8>>> {
         match t {
             3 => {
@@ -285,88 +377,7 @@ impl Stats {
                     _ => return Err("ping type".into()),
                 }
             }
-            41 => {
-                let f = Fields::parse(b, &[], &[1], 0)?;
-                let raw = f.get(1)?;
-                let start = Instant::now();
-                let verified = if let Some(traffic) = &self.traffic {
-                    traffic.signatures.verify(raw)
-                } else {
-                    Validation::verify(raw).ok().map(|v| (v, false))
-                };
-                if let Some((v, cached)) = verified {
-                    self.validations += 1;
-                    if v.is_full() && v.current(clock()?, clock()?) {
-                        let seq = v.sequence();
-                        self.validation_seq = Some(seq);
-                        if let Some(c) = &self.live {
-                            // Another session may drain this vote. Keep the exact signed
-                            // observation for diagnostics only when below the fingerprint.
-                            let low = (seq < anchor::HEIGHT).then(|| v.clone());
-                            let checked = Instant::now();
-                            // Each session waits for the collector before reading its
-                            // next frame. Never hold the queue while waiting for it.
-                            let mut single = Some(v);
-                            if let Some(t) = &self.traffic {
-                                let mut pending =
-                                    t.pending_votes.lock().map_err(|_| "vote queue")?;
-                                if pending.len() < 64
-                                    && let Some(v) = single.take()
-                                {
-                                    pending.push((v, raw.to_vec()));
-                                }
-                            }
-                            let mut collector = c.lock().map_err(|_| "live evidence lock")?;
-                            let acquired = Instant::now();
-                            let seen = clock()?;
-                            if let Some(t) = &self.traffic {
-                                let batch = std::mem::take(
-                                    &mut *t.pending_votes.lock().map_err(|_| "vote queue")?,
-                                );
-                                // Another session may already have drained our vote.
-                                collector.receive_group(
-                                    batch.iter().map(|(v, b)| (v.clone(), b.as_slice())),
-                                    seen,
-                                )?;
-                            }
-                            if let Some(v) = single {
-                                collector.receive_vote(v, seen, raw)?;
-                            }
-                            let stats = &collector.traffic;
-                            stats.vote_frames.fetch_add(1, Relaxed);
-                            stats.vote_hits.fetch_add(u64::from(cached), Relaxed);
-                            stats
-                                .verify_ns
-                                .fetch_add((checked - start).as_nanos() as u64, Relaxed);
-                            stats
-                                .lock_ns
-                                .fetch_add((acquired - checked).as_nanos() as u64, Relaxed);
-                            stats
-                                .collect_ns
-                                .fetch_add(acquired.elapsed().as_nanos() as u64, Relaxed);
-                            let signer_resolved = low
-                                .as_ref()
-                                .map(|v| collector.history.resolve(v, seen, seen).is_ok());
-                            let log = collector.log;
-                            let notice = collector.hints.record(
-                                Source::Validation,
-                                Hint {
-                                    slot: self.slot,
-                                    seq,
-                                    at: Instant::now(),
-                                    signer_resolved,
-                                },
-                            );
-                            drop(collector);
-                            if let Some(n) = notice {
-                                n.log(log);
-                            }
-                        }
-                    }
-                } else {
-                    self.rejected_validations += 1;
-                }
-            }
+            41 => self.validations([b], clock)?,
             2 => {
                 for entry in Fields::parse(b, &[], &[], 1)?.many {
                     let f = Fields::parse(entry, &[], &[1], 0)?;
@@ -751,6 +762,56 @@ impl Session {
         result
     }
     fn receive(&mut self) -> Result<(u16, Vec<u8>)> {
+        let (t, b) = self.read_frame()?;
+        self.dispatch(t, b)
+    }
+
+    fn groupable(t: u16, frame: &[u8]) -> bool {
+        t == 41
+            && frame.len() <= Validation::MAX_BYTES + 8
+            && Fields::parse(frame, &[], &[1], 0).is_ok_and(|f| f.has(1))
+    }
+
+    // Observer only. Inspect already readable bytes, with one fixed deadline
+    // across the burst. Do not cross a non-validation frame or a window.
+    pub fn observe(&mut self) -> Result<()> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let (t, b) = self.read_frame()?;
+        if !Self::groupable(t, &b) {
+            return self.dispatch(t, b).map(|_| ());
+        }
+        let mut group = vec![b];
+        let until = self.deadline.min(Instant::now() + Duration::from_millis(2));
+        self.stream.get_mut().1 = until;
+        let extra: Result<_> = (|| {
+            while group.len() < 8 && self.stats.frames < 16384 && Instant::now() < until {
+                if self.stream.ssl().pending() == 0
+                    && poll(
+                        &mut [PollFd::new(&self.stream.get_ref().0, PollFlags::IN)],
+                        Some(&Timespec::default()),
+                    )? == 0
+                {
+                    break;
+                }
+                match self.read_frame() {
+                    Ok((41, next)) if Self::groupable(41, &next) => group.push(next),
+                    Ok(other) => return Ok(Some(other)),
+                    Err(e) if e.is::<Timeout>() => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(None)
+        })();
+        self.stream.get_mut().1 = self.deadline;
+        self.stats
+            .validations(group.iter().map(Vec::as_slice), now)?;
+        if let Some((t, b)) = extra? {
+            self.dispatch(t, b)?;
+        }
+        Ok(())
+    }
+
+    fn read_frame(&mut self) -> Result<(u16, Vec<u8>)> {
         if self.work == Some(Work::Live) && Instant::now() >= self.window {
             self.reset_window();
         }
@@ -769,12 +830,8 @@ impl Session {
             conn.0.received.fetch_add((b.len() + 6) as u64, Relaxed);
         }
         self.stats.frames += 1;
-        if t == 34 {
-            self.stats
-                .status(&b, self.stream.get_ref().0.peer_addr()?)?;
-            return Ok((t, b));
-        }
-        if let Some(live) = &self.stats.live
+        if t != 34
+            && let Some(live) = &self.stats.live
             && (t == 15 || self.stats.frames % 64 == 1)
         {
             let source = self.stream.get_ref().0.peer_addr()?;
@@ -783,6 +840,14 @@ impl Session {
             if t == 15 {
                 c.peers.advertise(source, &b)?;
             }
+        }
+        Ok((t, b))
+    }
+    fn dispatch(&mut self, t: u16, b: Vec<u8>) -> Result<(u16, Vec<u8>)> {
+        if t == 34 {
+            self.stats
+                .status(&b, self.stream.get_ref().0.peer_addr()?)?;
+            return Ok((t, b));
         }
         if let Some(reply) = self.stats.handle(t, &b, now)? {
             self.send(t, &reply)?
@@ -805,6 +870,16 @@ mod tests {
             assert!(!stats.announced(41, &[7; 32]));
             assert!(!stats.announced(42, &[8; 32]));
         }
+    }
+    #[test]
+    fn observer_burst_stops_at_other_frames_and_bad_envelopes() {
+        let wire = [10, 1, 0];
+        assert!(Session::groupable(41, &wire));
+        assert!(!Session::groupable(2, &wire));
+        assert!(!Session::groupable(34, &wire));
+        assert!(!Session::groupable(41, &wire[..2]));
+        assert!(!Session::groupable(41, &[10, 1, 0, 10, 1, 1]));
+        assert!(!Session::groupable(41, &vec![0; Validation::MAX_BYTES + 9]));
     }
     #[test]
     fn session_lifetime() {
@@ -915,7 +990,12 @@ mod tests {
                 .unwrap();
             c.history = history;
         }
-        session.handle(41, &frame, || Ok(992)).unwrap();
+        assert!(
+            session
+                .validations([frame.as_slice(), &invalid, &[255]], || Ok(992))
+                .is_err()
+        );
+        assert_eq!(session.rejected_validations, 2);
         let c = live.lock().unwrap();
         assert_eq!(c.hints.below_fingerprint_counts(), (1, 2, 1));
         assert_eq!(

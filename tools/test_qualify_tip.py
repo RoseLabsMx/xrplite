@@ -25,6 +25,9 @@ class Qualification(unittest.TestCase):
         proofs = text + "\nidle_proofs=false"
         self.assertEqual(experimental_config(proofs, "proofs", 180, False).count("=true"), 1)
         self.assertEqual(experimental_config(proofs, "proofs-header", 180, False).count("=true"), 2)
+        self.assertEqual(experimental_config(proofs, "proofs-body", 180, False).count("=true"), 3)
+        votes = proofs + "\nobserver_batches=false"
+        self.assertEqual(experimental_config(votes, "votes", 180, False).count("=true"), 4)
         for seconds, loaded in [(3600, False), (180, True)]:
             with self.assertRaises(ValueError):
                 experimental_config(text, "cache", seconds, loaded)

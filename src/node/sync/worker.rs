@@ -211,11 +211,16 @@ fn diagnostic(
 ) -> Result<()> {
     let live = r.live.clone();
     let log = r.log;
+    let batches = live.lock().map_err(|_| "collector")?.observer_batches;
     r.attempt(None, Role::Observer, &mut None, |session| {
         while !stop.load(Ordering::Relaxed)
             && session.deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(3)
         {
-            session.next()?;
+            if batches {
+                session.observe()?;
+            } else {
+                session.next()?;
+            }
             discovery.serve(session, &live, s, stop)?;
         }
         log.event(Info, "Overlay", format_args!("{}", session.stats));
