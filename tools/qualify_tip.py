@@ -65,6 +65,7 @@ def assessment(report, history=False):
 EXPERIMENTS = {
     "proofs": ("idle_proofs",),
     "proofs-header": ("idle_proofs", "early_header"),
+    "proofs-body": ("idle_proofs", "early_header", "early_body"),
     "header": ("early_header",),
     "body": ("early_header", "early_body"),
     "cache": ("early_header", "early_body", "preclose_cache"),

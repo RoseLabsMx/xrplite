@@ -31,7 +31,7 @@ OPTIONAL = COST_KEYS + ("early_header_enabled", "early_header_attempts_total", "
             "live_switch_total", "live_peer_success_total", "live_peer_failure_total",
             "vote_frames_total", "vote_cache_hits_total", "vote_lock_ns_total",
             "vote_verify_ns_total", "vote_collect_ns_total", "optional_history_enabled", "live_probes_total", "live_probe_ms_total", "live_pacing_us_total",
-            "vote_write_us_total", "vote_writes_total", "process_read_bytes_total",
+            "vote_write_us_total", "vote_writes_total", "vote_groups_total", "process_read_bytes_total",
             "process_write_bytes_total", "cgroup_memory_high_total", "cgroup_oom_kill_total",
             "cgroup_cpu_throttled_us_total",
             'history_errors_total{reason="busy"}', 'live_errors_total{reason="busy"}')
