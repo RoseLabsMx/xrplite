@@ -362,6 +362,7 @@ pub enum Role {
 struct Quality {
     live_cost: Option<(Instant, u64)>,
     live_timeout_until: Option<Instant>,
+    idle_proof_after: Instant,
     busy_until: Instant,
     observer_busy: u8,
     retry: Instant,
@@ -469,6 +470,24 @@ impl Book {
             q.live_cost = cost.map(|ms| (Instant::now(), ms));
         }
     }
+    // Losing an idle reply retires the socket, not the signed parent. Suppress
+    // speculation on this route even if ordinary work succeeds during recovery.
+    pub fn idle_proof_failed(
+        &mut self,
+        addr: SocketAddr,
+        error: &(dyn std::error::Error + 'static),
+        elapsed: Duration,
+    ) {
+        self.result(addr, Role::Early, Some(error), elapsed);
+        if let Some(q) = self.quality.get_mut(&addr) {
+            q.idle_proof_after = Instant::now() + Duration::from_secs(30);
+        }
+    }
+    pub fn idle_proof_ready(&self, addr: SocketAddr, at: Instant) -> bool {
+        self.quality
+            .get(&addr)
+            .is_none_or(|q| q.idle_proof_after <= at)
+    }
     pub fn live_route(
         &mut self,
         seeds: &[SocketAddr],
@@ -514,11 +533,13 @@ impl Book {
                     .get(&a)
                     .and_then(|q| q.live_timeout_until)
                     .is_some_and(|until| until > at);
+                let recovering = !self.idle_proof_ready(a, at);
                 let sample = measured(a);
                 // Require a fresh, near-tip advertisement and enough estimated
                 // savings to pay for reconnecting. Never probe an unknown peer.
                 let faster = rank == 0
                     && !recent_timeout
+                    && !recovering
                     && sample
                         .zip(current)
                         .is_some_and(|(ms, old)| ms.saturating_add(300) < old);
@@ -527,6 +548,7 @@ impl Book {
                     !faster,
                     Some(a) != warm,
                     recent_timeout,
+                    recovering,
                     rank,
                     sample.unwrap_or(cost),
                 );
@@ -583,6 +605,7 @@ impl Book {
         let q = self.quality.entry(a).or_insert(Quality {
             live_cost: None,
             live_timeout_until: None,
+            idle_proof_after: now,
             busy_until: now,
             observer_busy: 0,
             retry: now,
@@ -710,6 +733,25 @@ fn early_header_requires_a_recent_healthy_route() {
     assert!(!b.early_route(addr, 14));
     b.result(addr, Role::Live, Some(&wire::Timeout), Duration::ZERO);
     assert!(!b.early_route(addr, 13));
+}
+#[test]
+fn idle_proof_failure_suppresses_only_speculation_on_that_peer() {
+    let mut b = Book::default();
+    let seeds = ["1.1.1.1:1", "8.8.8.8:1"].map(|a| a.parse().unwrap());
+    let a = seeds[0];
+    b.idle_proof_failed(a, &wire::Timeout, Duration::from_millis(750));
+    assert_eq!(b.live_route(&[a], 0, 30, None, None), None);
+    assert_eq!(b.live_timeouts, 0);
+    let after = b.quality[&a].idle_proof_after;
+    assert!(b.idle_proof_ready(seeds[1], Instant::now()));
+    assert!(!b.idle_proof_ready(a, after - Duration::from_millis(1)));
+    assert!(b.idle_proof_ready(a, after));
+    // Simulate ordinary success after the transport cooldown.
+    b.result(a, Role::Live, None, Duration::from_millis(10));
+    assert!(!b.idle_proof_ready(a, Instant::now()));
+    assert_eq!(b.live_route(&seeds, 0, 30, None, None), Some(1));
+    assert_eq!(b.live_route(&[a], 0, 30, None, None), Some(0));
+    assert_eq!(b.live_route(&seeds, 0, 30, None, Some(a)), Some(0));
 }
 #[test]
 fn warm_route_requires_a_measured_advantage_to_switch() {

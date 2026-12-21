@@ -617,13 +617,34 @@ impl ProofCache {
     pub fn paths(&mut self, session: &mut Session, parent: &RawLedgerHeader) -> Result<Paths> {
         self.resolve(parent, |ids| state_nodes(session, parent, ids))
     }
+    // A transport timeout is not a negative proof. Keep only the two prefixes
+    // reachable from this parent, never the full scratch map of peer replies.
+    fn recover_prefix(parent: &RawLedgerHeader, cache: &Nodes) -> Result<Nodes> {
+        let mut cursors = registry_keys().map(|key| StatePath::new(parent, key));
+        frontier(&mut cursors, cache)?;
+        let mut checked = Nodes::new();
+        for node in cursors.into_iter().flat_map(|c| c.path) {
+            let hash = node_hash(2, &node)?;
+            require(cache.get(&hash) == Some(&node), "state prefix mismatch")?;
+            checked.insert(hash, node);
+        }
+        Ok(checked)
+    }
     fn resolve(
         &mut self,
         parent: &RawLedgerHeader,
         fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>,
     ) -> Result<Paths> {
         let mut cache = std::mem::take(&mut self.0);
-        let [negative, amendments] = walk_nodes(parent, &mut cache, registry_keys(), fetch)?;
+        let [negative, amendments] = match walk_nodes(parent, &mut cache, registry_keys(), fetch) {
+            Ok(paths) => paths,
+            Err(e) => {
+                if e.is::<wire::Timeout>() {
+                    self.0 = Self::recover_prefix(parent, &cache)?;
+                }
+                return Err(e);
+            }
+        };
         let p = Paths(negative, amendments);
         p.compare(parent)?;
         let mut checked = Nodes::new();
@@ -852,6 +873,64 @@ fn public_ledger() {
     assert!(rows(h(), None, |_| Ok(nodes.clone())).is_err());
 }
 
+#[test]
+fn failed_idle_round_and_timed_out_probe_resume_from_checked_prefixes() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/policy.json")).unwrap();
+    let parent =
+        RawLedgerHeader::try_from(support::bytes(&fixture["parent"]["header"]).as_slice()).unwrap();
+    let proof = &fixture["parent"]["proof"];
+    let paths = ["negative", "amendments"].map(|name| {
+        proof[name]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(support::bytes)
+            .collect::<Vec<_>>()
+    });
+    let mut cache = ProofCache::default();
+    cache.seed(&parent, paths[0].last().cloned());
+    assert_eq!(cache.0.len(), 1);
+    assert!(
+        cache
+            .prepare_with(&parent, |_| Err(wire::Timeout.into()))
+            .is_err()
+    );
+    assert_eq!(cache.0.len(), 1);
+    // Keep an exact path child from a complete earlier round. An unrelated
+    // node in the scratch map must not survive the next socket timing out.
+    let mut calls = 0;
+    let err = cache
+        .resolve(&parent, |ids| {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(ids.len(), 2);
+                Ok(vec![paths[0][paths[0].len() - 2].clone(), vec![1; 45]])
+            } else {
+                Err(wire::Timeout.into())
+            }
+        })
+        .err()
+        .unwrap();
+    assert!(err.is::<wire::Timeout>());
+    assert_eq!(calls, 2);
+    assert_eq!(cache.0.len(), 2);
+    assert!(cache.cached_registry(&parent).is_err());
+    let mut resumed = 0;
+    let recovered = cache
+        .resolve(&parent, |ids| {
+            assert!(ids.iter().all(|id| id[32] != 0));
+            resumed += 1;
+            Ok(paths.iter().flatten().cloned().collect())
+        })
+        .unwrap();
+    assert_eq!(resumed, 1);
+    assert_eq!([recovered.0, recovered.1], paths);
+    // A non-transport failure still invalidates the walk.
+    cache.0.remove(&parent.state_root());
+    assert!(cache.resolve(&parent, |_| Err("bad proof".into())).is_err());
+    assert!(cache.0.is_empty());
+}
 #[test]
 fn writer_rechecks_cached_proofs_on_a_new_route() {
     let f: serde_json::Value =

@@ -92,6 +92,8 @@ The Network log counts observer dial reservations and separates observer HTTP 42
 
 At the existing parent probe gate the writer advances both Negative UNL and Amendments paths through cached nodes before requesting data. Each round sends at most two distinct missing node IDs in the same depth-zero request for the exact parent. A shared prefix costs one ID. A partial reply must supply at least the first expected hash to make progress. Both completed paths still undergo independent checks. This uses the repeated node IDs in TMGetLedger and the sender's per-ID traversal in the [pinned xrpld schema and PeerImp](#fetch-pack-references). No additional request credits or connections are granted.
 
+On a transport timeout, discard unrelated reply nodes and retain only rehashed prefixes on the two required paths. A prefix cannot establish absence. The [recovery rules](architecture.md) leave the normal vote threshold, proof comparison, registry checks, cooldowns and single sequential alternate unchanged. Invalid replies still clear the ordinary proof walk.
+
 ### Live transaction reply depth
 
 An ordinary direct successor with `deep_live=true` requests depth three from transaction root children in place of depth two. This requests only descendants already needed for the full set. Base requests, state paths, speculative requests, bootstrap, repairs and history retain their original depth. Frame, round, pacing, memory and verification limits still apply. The peer can return fewer nodes, so the reader still walks every missing branch and verifies the complete canonical commitment. `xrplite_live_tx_replies_total` counts successful live transaction replies including speculative ones.

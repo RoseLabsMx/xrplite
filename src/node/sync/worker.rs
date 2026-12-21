@@ -592,7 +592,11 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                     r.session = None;
                     collect()?
                         .peers
-                        .result(addr, Role::Early, Some(e.as_ref()), start.elapsed());
+                        .idle_proof_failed(addr, e.as_ref(), start.elapsed());
+                    r.log.event(log::Level::Debug, "Acquisition", format_args!(
+                        "Idle proof failed ({}). Pausing idle proofs on this route for 30 seconds",
+                        log::reason(e.as_ref())
+                    ));
                 }
             }
             continue;
@@ -790,6 +794,11 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                     if tuning.idle_proofs
                         && parent_cache.is_none()
                         && let Some(last) = bodies.last()
+                        && let Some(addr) = r
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.stream.get_ref().0.peer_addr().ok())
+                        && collect()?.peers.idle_proof_ready(addr, released)
                     {
                         idle = Some(IdleProof {
                             parent: xrplite::RawLedgerHeader::try_from(
