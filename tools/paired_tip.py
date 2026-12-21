@@ -23,7 +23,7 @@ COUNTERS = ("history_committed_total", "history_failed_batches_total",
             "overlay_received_bytes_total", "overlay_sent_bytes_total")
 from history_cost import COST_KEYS, breakdown
 
-EXPERIMENT_FLAGS = ("direct_wait_enabled", "deep_live_enabled", "observer_batches_enabled", "idle_proofs_enabled",
+EXPERIMENT_FLAGS = ("low_latency_enabled", "direct_wait_enabled", "deep_live_enabled", "observer_batches_enabled", "idle_proofs_enabled",
                     "early_header_enabled", "early_body_enabled", "preclose_cache_enabled")
 OPTIONAL = COST_KEYS + EXPERIMENT_FLAGS + (
             "early_header_attempts_total", "early_header_reused_total",

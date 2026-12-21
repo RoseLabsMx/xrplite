@@ -29,13 +29,7 @@ Paths must not contain parent traversal or symlink components. Keep the node, gu
 | `log` | warn | fatal, error, warn, info, debug or trace |
 | `report_seconds` | 30 | Periodic status interval, 5–3600 seconds |
 | `prometheus` | false | Enable `GET /metrics` on HTTP listeners |
-| `preclose_cache` | false | Experimental in-memory reuse of transaction bytes already received while idle. No extra requests. Restart to change. |
-| `early_body` | false | Requires `early_header=true`. Allow one early transaction tree request at most every 30 seconds. Restart to change. |
-| `observer_batches` | false | Experimentally group consecutive observer validation frames for the existing guarded journal. Restart to change. |
-| `direct_wait` | false | Request direct candidate headers by [hash and sequence](verification.md#requesting-a-selected-header-by-hash) and allow one [passive wait](m27.md#peer-announcement-timing) for a peer announcement on the first direct attempt, up to 300 ms. Restart to change. |
-| `deep_live` | false | Request one extra transaction tree level on ordinary direct successors with a base root. Restart to change. |
-| `idle_proofs` | false | Experimental parent proof preparation on the idle live route. See [bounds](architecture.md). Restart to change. |
-| `early_header` | false | Experimental single early successor header on a warm live connection. See [safeguards](m27.md). Restart to change. |
+| `low_latency` | false | Enable bounded live acquisition optimizations together. See [migration](#live-acquisition). Restart to change. |
 | `history_fetch_packs` | false | Experimental optional history on eligible warm sessions. Use only with controlled peers while sender qualification is pending. Requires a dedicated lane. |
 | `optional_history` | true | Schedule older history. Set false for live-only measurements. Required joins, repairs and both retention floors remain active. Restart to change. |
 | `account_proofs` | false | Enable verified AccountRoot requests when a peer supplies proofs |
@@ -45,6 +39,19 @@ Paths must not contain parent traversal or symlink components. Keep the node, gu
 | `retain_days` | 15 | History time floor, 1–3650 days |
 | `bootstrap_rounds` | 2 | Consecutive supported rounds for anchoring, 2–10 |
 | `quorum_floor` | 21 | Minimum eligible master votes, 21–2048. A floor above available votes prevents progress. |
+
+## Live acquisition
+
+To evaluate the low-latency settings, change the existing line under `[node]` to `low_latency=true` and restart. The switch prepares [parent proofs](architecture.md) during idle time, stages [early headers and transaction replies](m27.md#optional-candidate-preparation), requests [deeper transaction branches](verification.md#live-transaction-reply-depth) and uses [hash and sequence](verification.md#requesting-a-selected-header-by-hash) with [bounded announcement waits](m27.md#peer-announcement-timing). Quorum, verification, freshness and durable publication checks stay in force. History and account proofs are independent. The switch is off by default pending sustained qualification.
+
+For an existing config, replace the seven legacy lines with one `low_latency` line. When the switch is omitted, each old flag still works independently, defaulting to false. With the switch present, any explicit old values must agree with it. Configuration validation rejects conflicts.
+
+| Legacy settings | `low_latency=true` | `low_latency=false` |
+|---|---|---|
+| `idle_proofs`, `early_header`, `early_body`, `deep_live`, `direct_wait` | true | false |
+| `observer_batches`, `preclose_cache` | false | false |
+
+The standalone `early_body` option requires `early_header`. Observer batching and the passive cache remain available for compatibility and developer comparisons. With metrics enabled, `xrplite_low_latency_enabled` is 1 when the effective options exactly match the enabled profile, including legacy equivalents. Individual gauges and counters remain available. To revert, remove any legacy overrides and set `low_latency=false`.
 
 ## Publishers
 

@@ -216,7 +216,7 @@ Use the M27 environment and an authorized independent reference. Build the relea
 | `proofs-body` | `proofs-header` plus early transaction replies |
 | `votes` | `proofs-body` plus observer batching |
 | `depth` | `proofs-body` plus deeper direct transaction replies |
-| `wait` | `depth` plus a passive wait before unstaged direct headers and [hash selection](verification.md#requesting-a-selected-header-by-hash) from `72441a8` |
+| `wait` | `low_latency=true`, equivalent to `depth` plus a passive wait before unstaged direct headers and [hash selection](verification.md#requesting-a-selected-header-by-hash) |
 
 Proof batching and route scoring depend on the revision. Short runs always fail the sustained qualification gate.
 

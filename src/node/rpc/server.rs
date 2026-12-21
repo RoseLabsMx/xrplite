@@ -76,19 +76,28 @@ fn metrics(state: &Shared) -> Result<String> {
         traffic = Some(c.traffic.clone());
         writeln!(
             out,
-            "xrplite_direct_wait_enabled {}",
-            u8::from(c.direct_wait)
+            "xrplite_low_latency_enabled {}",
+            u8::from(c.tuning == live::Tuning::LOW_LATENCY)
         )?;
-        writeln!(out, "xrplite_deep_live_enabled {}", u8::from(c.deep_live))?;
+        writeln!(
+            out,
+            "xrplite_direct_wait_enabled {}",
+            u8::from(c.tuning.direct_wait)
+        )?;
+        writeln!(
+            out,
+            "xrplite_deep_live_enabled {}",
+            u8::from(c.tuning.deep_live)
+        )?;
         writeln!(
             out,
             "xrplite_observer_batches_enabled {}",
-            u8::from(c.observer_batches)
+            u8::from(c.tuning.observer_batches)
         )?;
         writeln!(
             out,
             "xrplite_idle_proofs_enabled {}",
-            u8::from(c.idle_proofs)
+            u8::from(c.tuning.idle_proofs)
         )?;
         writeln!(out, "xrplite_live_switch_total {}", c.peers.live_switches)?;
         if let Some(h) = c.hints.latest(Instant::now()) {
@@ -107,7 +116,7 @@ fn metrics(state: &Shared) -> Result<String> {
         writeln!(
             out,
             "xrplite_early_header_enabled {}",
-            u8::from(c.early_header)
+            u8::from(c.tuning.early_header)
         )?;
         writeln!(
             out,
@@ -123,7 +132,7 @@ fn metrics(state: &Shared) -> Result<String> {
         writeln!(
             out,
             "xrplite_preclose_cache_enabled {}",
-            u8::from(c.preclose_cache)
+            u8::from(c.tuning.preclose_cache)
         )?;
         for (name, counter) in [
             ("seen", &c.traffic.preclose_seen),
@@ -136,7 +145,11 @@ fn metrics(state: &Shared) -> Result<String> {
                 counter.load(Relaxed)
             )?;
         }
-        writeln!(out, "xrplite_early_body_enabled {}", u8::from(c.early_body))?;
+        writeln!(
+            out,
+            "xrplite_early_body_enabled {}",
+            u8::from(c.tuning.early_body)
+        )?;
         writeln!(
             out,
             "xrplite_early_body_attempts_total {}",
@@ -849,6 +862,7 @@ fn bounded_acquisition_scrape() {
     assert!(scrape.contains("xrplite_live_attempts_total 0\n"));
     assert!(scrape.contains("xrplite_first_retained "));
     assert!(scrape.contains("xrplite_list_refresh_age_seconds "));
+    assert!(scrape.contains("xrplite_low_latency_enabled 0\n"));
     assert!(scrape.contains("xrplite_direct_wait_enabled 0\n"));
     assert!(scrape.contains("xrplite_direct_waits_total 0\n"));
     assert!(scrape.contains("xrplite_direct_announcements_total 0\n"));

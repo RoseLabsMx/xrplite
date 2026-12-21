@@ -211,7 +211,11 @@ fn diagnostic(
 ) -> Result<()> {
     let live = r.live.clone();
     let log = r.log;
-    let batches = live.lock().map_err(|_| "collector")?.observer_batches;
+    let batches = live
+        .lock()
+        .map_err(|_| "collector")?
+        .tuning
+        .observer_batches;
     r.attempt(None, Role::Observer, &mut None, |session| {
         while !stop.load(Ordering::Relaxed)
             && session.deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(3)
@@ -401,10 +405,8 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
     let collect = || live.lock().map_err(|_| "collector");
     let traffic = collect()?.traffic.clone();
     let wake = collect()?.subscribe_writer();
-    let preclose = collect()?.preclose_cache;
-    let idle_proofs = collect()?.idle_proofs;
-    let deep_live = collect()?.deep_live;
-    let mut direct_wait = collect()?.direct_wait.then(DirectWait::default);
+    let tuning = collect()?.tuning;
+    let mut direct_wait = tuning.direct_wait.then(DirectWait::default);
     let mut idle: Option<IdleProof> = None;
     let mut listened = None;
     let mut staging = acquire::Staging::default();
@@ -479,11 +481,13 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                             && c.peers.early_route(addr, n)
                         {
                             let body = staging.attempted == Some(n);
-                            let ready = !idle_proofs
+                            let ready = !tuning.idle_proofs
                                 || listened != Some(n)
                                 || session.stats.announced(n, hash.as_bytes());
                             if (!body && ready)
-                                || (body && c.early_body && staging.can_prepare(Instant::now()))
+                                || (body
+                                    && tuning.early_body
+                                    && staging.can_prepare(Instant::now()))
                             {
                                 early = Some((n, hash, addr, parent.hash(), body));
                             }
@@ -657,7 +661,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 }
                 continue;
             }
-            if idle_proofs && !session.stats.announced(n, hash.as_bytes()) {
+            if tuning.idle_proofs && !session.stats.announced(n, hash.as_bytes()) {
                 listened = Some(n);
                 traffic
                     .acquisition
@@ -725,7 +729,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             if let Some(batch) = batch {
                 let bodies = r.attempt(Some(timing.seq), Role::Live, &mut used, |session| {
                     session.begin_live();
-                    session.deep_live = deep_live && !first;
+                    session.deep_live = tuning.deep_live && !first;
                     batch
                         .into_iter()
                         .enumerate()
@@ -783,7 +787,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                             .ok()
                             .map(|registry| (h.hash(), registry))
                     });
-                    if idle_proofs
+                    if tuning.idle_proofs
                         && parent_cache.is_none()
                         && let Some(last) = bodies.last()
                     {
@@ -971,7 +975,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
         } else {
             let start = Instant::now();
             if let Some(session) = r.session.as_mut()
-                && let Err(e) = session.idle(preclose)
+                && let Err(e) = session.idle(tuning.preclose_cache)
             {
                 if let Ok(addr) = session.stream.get_ref().0.peer_addr() {
                     collect()?

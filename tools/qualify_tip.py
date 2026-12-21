@@ -96,6 +96,14 @@ def experimental_config(text, experiment, seconds, history):
         return text
     if seconds != 180 or history:
         raise ValueError("experiments require a 180-second live-only window")
+    if "low_latency=" in text:
+        if text.splitlines().count("low_latency=false") != 1 or text.count("low_latency=") != 1:
+            raise ValueError("missing or ambiguous low_latency setting")
+        # The full experiment exercises the public switch. Generate individual
+        # settings only for developer comparisons with earlier experiments.
+        settings = "low_latency=true" if experiment == "wait" else "\n".join(
+            key + "=true" for key in EXPERIMENTS[experiment])
+        return text.replace("low_latency=false", settings)
     for key in EXPERIMENTS[experiment]:
         if text.count(key + "=false") != 1:
             raise ValueError("missing or ambiguous experiment setting")
@@ -114,7 +122,7 @@ def trial(reference, ws, seconds, history=False, relative_timings=False, experim
             text = text.replace("port=5005", f"port={lite[1]}").replace("port=6006", f"port={stream[1]}")
         if not history:
             text = text.replace("optional_history=true", "optional_history=false")
-        if text.count("ip=" + LOCAL) != 2 or "early_header=false" not in text:
+        if text.count("ip=" + LOCAL) != 2 or text.splitlines().count("low_latency=false") != 1:
             raise ValueError("unexpected sample configuration")
         config.write_text(experimental_config(text, experiment, seconds, history))
         trace = relative_timings and seconds == 180

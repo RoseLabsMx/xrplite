@@ -13,13 +13,7 @@ use worker::{Routes, State};
 struct Settings {
     xrpla: Option<network::xrpla::Config>,
     metrics: bool,
-    observer_batches: bool,
-    direct_wait: bool,
-    deep_live: bool,
-    idle_proofs: bool,
-    early_header: bool,
-    early_body: bool,
-    preclose_cache: bool,
+    tuning: live::Tuning,
     history_fetch_packs: bool,
     optional_history: bool,
     report_seconds: u64,
@@ -34,6 +28,44 @@ struct Settings {
     log: Log,
 }
 type Options = BTreeMap<String, String>;
+// Read older configurations without letting conflicting flags silently
+// change the profile. The precedence must not depend on file order.
+fn live_tuning(node: &mut Options) -> Result<live::Tuning> {
+    let profile = node
+        .remove("low_latency")
+        .map(|v| v.parse::<bool>())
+        .transpose()?;
+    let defaults = if profile == Some(true) {
+        live::Tuning::LOW_LATENCY
+    } else {
+        live::Tuning::default()
+    };
+    let mut read = |key: &str, expected: bool| -> Result<bool> {
+        let Some(raw) = node.remove(key) else {
+            return Ok(expected);
+        };
+        let value = raw.parse::<bool>()?;
+        require(
+            profile.is_none() || value == expected,
+            "conflicting low_latency options",
+        )?;
+        Ok(value)
+    };
+    let tuning = live::Tuning {
+        observer_batches: read("observer_batches", defaults.observer_batches)?,
+        direct_wait: read("direct_wait", defaults.direct_wait)?,
+        deep_live: read("deep_live", defaults.deep_live)?,
+        idle_proofs: read("idle_proofs", defaults.idle_proofs)?,
+        early_header: read("early_header", defaults.early_header)?,
+        early_body: read("early_body", defaults.early_body)?,
+        preclose_cache: read("preclose_cache", defaults.preclose_cache)?,
+    };
+    require(
+        !tuning.early_body || tuning.early_header,
+        "early_body requires early_header",
+    )?;
+    Ok(tuning)
+}
 fn options(lines: Vec<String>) -> Result<Options> {
     let mut map = Options::new();
     for line in lines {
@@ -182,31 +214,7 @@ fn parse(
         .remove("prometheus")
         .unwrap_or_else(|| "false".into())
         .parse::<bool>()?;
-    let observer_batches = node
-        .remove("observer_batches")
-        .map_or(Ok(false), |v| v.parse::<bool>())?;
-    let direct_wait = node
-        .remove("direct_wait")
-        .map_or(Ok(false), |v| v.parse::<bool>())?;
-    let deep_live = node
-        .remove("deep_live")
-        .map_or(Ok(false), |v| v.parse::<bool>())?;
-    let idle_proofs = node
-        .remove("idle_proofs")
-        .map_or(Ok(false), |v| v.parse::<bool>())?;
-    let early_header = node
-        .remove("early_header")
-        .map_or(Ok(false), |v| v.parse::<bool>())?;
-    let preclose_cache = node
-        .remove("preclose_cache")
-        .map_or(Ok(false), |v| v.parse::<bool>())?;
-    let early_body = node
-        .remove("early_body")
-        .map_or(Ok(false), |v| v.parse::<bool>())?;
-    require(
-        !early_body || early_header,
-        "early_body requires early_header",
-    )?;
+    let tuning = live_tuning(&mut node)?;
     let history_fetch_packs = node
         .remove("history_fetch_packs")
         .map_or(Ok(false), |v| v.parse::<bool>())?;
@@ -273,13 +281,7 @@ fn parse(
         xrpla,
         report_seconds,
         metrics,
-        observer_batches,
-        direct_wait,
-        deep_live,
-        idle_proofs,
-        early_header,
-        early_body,
-        preclose_cache,
+        tuning,
         history_fetch_packs,
         optional_history,
         account_proofs,
@@ -432,12 +434,7 @@ fn default_rpc_listeners() {
         std::fs::write(&file, config).unwrap();
         let (cfg, _) = load(&file).unwrap();
         assert!(cfg.optional_history);
-        assert!(!cfg.observer_batches);
-        assert!(!cfg.direct_wait);
-        assert!(!cfg.deep_live);
-        assert!(!cfg.idle_proofs);
-        assert!(!cfg.early_header);
-        assert!(!cfg.preclose_cache);
+        assert_eq!(cfg.tuning, live::Tuning::default());
         assert_eq!(
             cfg.listeners,
             [
@@ -448,29 +445,42 @@ fn default_rpc_listeners() {
     }
 }
 #[test]
-fn early_header_switch() {
+fn low_latency_and_legacy_configs() {
     let dir = crate::support::Paths::new();
     let file = dir.0.with_file_name("node.cfg");
     let sample = include_str!("../../deploy/local.cfg");
-    let body = sample.replace("early_body=false", "early_body=true");
-    std::fs::write(&file, &body).unwrap();
-    assert!(load(&file).is_err());
-    std::fs::write(
-        &file,
-        body.replace("early_header=false", "early_header=true"),
-    )
-    .unwrap();
-    assert!(load(&file).unwrap().0.early_body);
-    for value in ["true", "false", "bad"] {
-        std::fs::write(
-            &file,
-            sample.replace("early_header=false", &format!("early_header={value}")),
-        )
-        .unwrap();
-        assert_eq!(
-            load(&file).ok().map(|(s, _)| s.early_header),
-            value.parse().ok()
-        );
+    let read = |settings: &str| {
+        std::fs::write(&file, sample.replace("low_latency=false", settings)).unwrap();
+        load(&file).map(|(cfg, _)| cfg.tuning)
+    };
+    assert_eq!(read("").unwrap(), live::Tuning::default());
+    let fast = read("low_latency=true").unwrap();
+    assert!(
+        fast.idle_proofs
+            && fast.direct_wait
+            && fast.deep_live
+            && fast.early_header
+            && fast.early_body
+    );
+    assert!(!fast.observer_batches && !fast.preclose_cache);
+    let legacy = "idle_proofs=true\ndirect_wait=true\ndeep_live=true\nearly_header=true\nearly_body=true\nobserver_batches=false\npreclose_cache=false";
+    assert_eq!(read(legacy).unwrap(), fast);
+    assert_eq!(read(&format!("{legacy}\nlow_latency=true")).unwrap(), fast);
+    assert!(read("early_header=true").unwrap().early_header);
+    assert!(read("observer_batches=true").unwrap().observer_batches);
+    assert!(read("preclose_cache=true").unwrap().preclose_cache);
+    for bad in [
+        "early_body=true",
+        "early_header=bad",
+        "low_latency=bad",
+        "low_latency=true\nlow_latency=true",
+        "low_latency=true\nearly_header=false",
+        "early_body=false\nlow_latency=true",
+        "low_latency=false\ndeep_live=true",
+        "low_latency=true\nobserver_batches=true",
+        "preclose_cache=true\nlow_latency=true",
+    ] {
+        assert!(read(bad).is_err(), "{bad}");
     }
 }
 #[test]
@@ -513,13 +523,7 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
         return Ok(());
     }
     let (chain, mut c) = chain::Chain::open(p.clone(), log)?;
-    c.observer_batches = cfg.observer_batches;
-    c.direct_wait = cfg.direct_wait;
-    c.deep_live = cfg.deep_live;
-    c.idle_proofs = cfg.idle_proofs;
-    c.early_header = cfg.early_header;
-    c.early_body = cfg.early_body;
-    c.preclose_cache = cfg.preclose_cache;
+    c.tuning = cfg.tuning;
     let live = Arc::new(Mutex::new(c));
     let key = peer::identity(Some(&p.root.join("identity")))?;
     let sites = cfg.publishers;

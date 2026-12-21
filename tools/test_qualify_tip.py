@@ -28,6 +28,26 @@ class Qualification(unittest.TestCase):
         read_timeouts(BytesIO(data), events)
         self.assertEqual([phase for _, phase in events], ["fetching headers", "fetching transactions"])
 
+    def test_low_latency_samples(self):
+        from pathlib import Path
+        from qualify_tip import EXPERIMENTS, experimental_config
+        for file in ("local.cfg", "xrplite.cfg"):
+            text = (Path(__file__).resolve().parents[1] / "deploy" / file).read_text()
+            self.assertIn("low_latency=false", text.splitlines())
+            for mode, flags in EXPERIMENTS.items():
+                result = experimental_config(text, mode, 180, False)
+                if mode == "wait":
+                    self.assertEqual(result, text.replace("low_latency=false", "low_latency=true"))
+                else:
+                    self.assertNotIn("low_latency=", result)
+                    for flag in flags:
+                        self.assertIn(flag + "=true", result.splitlines())
+            with self.assertRaises(ValueError):
+                experimental_config(text + "\nlow_latency=true", "wait", 180, False)
+        result = sample()
+        result["history"]["low_latency_enabled"] = 1
+        self.assertIn("experimental_mode", assessment(result)["issues"])
+
     def test_experimental_config(self):
         from qualify_tip import experimental_config
         from paired_tip import history, COUNTERS

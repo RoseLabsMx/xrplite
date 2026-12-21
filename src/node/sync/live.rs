@@ -14,7 +14,8 @@ struct Round {
     by_master: BTreeMap<PublicKey, (Validation, u32)>,
     announced: Option<(LedgerHash, Instant)>,
 }
-pub struct Collector {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Tuning {
     pub observer_batches: bool,
     pub direct_wait: bool,
     pub deep_live: bool,
@@ -22,6 +23,20 @@ pub struct Collector {
     pub early_header: bool,
     pub early_body: bool,
     pub preclose_cache: bool,
+}
+impl Tuning {
+    pub const LOW_LATENCY: Self = Self {
+        direct_wait: true,
+        deep_live: true,
+        idle_proofs: true,
+        early_header: true,
+        early_body: true,
+        observer_batches: false,
+        preclose_cache: false,
+    };
+}
+pub struct Collector {
+    pub tuning: Tuning,
     pub history: History,
     rounds: BTreeMap<u32, Round>,
     writer: Option<std::sync::mpsc::SyncSender<()>>,
@@ -50,13 +65,7 @@ impl Collector {
         Self {
             history,
             rounds: BTreeMap::new(),
-            observer_batches: false,
-            direct_wait: false,
-            deep_live: false,
-            idle_proofs: false,
-            early_header: false,
-            early_body: false,
-            preclose_cache: false,
+            tuning: Tuning::default(),
             writer: None,
             peers: Default::default(),
             hints: Default::default(),
@@ -435,7 +444,7 @@ impl Collector {
     // Scheduling only. Final selection always goes through successor().
     pub fn early_target(&self, after: u32, at: u32) -> Option<(u32, LedgerHash)> {
         let n = after.checked_add(1)?;
-        if !self.early_header || self.conflicts.contains_key(&n) {
+        if !self.tuning.early_header || self.conflicts.contains_key(&n) {
             return None;
         }
         self.successor(after, at, None)?.pop()
@@ -631,7 +640,7 @@ fn live_support_expires_and_deduplicates() {
     c.refreshed = true;
     assert!(c.successor(41, 993, None).is_some());
     assert!(c.early_target(41, 993).is_none());
-    c.early_header = true;
+    c.tuning.early_header = true;
     assert_eq!(c.early_target(41, 993), Some((42, hash)));
     assert!(c.early_target(41, 1200).is_none());
     c.conflicts.insert(42, Default::default());

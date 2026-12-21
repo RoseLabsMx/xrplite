@@ -254,6 +254,10 @@ pub fn reason(e: &(dyn std::error::Error + 'static)) -> &'static str {
             "system clock disagrees with stored observation times"
         }
         "unexpected arguments" => "expected one configuration file",
+        "conflicting low_latency options" => {
+            "remove conflicting legacy latency options from [node]"
+        }
+        "early_body requires early_header" => "early_body requires early_header",
         "invalid node settings" => "check [node] options and limits in the configuration",
         "invalid location" | "truncated segment" => "ledger segment is incomplete or damaged",
         "history budget" => "history fetch budget exhausted",
