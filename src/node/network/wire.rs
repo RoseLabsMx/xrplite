@@ -484,6 +484,13 @@ impl ResponseWindow {
         self.ms[self.next] = elapsed.as_millis().clamp(1, 5000) as u64;
         self.next = (self.next + 1) % self.ms.len();
     }
+    fn median_ms(&self) -> Option<u64> {
+        let mut values = self.ms;
+        values.sort_unstable();
+        let start = values.partition_point(|&v| v == 0);
+        let count = values.len() - start;
+        (count >= 3).then(|| values[start + count / 2])
+    }
     fn budget(&self, body: bool) -> Duration {
         if self.ms[7] == 0 {
             return Duration::from_secs(5);
@@ -491,6 +498,16 @@ impl ResponseWindow {
         let peak = self.ms.iter().copied().max().unwrap_or(5000);
         Duration::from_millis((peak * 4 + 250).clamp(if body { 3000 } else { 1500 }, 5000))
     }
+}
+#[test]
+fn route_median_needs_multiple_replies() {
+    let mut window = ResponseWindow::default();
+    for ms in [200, 5000] {
+        window.observe(Duration::from_millis(ms));
+        assert_eq!(window.median_ms(), None);
+    }
+    window.observe(Duration::from_millis(100));
+    assert_eq!(window.median_ms(), Some(200));
 }
 #[test]
 fn conservative_deadlines() {
@@ -552,6 +569,11 @@ impl Session {
         {
             window.observe(elapsed)
         }
+    }
+    // Estimate one base, transaction and state round on the same TLS
+    // session. Connection, idle, pacing and commit time do not enter it.
+    pub fn live_cost_ms(&self) -> Option<u64> {
+        self.responses.iter().map(ResponseWindow::median_ms).sum()
     }
     pub fn request_result(&self, ok: bool) {
         if let (Some(work), Some(conn)) = (self.work, &self.connection) {

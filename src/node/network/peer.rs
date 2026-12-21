@@ -360,6 +360,7 @@ pub enum Role {
 }
 
 struct Quality {
+    live_cost: Option<(Instant, u64)>,
     live_timeout_until: Option<Instant>,
     busy_until: Instant,
     observer_busy: u8,
@@ -373,6 +374,7 @@ pub struct Book {
     ranges: BTreeMap<SocketAddr, (u32, u32, Instant)>,
     quality: BTreeMap<SocketAddr, Quality>,
     pub failures: u64,
+    pub live_switches: u64,
     by_role: [u64; 6],
     live_timeouts: u64,
     busy_responses: u64,
@@ -462,8 +464,13 @@ impl Book {
                 )
             })
     }
+    pub fn live_sample(&mut self, addr: SocketAddr, cost: Option<u64>) {
+        if let Some(q) = self.quality.get_mut(&addr) {
+            q.live_cost = cost.map(|ms| (Instant::now(), ms));
+        }
+    }
     pub fn live_route(
-        &self,
+        &mut self,
         seeds: &[SocketAddr],
         cursor: usize,
         seq: u32,
@@ -471,11 +478,18 @@ impl Book {
         warm: Option<SocketAddr>,
     ) -> Option<usize> {
         let at = Instant::now();
-        (0..seeds.len())
+        let measured = |a| {
+            let q = self.quality.get(&a)?;
+            let (when, cost) = q.live_cost?;
+            (q.failures == 0 && at.saturating_duration_since(when) < Duration::from_secs(120))
+                .then_some(cost)
+        };
+        let current = warm.and_then(measured);
+        let (preferred, faster, _) = (0..seeds.len())
             .map(|i| (i + cursor) % seeds.len())
             .filter(|&i| excluded.is_none_or(|a| a.ip() != seeds[i].ip()))
             .filter(|&i| self.quality.get(&seeds[i]).is_none_or(|q| q.retry <= at))
-            .min_by_key(|&i| {
+            .map(|i| {
                 let a = seeds[i];
                 // Range advertisements often trail the newest close. Do not
                 // churn a healthy session on the basis of small differences.
@@ -500,8 +514,29 @@ impl Book {
                     .get(&a)
                     .and_then(|q| q.live_timeout_until)
                     .is_some_and(|until| until > at);
-                (rank == 2, Some(a) != warm, recent_timeout, rank, cost)
+                let sample = measured(a);
+                // Require a fresh, near-tip advertisement and enough estimated
+                // savings to pay for reconnecting. Never probe an unknown peer.
+                let faster = rank == 0
+                    && !recent_timeout
+                    && sample
+                        .zip(current)
+                        .is_some_and(|(ms, old)| ms.saturating_add(300) < old);
+                let score = (
+                    rank == 2,
+                    !faster,
+                    Some(a) != warm,
+                    recent_timeout,
+                    rank,
+                    sample.unwrap_or(cost),
+                );
+                (i, faster, score)
             })
+            .min_by_key(|&(_, _, score)| score)?;
+        if faster {
+            self.live_switches = self.live_switches.saturating_add(1);
+        }
+        Some(preferred)
     }
     pub fn failure_summary(&self) -> String {
         let [live, observer, body, early, idle, other] = self.by_role;
@@ -546,6 +581,7 @@ impl Book {
         use telemetry::acquisition::Failure;
         let now = Instant::now();
         let q = self.quality.entry(a).or_insert(Quality {
+            live_cost: None,
             live_timeout_until: None,
             busy_until: now,
             observer_busy: 0,
@@ -674,6 +710,27 @@ fn early_header_requires_a_recent_healthy_route() {
     assert!(!b.early_route(addr, 14));
     b.result(addr, Role::Live, Some(&wire::Timeout), Duration::ZERO);
     assert!(!b.early_route(addr, 13));
+}
+#[test]
+fn warm_route_requires_a_measured_advantage_to_switch() {
+    let mut b = Book::default();
+    let seeds = ["1.1.1.1:1", "8.8.8.8:1"].map(|a| a.parse().unwrap());
+    for a in seeds {
+        b.result(a, Role::Live, None, Duration::from_millis(10));
+        b.range(a, 1, 30);
+    }
+    let warm = Some(seeds[0]);
+    b.live_sample(seeds[0], Some(900));
+    assert_eq!(b.live_route(&seeds, 0, 30, None, warm), Some(0));
+    b.live_sample(seeds[1], Some(600));
+    assert_eq!(b.live_route(&seeds, 0, 30, None, warm), Some(0));
+    b.live_sample(seeds[1], Some(400));
+    assert_eq!(b.live_route(&seeds, 0, 30, None, warm), Some(1));
+    assert_eq!(b.live_switches, 1);
+    assert_eq!(b.live_route(&seeds, 0, 30, Some(seeds[1]), warm), Some(0));
+    b.quality.get_mut(&seeds[1]).unwrap().live_cost =
+        Some((Instant::now() - Duration::from_secs(121), 400));
+    assert_eq!(b.live_route(&seeds, 0, 30, None, warm), Some(0));
 }
 #[test]
 fn scoring_and_recovery() {

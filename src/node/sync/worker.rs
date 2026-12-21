@@ -65,9 +65,12 @@ impl Routes {
         // elapsed while we were waiting for votes or for the scheduler.
         let excluded = used.take();
         let started = Instant::now();
-        let outcome = |addr, error: Option<&(dyn std::error::Error + 'static)>| {
+        let outcome = |addr, error: Option<&(dyn std::error::Error + 'static)>, cost| {
             if let Ok(mut c) = self.live.lock() {
                 c.peers.result(addr, role, error, started.elapsed());
+                if role == Role::Live {
+                    c.peers.live_sample(addr, cost);
+                }
             }
         };
         let preferred = if role == Role::Live {
@@ -122,7 +125,7 @@ impl Routes {
                 *used = Some(addr);
                 let stream = wire::transport(peer::connect(addr, self.network, &self.key))
                     .inspect_err(|e| {
-                        outcome(addr, Some(e.as_ref()));
+                        outcome(addr, Some(e.as_ref()), None);
                     })?;
                 let mut session = wire::Session::new(stream, 60);
                 let session_slot = {
@@ -143,7 +146,10 @@ impl Routes {
         let addr = session.stream.get_ref().0.peer_addr()?;
         *used = Some(addr);
         let result = op(&mut session);
-        outcome(addr, result.as_ref().err().map(|e| e.as_ref() as _));
+        let cost = (role == Role::Live && result.is_ok())
+            .then(|| session.live_cost_ms())
+            .flatten();
+        outcome(addr, result.as_ref().err().map(|e| e.as_ref() as _), cost);
         if result.is_ok() {
             self.session = Some(session);
         }
