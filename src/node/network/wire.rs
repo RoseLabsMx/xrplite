@@ -193,7 +193,7 @@ pub struct Stats {
     rejected_manifests: u32,
     list_blobs: u32,
     pub slot: u64,
-    status_seq: Option<u32>,
+    status_seq: Option<(u32, Instant)>,
     accepted: Option<(u32, [u8; 32], Instant)>,
     validation_seq: Option<u32>,
 }
@@ -211,7 +211,7 @@ impl std::fmt::Display for Stats {
             self.rejected_validations,
             self.rejected_manifests
         )?;
-        if let Some(n) = self.status_seq {
+        if let Some((n, _)) = self.status_seq {
             write!(f, ". Last peer status ledger {n}")?;
         }
         if let Some(n) = self.validation_seq {
@@ -221,6 +221,20 @@ impl std::fmt::Display for Stats {
     }
 }
 impl Stats {
+    // Only the initial direct request may wait longer for a peer still
+    // reporting the parent. Freeze the deadline before reading any frames.
+    fn announcement_budget(&self, n: u32, direct: bool, now: Instant) -> Duration {
+        if direct
+            && self.status_seq.is_some_and(|(seq, at)| {
+                seq.checked_add(1) == Some(n)
+                    && now.saturating_duration_since(at) < Duration::from_secs(5)
+            })
+        {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_millis(90)
+        }
+    }
     pub fn announced(&self, n: u32, hash: &[u8; 32]) -> bool {
         self.accepted.is_some_and(|(seq, h, t)| {
             n == seq && hash == &h && t.elapsed() < Duration::from_secs(5)
@@ -241,7 +255,7 @@ impl Stats {
             _ => None,
         };
         if let Some(n) = seq {
-            self.status_seq = Some(n);
+            self.status_seq = Some((n, Instant::now()));
         }
         if let Some(live) = &self.live {
             let mut c = live.lock().map_err(|_| "peer book")?;
@@ -659,8 +673,9 @@ impl Session {
     }
     // Drain the same live socket once before a scheduling decision. Never send
     // another request or let unrelated frames renew this deadline.
-    pub fn await_announcement(&mut self, n: u32, hash: &[u8; 32]) -> Result<()> {
-        let until = Instant::now() + Duration::from_millis(90);
+    pub fn await_announcement(&mut self, n: u32, hash: &[u8; 32], direct: bool) -> Result<()> {
+        let now = Instant::now();
+        let until = now + self.stats.announcement_budget(n, direct, now);
         for _ in 0..128 {
             if self.stats.announced(n, hash) || Instant::now() >= until {
                 break;
@@ -866,6 +881,28 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_recent_parent_status_extends_the_first_direct_wait() {
+        let mut stats = Stats::default();
+        let at = Instant::now();
+        let short = Duration::from_millis(90);
+        assert_eq!(stats.announcement_budget(42, true, at), short);
+        stats.status_seq = Some((41, at));
+        assert_eq!(
+            stats.announcement_budget(42, true, at),
+            Duration::from_millis(300)
+        );
+        assert_eq!(stats.announcement_budget(42, false, at), short);
+        for n in [41, 43] {
+            assert_eq!(stats.announcement_budget(n, true, at), short);
+        }
+        assert_eq!(
+            stats.announcement_budget(42, true, at + Duration::from_secs(5)),
+            short
+        );
+        stats.status_seq = Some((u32::MAX, at));
+        assert_eq!(stats.announcement_budget(0, true, at), short);
+    }
     #[test]
     fn only_matching_accepted_status_signals_readiness() {
         let mut stats = Stats::default();

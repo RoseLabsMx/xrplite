@@ -609,7 +609,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             let start = Instant::now();
             let metrics = &traffic.acquisition;
             metrics.direct_waits.fetch_add(1, Ordering::Relaxed);
-            if let Err(e) = session.await_announcement(n, hash.as_bytes()) {
+            if let Err(e) = session.await_announcement(n, hash.as_bytes(), true) {
                 r.session = None;
                 collect()?
                     .peers
@@ -663,7 +663,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                     .acquisition
                     .announcement_waits
                     .fetch_add(1, Ordering::Relaxed);
-                if let Err(e) = session.await_announcement(n, hash.as_bytes()) {
+                if let Err(e) = session.await_announcement(n, hash.as_bytes(), false) {
                     r.session = None;
                     collect()?
                         .peers
