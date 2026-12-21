@@ -675,7 +675,8 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             staging.attempted = Some(n);
             traffic.early_attempts.fetch_add(1, Ordering::Relaxed);
             session.begin_early();
-            match acquire::base(session, n).and_then(|b| {
+            let expected = direct_wait.as_ref().map(|_| hash);
+            match acquire::candidate_base(session, n, expected).and_then(|b| {
                 require(
                     b.header.hash() == hash && b.header.parent_hash() == parent,
                     "unexpected ledger reply",
@@ -736,10 +737,14 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                             if prepared.is_some() {
                                 traffic.early_reused.fetch_add(1, Ordering::Relaxed);
                             }
+                            let expected = (!first && direct_wait.is_some()).then_some(h);
                             anchor::fetch(
                                 session,
                                 (n, h),
-                                prepared,
+                                |s| match prepared {
+                                    Some(data) => Ok(data),
+                                    None => acquire::candidate_base(s, n, expected),
+                                },
                                 first && i == 0,
                                 parent.as_ref(),
                                 &mut timing,

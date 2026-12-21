@@ -71,13 +71,13 @@ fn extra_level_only_changes_immediate_transaction_children() {
         );
     }
 }
-fn request(
-    session: &mut Session,
+fn ledger_query(
     kind: u32,
     seq: u32,
     hash: Option<Hash>,
     ids: &[Id],
-) -> Result<(Hash, Vec<Vec<u8>>)> {
+    deep: bool,
+) -> Result<Vec<u8>> {
     require(seq > 0, "invalid sequence")?;
     let mut query = Vec::new();
     number(&mut query, 1, kind);
@@ -88,13 +88,20 @@ fn request(
     for id in ids {
         bytes(&mut query, 5, id)
     }
-    if let Some(depth) = request_depth(
-        kind,
-        ids,
-        session.deep_live && session.work == Some(telemetry::acquisition::Work::Live),
-    ) {
+    if let Some(depth) = request_depth(kind, ids, deep) {
         number(&mut query, 8, depth);
     }
+    Ok(query)
+}
+fn request(
+    session: &mut Session,
+    kind: u32,
+    seq: u32,
+    hash: Option<Hash>,
+    ids: &[Id],
+) -> Result<(Hash, Vec<Vec<u8>>)> {
+    let deep = session.deep_live && session.work == Some(telemetry::acquisition::Work::Live);
+    let query = ledger_query(kind, seq, hash, ids, deep)?;
     let result = session.send(31, &query).and_then(|_| {
         let started = Instant::now();
         let response = reply(seq, kind, hash, session.reply_budget(kind), |until| {
@@ -215,7 +222,14 @@ fn checked(node: Option<&Vec<u8>>, kind: u32, root: Hash) -> Option<Vec<u8>> {
     Some(node.clone())
 }
 pub fn base(session: &mut Session, seq: u32) -> Result<Base> {
-    let (got, nodes) = request(session, 0, seq, None, &[])?;
+    candidate_base(session, seq, None)
+}
+pub fn candidate_base(
+    session: &mut Session,
+    seq: u32,
+    expected: Option<xrplite::LedgerHash>,
+) -> Result<Base> {
+    let (got, nodes) = request(session, 0, seq, expected.map(|h| *h.as_bytes()), &[])?;
     let h = RawLedgerHeader::try_from(nodes.first().ok_or("missing header")?.as_slice())?;
     require(
         h.sequence() == seq && h.hash().as_bytes() == &got,
@@ -623,6 +637,36 @@ impl ProofCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn named_base_matches_protoc_and_rejects_wrong_identity() {
+        let header = include_bytes!("../../../tests/fixtures/109037289.bin");
+        let h = RawLedgerHeader::try_from(&header[..]).unwrap();
+        let hash = *h.hash().as_bytes();
+        let n = h.sequence();
+        assert_eq!(
+            hex(&ledger_query(0, n, None, &[], false).unwrap()),
+            "080020E98DFF33"
+        );
+        assert_eq!(
+            hex(&ledger_query(0, n, Some(hash), &[], true).unwrap()),
+            "08001A204696C29D97A415468856197E4CFB3FF5B5CD8BBEB1C51F4D7BCD4C9906B87FD920E98DFF33"
+        );
+        let mut data = vec![];
+        bytes(&mut data, 1, &hash);
+        number(&mut data, 2, n);
+        number(&mut data, 3, 0);
+        let mut node = vec![];
+        bytes(&mut node, 1, header);
+        bytes(&mut data, 4, &node);
+        let read = |seq, id| {
+            reply(seq, 0, Some(id), Duration::from_secs(1), |_| {
+                Ok((32, data.clone()))
+            })
+        };
+        assert_eq!(read(n, hash).unwrap().1, [header.as_slice()]);
+        assert!(read(n + 1, hash).is_err());
+        assert!(read(n, [0; 32]).is_err());
+    }
     #[test]
     fn unrelated_frames_cannot_extend_a_request() {
         let mut first = None;
