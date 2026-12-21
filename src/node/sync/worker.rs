@@ -383,6 +383,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
     let wake = collect()?.subscribe_writer();
     let preclose = collect()?.preclose_cache;
     let idle_proofs = collect()?.idle_proofs;
+    let deep_live = collect()?.deep_live;
     let mut idle: Option<IdleProof> = None;
     let mut listened = None;
     let mut staging = acquire::Staging::default();
@@ -677,6 +678,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             if let Some(batch) = batch {
                 let bodies = r.attempt(Some(timing.seq), Role::Live, &mut used, |session| {
                     session.begin_live();
+                    session.deep_live = deep_live && !first;
                     batch
                         .into_iter()
                         .enumerate()

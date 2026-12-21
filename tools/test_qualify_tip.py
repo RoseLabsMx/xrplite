@@ -28,6 +28,11 @@ class Qualification(unittest.TestCase):
         self.assertEqual(experimental_config(proofs, "proofs-body", 180, False).count("=true"), 3)
         votes = proofs + "\nobserver_batches=false"
         self.assertEqual(experimental_config(votes, "votes", 180, False).count("=true"), 4)
+        deep = votes + "\ndeep_live=false"
+        config = experimental_config(deep, "depth", 180, False)
+        self.assertIn("deep_live=true", config)
+        self.assertIn("observer_batches=false", config)
+        self.assertEqual(config.count("=true"), 4)
         for seconds, loaded in [(3600, False), (180, True)]:
             with self.assertRaises(ValueError):
                 experimental_config(text, "cache", seconds, loaded)

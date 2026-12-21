@@ -565,6 +565,7 @@ pub struct Session {
     frame: Frame,
     next_request: Instant,
     pub work: Option<Work>,
+    pub deep_live: bool,
     left: usize,
     pub stats: Stats,
 }
@@ -582,6 +583,7 @@ impl Session {
             frame: Frame::default(),
             next_request: Instant::now(),
             work: None,
+            deep_live: false,
             left: 96 * 1024 * 1024,
             stats: Stats::default(),
         }
@@ -598,6 +600,11 @@ impl Session {
         if self.work == Some(Work::Live)
             && let Some(window) = self.responses.get_mut(kind as usize)
         {
+            if kind == 1
+                && let Some(conn) = &self.connection
+            {
+                conn.0.acquisition.live_tx_replies.fetch_add(1, Relaxed);
+            }
             window.observe(elapsed)
         }
     }
@@ -635,6 +642,7 @@ impl Session {
         Instant::now() >= self.next_request
     }
     pub fn begin_early(&mut self) {
+        self.deep_live = false;
         self.deadline = Instant::now() + Duration::from_millis(750);
         self.stream.get_mut().1 = self.deadline;
     }

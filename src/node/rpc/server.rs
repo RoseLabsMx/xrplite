@@ -74,6 +74,7 @@ fn metrics(state: &Shared) -> Result<String> {
     if let Some(live) = &s.authority {
         let c = live.lock().map_err(|_| "live evidence lock")?;
         traffic = Some(c.traffic.clone());
+        writeln!(out, "xrplite_deep_live_enabled {}", u8::from(c.deep_live))?;
         writeln!(
             out,
             "xrplite_observer_batches_enabled {}",

@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from paired_tip import ERRORS, observe, request
+from paired_tip import ERRORS, EXPERIMENT_FLAGS, observe, request
 
 LOCAL = "127.0.0.1"
 
@@ -47,7 +47,7 @@ def assessment(report, history=False):
         issues.add("history_mode")
     if metrics.get("early_header_enabled") != 0:
         issues.add("early_header_mode")
-    if metrics.get("observer_batches_enabled") or metrics.get("idle_proofs_enabled") or metrics.get("early_body_enabled") or metrics.get("preclose_cache_enabled"):
+    if any(metrics.get(key) for key in EXPERIMENT_FLAGS if key != "early_header_enabled"):
         issues.add("experimental_mode")
     if not metrics.get("final_direct_window", {}).get("direct_samples"):
         issues.add("missing_direct_sample")
@@ -63,6 +63,7 @@ def assessment(report, history=False):
 
 
 EXPERIMENTS = {
+    "depth": ("deep_live", "idle_proofs", "early_header", "early_body"),
     "votes": ("observer_batches", "idle_proofs", "early_header", "early_body"),
     "proofs": ("idle_proofs",),
     "proofs-header": ("idle_proofs", "early_header"),

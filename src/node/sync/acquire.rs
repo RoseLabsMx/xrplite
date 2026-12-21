@@ -46,6 +46,31 @@ fn node_hash(kind: u32, node: &[u8]) -> Result<Hash> {
         _ => Err("unexpected SHAMap node".into()),
     }
 }
+// The initial transaction frontier follows a checked root supplied with
+// the base. Depth three from its children can cover a fourth branching level.
+fn request_depth(kind: u32, ids: &[Id], deep: bool) -> Option<u32> {
+    match kind {
+        0 => None,
+        1 if !deep && ids.iter().all(|id| id[32] == 1) => Some(2),
+        1 => Some(3),
+        _ => Some(0),
+    }
+}
+#[test]
+fn extra_level_only_changes_immediate_transaction_children() {
+    let children = [child([0; 33], 0).unwrap(), child([0; 33], 1).unwrap()];
+    assert_eq!(request_depth(1, &children, false), Some(2));
+    assert_eq!(request_depth(1, &children, true), Some(3));
+    for deep in [true, false] {
+        assert_eq!(request_depth(0, &[], deep), None);
+        assert_eq!(request_depth(2, &children, deep), Some(0));
+        assert_eq!(request_depth(1, &[[0; 33]], deep), Some(3));
+        assert_eq!(
+            request_depth(1, &[child(children[0], 1).unwrap()], deep),
+            Some(3)
+        );
+    }
+}
 fn request(
     session: &mut Session,
     kind: u32,
@@ -63,18 +88,12 @@ fn request(
     for id in ids {
         bytes(&mut query, 5, id)
     }
-    if kind != 0 {
-        number(
-            &mut query,
-            8,
-            if kind != 1 {
-                0
-            } else if ids.iter().all(|id| id[32] == 1) {
-                2
-            } else {
-                3
-            },
-        )
+    if let Some(depth) = request_depth(
+        kind,
+        ids,
+        session.deep_live && session.work == Some(telemetry::acquisition::Work::Live),
+    ) {
+        number(&mut query, 8, depth);
     }
     let result = session.send(31, &query).and_then(|_| {
         let started = Instant::now();

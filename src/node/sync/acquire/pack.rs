@@ -192,6 +192,40 @@ mod tests {
         }
         object(raw, n, &inner)
     }
+    // Independent model of xrpld getNodeFat with fat leaves. Start at
+    // each root child. A single-child chain does not consume depth.
+    fn delivered_leaves(keys: &[String], depth: u32) -> usize {
+        fn visit(keys: &[&[u8]], depth: u32) -> usize {
+            if keys.len() <= 1 {
+                return keys.len();
+            }
+            let mut children = BTreeMap::<u8, Vec<&[u8]>>::new();
+            for k in keys {
+                children.entry(k[0]).or_default().push(&k[1..]);
+            }
+            let cost = u32::from(children.len() > 1);
+            children
+                .values()
+                .map(|group| {
+                    if group.len() == 1 {
+                        1
+                    } else if depth > cost {
+                        visit(group, depth - cost)
+                    } else {
+                        0
+                    }
+                })
+                .sum()
+        }
+        let mut roots = BTreeMap::<u8, Vec<&[u8]>>::new();
+        for k in keys {
+            roots
+                .entry(k.as_bytes()[0])
+                .or_default()
+                .push(&k.as_bytes()[1..]);
+        }
+        roots.values().map(|g| visit(g, depth)).sum()
+    }
     #[test]
     fn public_trees() {
         for (text, count) in [
@@ -230,6 +264,16 @@ mod tests {
                 pairs.push((id, hash));
                 rows.push((tx, meta));
             }
+            let keys: Vec<_> = pairs.iter().map(|(id, _)| hex(id)).collect();
+            let ids = [child([0; 33], 0).unwrap()];
+            assert_eq!(
+                delivered_leaves(&keys, request_depth(1, &ids, false).unwrap()),
+                if n == 109037289 { 83 } else { 185 }
+            );
+            assert_eq!(
+                delivered_leaves(&keys, request_depth(1, &ids, true).unwrap()),
+                count
+            );
             object(&mut r, n, &[&b"LWR\0"[..], &header].concat());
             assert!(bodies(&r, &CHILD, n, h.hash()).is_err());
             assert_eq!(&tree(&mut r, n, 0, &pairs), h.transaction_root().as_bytes());
