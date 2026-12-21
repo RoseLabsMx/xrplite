@@ -24,6 +24,9 @@ COUNTERS = ("history_committed_total", "history_failed_batches_total",
 from history_cost import COST_KEYS, breakdown
 
 OPTIONAL = COST_KEYS + ("early_header_enabled", "early_header_attempts_total", "early_header_reused_total",
+            "early_body_enabled", "early_body_attempts_total", "early_body_reused_total",
+            "preclose_cache_enabled", "preclose_seen_total", "preclose_hit_total", "preclose_saved_total",
+            "live_switch_total", "live_peer_success_total", "live_peer_failure_total",
             "vote_frames_total", "vote_cache_hits_total", "vote_lock_ns_total",
             "vote_verify_ns_total", "vote_collect_ns_total", "optional_history_enabled", "live_probes_total", "live_probe_ms_total", "live_pacing_us_total",
             "vote_write_us_total", "vote_writes_total", "process_read_bytes_total",
@@ -133,7 +136,7 @@ def history(samples):
     require(end > start)
     delta = {k: last[k]-first[k] for k in sorted(counters)}
     enabled = first.get("optional_history_enabled")
-    if delta.pop("early_header_enabled", 0):
+    if any(delta.pop(key, 0) for key in ("early_header_enabled", "early_body_enabled", "preclose_cache_enabled")):
         raise ValueError("candidate configuration changed")
     if delta.pop("optional_history_enabled", 0):
         raise ValueError("history configuration changed")
@@ -146,6 +149,8 @@ def history(samples):
                 requests_per_commit=round(requests/commits, 3) if commits else None,
                 optional_history_enabled=enabled if "optional_history_enabled" in counters else None,
                 early_header_enabled=first.get("early_header_enabled") if "early_header_enabled" in counters else None,
+                early_body_enabled=first.get("early_body_enabled") if "early_body_enabled" in counters else None,
+                preclose_cache_enabled=first.get("preclose_cache_enabled") if "preclose_cache_enabled" in counters else None,
                 durable_per_s=round(delta["history_committed_total"]/(end-start), 3))
 
 

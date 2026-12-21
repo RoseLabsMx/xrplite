@@ -15,6 +15,7 @@ struct Settings {
     metrics: bool,
     early_header: bool,
     early_body: bool,
+    preclose_cache: bool,
     history_fetch_packs: bool,
     optional_history: bool,
     report_seconds: u64,
@@ -180,6 +181,9 @@ fn parse(
     let early_header = node
         .remove("early_header")
         .map_or(Ok(false), |v| v.parse::<bool>())?;
+    let preclose_cache = node
+        .remove("preclose_cache")
+        .map_or(Ok(false), |v| v.parse::<bool>())?;
     let early_body = node
         .remove("early_body")
         .map_or(Ok(false), |v| v.parse::<bool>())?;
@@ -255,6 +259,7 @@ fn parse(
         metrics,
         early_header,
         early_body,
+        preclose_cache,
         history_fetch_packs,
         optional_history,
         account_proofs,
@@ -408,6 +413,7 @@ fn default_rpc_listeners() {
         let (cfg, _) = load(&file).unwrap();
         assert!(cfg.optional_history);
         assert!(!cfg.early_header);
+        assert!(!cfg.preclose_cache);
         assert_eq!(
             cfg.listeners,
             [
@@ -485,6 +491,7 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
     let (chain, mut c) = chain::Chain::open(p.clone(), log)?;
     c.early_header = cfg.early_header;
     c.early_body = cfg.early_body;
+    c.preclose_cache = cfg.preclose_cache;
     let live = Arc::new(Mutex::new(c));
     let key = peer::identity(Some(&p.root.join("identity")))?;
     let sites = cfg.publishers;

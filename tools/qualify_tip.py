@@ -47,6 +47,8 @@ def assessment(report, history=False):
         issues.add("history_mode")
     if metrics.get("early_header_enabled") != 0:
         issues.add("early_header_mode")
+    if metrics.get("early_body_enabled") or metrics.get("preclose_cache_enabled"):
+        issues.add("experimental_mode")
     if not metrics.get("final_direct_window", {}).get("direct_samples"):
         issues.add("missing_direct_sample")
     delta = metrics.get("delta", {})
@@ -60,7 +62,26 @@ def assessment(report, history=False):
                 same_tip_pct=round(100*ties/scheduled, 4))
 
 
-def trial(reference, ws, seconds, history=False, relative_timings=False):
+EXPERIMENTS = {
+    "header": ("early_header",),
+    "body": ("early_header", "early_body"),
+    "cache": ("early_header", "early_body", "preclose_cache"),
+}
+
+
+def experimental_config(text, experiment, seconds, history):
+    if experiment is None:
+        return text
+    if seconds != 180 or history:
+        raise ValueError("experiments require a 180-second live-only window")
+    for key in EXPERIMENTS[experiment]:
+        if text.count(key + "=false") != 1:
+            raise ValueError("missing or ambiguous experiment setting")
+        text = text.replace(key + "=false", key + "=true")
+    return text
+
+
+def trial(reference, ws, seconds, history=False, relative_timings=False, experiment=None):
     with tempfile.TemporaryDirectory(prefix="xrplite-tip-") as temp:
         config = Path(temp) / "local.cfg"
         text = Path("deploy/local.cfg").read_text().replace("ip=0.0.0.0", "ip=" + LOCAL)
@@ -73,7 +94,7 @@ def trial(reference, ws, seconds, history=False, relative_timings=False):
             text = text.replace("optional_history=true", "optional_history=false")
         if text.count("ip=" + LOCAL) != 2 or "early_header=false" not in text:
             raise ValueError("unexpected sample configuration")
-        config.write_text(text)
+        config.write_text(experimental_config(text, experiment, seconds, history))
         proc = subprocess.Popen(["target/release/xrplite", "run", str(config)],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
@@ -113,14 +134,17 @@ if __name__ == "__main__":
     parser.add_argument("--reference-host", required=True, type=ipaddress.IPv4Address)
     parser.add_argument("--reference", type=int, required=True)
     parser.add_argument("--reference-ws", type=int, required=True)
-    parser.add_argument("--seconds", type=int, choices=(60, 600, 3600), default=600)
+    parser.add_argument("--seconds", type=int, choices=(60, 180, 600, 3600), default=600)
+    parser.add_argument("--experiment", choices=EXPERIMENTS, help="Cumulative 180s live-only experiment")
     parser.add_argument("--history", action="store_true", help="Enable optional backfill on the disposable node")
     parser.add_argument("--relative-timings", action="store_true")
     args = parser.parse_args()
+    if args.experiment and (args.seconds != 180 or args.history):
+        parser.error("experiments require --seconds 180 without --history")
     host = str(args.reference_host)
     if not (args.reference_host.is_loopback or any(args.reference_host in ipaddress.ip_network(net)
             for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))) or not (
             0 < args.reference <= 65535 and 0 < args.reference_ws <= 65535 and args.reference != args.reference_ws):
         parser.error("expected authorized private or loopback host with distinct ports")
-    result = trial((host, args.reference), (host, args.reference_ws), args.seconds, args.history, args.relative_timings)
+    result = trial((host, args.reference), (host, args.reference_ws), args.seconds, args.history, args.relative_timings, args.experiment)
     print(json.dumps(result))

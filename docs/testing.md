@@ -201,3 +201,12 @@ The optional speed gate checks the actual durable count over the measured interv
 At info level the first five-second sample with both retention floors met, no pending join and healthy coverage writes a one-time Backfill summary. It measures time and optional commits from the first available coverage sample in this process. A restart with full coverage reports that fact separately. Record the first sample count to distinguish resumed history from an empty start. Timing excludes initial bootstrap and cannot reconstruct earlier runs.
 
 RSS values are initial, peak and final samples from the status thread. The journal and segment total sums logical lengths of observations and ledger files outside the writer lock. It can race a new append and excludes guard, identity, publisher files and filesystem overhead. Use the existing continuous monitor to check availability and live lag throughout the interval.
+
+### Three-minute live latency diagnostics
+
+Use the M27 environment and an authorized independent reference. Build the release under test, wait for each invocation to exit and run one node at a time. The following command enables all three speculative options on a disposable loopback node with history disabled. Omit `--experiment` for the checkout's default live-only behavior. Use `--experiment header` for early headers alone or `--experiment body` for early headers and transaction replies. Proof batching and route scoring depend on the revision. Short runs always fail the sustained qualification gate.
+
+```sh
+python -B tools/qualify_tip.py --online --reference-host "$REFERENCE_HOST" \
+  --reference "$REFERENCE_HTTP" --reference-ws "$REFERENCE_WS" --seconds 180 --experiment cache
+```

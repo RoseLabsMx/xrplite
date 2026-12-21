@@ -104,6 +104,22 @@ fn metrics(state: &Shared) -> Result<String> {
             c.traffic.early_reused.load(Ordering::Relaxed)
         )?;
         use std::sync::atomic::Ordering::Relaxed;
+        writeln!(
+            out,
+            "xrplite_preclose_cache_enabled {}",
+            u8::from(c.preclose_cache)
+        )?;
+        for (name, counter) in [
+            ("seen", &c.traffic.preclose_seen),
+            ("hit", &c.traffic.preclose_hit),
+            ("saved", &c.traffic.preclose_saved),
+        ] {
+            writeln!(
+                out,
+                "xrplite_preclose_{name}_total {}",
+                counter.load(Relaxed)
+            )?;
+        }
         writeln!(out, "xrplite_early_body_enabled {}", u8::from(c.early_body))?;
         writeln!(
             out,

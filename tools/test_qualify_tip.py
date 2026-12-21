@@ -16,6 +16,27 @@ def sample():
 
 
 class Qualification(unittest.TestCase):
+    def test_experimental_config(self):
+        from qualify_tip import experimental_config
+        from paired_tip import history, COUNTERS
+        text = "early_header=false\nearly_body=false\npreclose_cache=false"
+        for i, mode in enumerate([None, "header", "body", "cache"]):
+            self.assertEqual(experimental_config(text, mode, 180, False).count("=true"), i)
+        for seconds, loaded in [(3600, False), (180, True)]:
+            with self.assertRaises(ValueError):
+                experimental_config(text, "cache", seconds, loaded)
+        counters = dict.fromkeys(COUNTERS, 0)
+        a = dict(counters, preclose_cache_enabled=1, preclose_hit_total=5)
+        b = dict(a, preclose_hit_total=9)
+        measured = history([(0, a), (1, b)])
+        self.assertEqual(measured["delta"]["preclose_hit_total"], 4)
+        self.assertEqual(measured["preclose_cache_enabled"], 1)
+        with self.assertRaises(ValueError):
+            history([(0, dict(a, preclose_cache_enabled=0)), (1, b)])
+        result = sample()
+        result["history"]["preclose_cache_enabled"] = 1
+        self.assertIn("experimental_mode", assessment(result)["issues"])
+
     def test_boundaries(self):
         result = sample()
         self.assertTrue(assessment(result)["passed"])

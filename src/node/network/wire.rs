@@ -419,6 +419,9 @@ pub fn transport<T>(r: Result<T>) -> Result<T> {
 pub struct Traffic {
     signatures: Signatures,
     pending_votes: std::sync::Mutex<Vec<(Validation, Vec<u8>)>>,
+    pub preclose_seen: AtomicU64,
+    pub preclose_hit: AtomicU64,
+    pub preclose_saved: AtomicU64,
     pub early_body_attempts: AtomicU64,
     pub early_body_reused: AtomicU64,
     pub early_attempts: AtomicU64,
@@ -526,7 +529,11 @@ fn conservative_deadlines() {
     assert_eq!(w.budget(false), Duration::from_millis(2250));
 }
 
+mod preclose;
+pub use preclose::Preclose;
+
 pub struct Session {
+    preclose: Option<Preclose>,
     responses: [ResponseWindow; 3],
     connection: Option<Connection>,
     pub stream: peer::Stream,
@@ -545,6 +552,7 @@ impl Session {
         Self {
             stream,
             responses: Default::default(),
+            preclose: None,
             connection: None,
             deadline,
             window: deadline,
@@ -613,7 +621,12 @@ impl Session {
         self.deadline = Instant::now() + Duration::from_secs(60);
         self.stream.get_mut().1 = self.deadline;
     }
-    pub fn idle(&mut self) -> Result<()> {
+    pub fn take_preclose(&mut self) -> Option<Preclose> {
+        self.preclose
+            .take()
+            .filter(|_| self.work == Some(Work::Live))
+    }
+    pub fn idle(&mut self, preclose: bool) -> Result<()> {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
         if self.work != Some(Work::Live) {
             return Ok(());
@@ -635,6 +648,17 @@ impl Session {
             match self.next_before(end) {
                 Err(e) if e.is::<Timeout>() => break,
                 Err(e) => return Err(e),
+                Ok((30, frame)) if preclose => {
+                    if let Some(conn) = &self.connection {
+                        let at = Instant::now();
+                        if self.preclose.as_ref().is_none_or(|pool| pool.expired(at)) {
+                            self.preclose = Some(Preclose::new(at, conn.0.clone()));
+                        }
+                        if let Some(pool) = &mut self.preclose {
+                            pool.observe(&frame);
+                        }
+                    }
+                }
                 Ok(_) => {}
             }
         }

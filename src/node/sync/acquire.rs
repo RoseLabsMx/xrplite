@@ -233,18 +233,20 @@ fn vl<'a>(data: &mut &'a [u8]) -> Result<&'a [u8]> {
     *data = r;
     Ok(v)
 }
+#[cfg(test)]
 fn rows(
     header: RawLedgerHeader,
     seed: Option<Vec<u8>>,
     fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>,
 ) -> Result<Ledger> {
-    rows_cached(header, seed, Nodes::new(), 0, fetch)
+    rows_cached(header, seed, Nodes::new(), 0, None, fetch)
 }
 fn rows_cached(
     header: RawLedgerHeader,
     seed: Option<Vec<u8>>,
     mut cache: Nodes,
     mut rounds: usize,
+    mut preclose: Option<wire::Preclose>,
     mut fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>,
 ) -> Result<Ledger> {
     let root = *header.transaction_root().as_bytes();
@@ -291,7 +293,11 @@ fn rows_cached(
                 ledger.rows.len() < 65536 && data == leaf.id().as_bytes() && leaf.hash() == &hash,
                 "bad transaction leaf",
             )?;
-            ledger.rows.push((tx.to_vec(), meta.to_vec()))
+            let owned = preclose
+                .as_mut()
+                .and_then(|pool| pool.take(tx))
+                .unwrap_or_else(|| tx.to_vec());
+            ledger.rows.push((owned, meta.to_vec()))
         } else {
             for (slot, h) in expand_inner(tag, data)?
                 .as_chunks::<32>()
@@ -316,7 +322,9 @@ pub fn ledger(session: &mut Session, seq: u32) -> Result<Ledger> {
 pub fn body(session: &mut Session, data: Base) -> Result<Ledger> {
     let seq = data.header.sequence();
     let hash = *data.header.hash().as_bytes();
-    data.finish(|ids| Ok(request(session, 1, seq, Some(hash), ids)?.1))
+    data.finish(session.take_preclose(), |ids| {
+        Ok(request(session, 1, seq, Some(hash), ids)?.1)
+    })
 }
 impl Base {
     pub fn prepared(&self) -> bool {
@@ -367,13 +375,22 @@ impl Base {
         self.prepared = Some(prepared);
         Ok(())
     }
-    fn finish(self, fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>) -> Result<Ledger> {
+    fn finish(
+        self,
+        preclose: Option<wire::Preclose>,
+        fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>,
+    ) -> Result<Ledger> {
         // Only node indexing moves earlier. Count the speculative round and
         // still traverse from the exact root, check leaves and rebuild the set.
-        match self.prepared {
-            Some(nodes) => rows_cached(self.header, self.tx, nodes, 1, fetch),
-            None => rows(self.header, self.tx, fetch),
-        }
+        let rounds = usize::from(self.prepared.is_some());
+        rows_cached(
+            self.header,
+            self.tx,
+            self.prepared.unwrap_or_default(),
+            rounds,
+            preclose,
+            fetch,
+        )
     }
 }
 pub struct Paths(pub Vec<Vec<u8>>, pub Vec<Vec<u8>>);
@@ -632,6 +649,28 @@ fn public_ledger() {
     let ledger = rows(h(), None, |_| Ok(nodes.clone())).unwrap();
     assert_eq!(ledger.header.hash().to_string(), hash);
     assert_eq!(ledger.rows.len(), 83);
+    let traffic = std::sync::Arc::new(wire::Traffic::default());
+    let mut pool = wire::Preclose::new(Instant::now(), traffic.clone());
+    let mut frame = Vec::new();
+    bytes(&mut frame, 1, &ledger.rows[0].0);
+    number(&mut frame, 2, 2);
+    pool.observe(&frame);
+    let cached = rows_cached(
+        h(),
+        None,
+        Nodes::new(),
+        0,
+        Some(pool),
+        |_| Ok(nodes.clone()),
+    )
+    .unwrap();
+    assert_eq!(cached.rows, ledger.rows);
+    assert_eq!(
+        traffic
+            .preclose_hit
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
     let seed = checked(nodes.last(), 1, *h().transaction_root().as_bytes()).unwrap();
     assert!(checked(nodes.first(), 1, *h().transaction_root().as_bytes()).is_none());
     for tx in [None, Some(seed.clone())] {
@@ -658,7 +697,7 @@ fn public_ledger() {
         );
         let mut calls = 0;
         let done = b
-            .finish(|ids| {
+            .finish(None, |ids| {
                 calls += 1;
                 assert!(ids.iter().all(|id| id[32] == 1));
                 Ok(nodes[..nodes.len() - 1].to_vec())
@@ -676,7 +715,7 @@ fn public_ledger() {
     assert!(bad.prepare_with(|_| Ok(vec![nodes[0].clone()])).is_err());
     assert!(!bad.prepared());
     bad.prepare_with(|_| Ok(vec![seed.clone()])).unwrap();
-    assert!(bad.finish(|_| Ok(Vec::new())).is_err());
+    assert!(bad.finish(None, |_| Ok(Vec::new())).is_err());
     let seeded = rows(h(), Some(seed), |ids| {
         assert!(ids.iter().all(|id| id[32] == 1));
         Ok(nodes[..nodes.len() - 1].to_vec())

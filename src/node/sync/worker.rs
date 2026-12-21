@@ -346,6 +346,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
     let collect = || live.lock().map_err(|_| "collector");
     let traffic = collect()?.traffic.clone();
     let wake = collect()?.subscribe_writer();
+    let preclose = collect()?.preclose_cache;
     let mut staging = acquire::Staging::default();
     let mut skip_peer = None;
     let mut parent_cache = None;
@@ -792,7 +793,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
         } else {
             let start = Instant::now();
             if let Some(session) = r.session.as_mut()
-                && let Err(e) = session.idle()
+                && let Err(e) = session.idle(preclose)
             {
                 if let Ok(addr) = session.stream.get_ref().0.peer_addr() {
                     collect()?
