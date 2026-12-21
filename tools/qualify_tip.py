@@ -47,7 +47,7 @@ def assessment(report, history=False):
         issues.add("history_mode")
     if metrics.get("early_header_enabled") != 0:
         issues.add("early_header_mode")
-    if metrics.get("early_body_enabled") or metrics.get("preclose_cache_enabled"):
+    if metrics.get("idle_proofs_enabled") or metrics.get("early_body_enabled") or metrics.get("preclose_cache_enabled"):
         issues.add("experimental_mode")
     if not metrics.get("final_direct_window", {}).get("direct_samples"):
         issues.add("missing_direct_sample")
@@ -63,6 +63,8 @@ def assessment(report, history=False):
 
 
 EXPERIMENTS = {
+    "proofs": ("idle_proofs",),
+    "proofs-header": ("idle_proofs", "early_header"),
     "header": ("early_header",),
     "body": ("early_header", "early_body"),
     "cache": ("early_header", "early_body", "preclose_cache"),

@@ -74,6 +74,11 @@ fn metrics(state: &Shared) -> Result<String> {
     if let Some(live) = &s.authority {
         let c = live.lock().map_err(|_| "live evidence lock")?;
         traffic = Some(c.traffic.clone());
+        writeln!(
+            out,
+            "xrplite_idle_proofs_enabled {}",
+            u8::from(c.idle_proofs)
+        )?;
         writeln!(out, "xrplite_live_switch_total {}", c.peers.live_switches)?;
         if let Some(h) = c.hints.latest(Instant::now()) {
             writeln!(out, "xrplite_unanchored_hint {h}")?;

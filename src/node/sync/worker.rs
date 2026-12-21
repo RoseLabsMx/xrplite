@@ -339,6 +339,36 @@ fn live_priority_and_retry() {
     );
 }
 
+// Only a just-published direct parent can arm idle proof preparation.
+// Do not carry an opportunity over a gap, suspension, or route failure.
+struct IdleProof {
+    parent: xrplite::RawLedgerHeader,
+    released: Instant,
+    rounds: u8,
+}
+impl IdleProof {
+    fn active(&self, now: Instant) -> bool {
+        self.rounds < acquire::IDLE_ROUNDS
+            && now.saturating_duration_since(self.released) < Duration::from_millis(1500)
+    }
+}
+#[test]
+fn idle_proof_budget_expires() {
+    let released = Instant::now();
+    let mut job = IdleProof {
+        parent: xrplite::RawLedgerHeader::try_from(
+            &include_bytes!("../../../tests/fixtures/109037289.bin")[..],
+        )
+        .unwrap(),
+        released,
+        rounds: 0,
+    };
+    assert!(job.active(released));
+    assert!(!job.active(released + Duration::from_millis(1500)));
+    job.rounds = acquire::IDLE_ROUNDS;
+    assert!(!job.active(released));
+}
+
 mod history;
 use history::backfill;
 fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Result<()> {
@@ -347,6 +377,8 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
     let traffic = collect()?.traffic.clone();
     let wake = collect()?.subscribe_writer();
     let preclose = collect()?.preclose_cache;
+    let idle_proofs = collect()?.idle_proofs;
+    let mut idle: Option<IdleProof> = None;
     let mut staging = acquire::Staging::default();
     let mut skip_peer = None;
     let mut parent_cache = None;
@@ -375,6 +407,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 last_scrub = Instant::now();
             }
             if !c.tick(at)? || st.pressure == chain::Pressure::BodiesPaused {
+                idle = None;
                 staging.ready = None;
                 proofs = acquire::ProofCache::default();
                 parent_cache = None;
@@ -442,7 +475,17 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             } else {
                 None
             };
-            let waiting = if batch.is_some() || probe.is_some() || !background {
+            if idle.as_ref().is_some_and(|job| {
+                !job.active(Instant::now())
+                    || job.parent.sequence() != st.through
+                    || !st
+                        .header(st.through)
+                        .is_ok_and(|h| h.hash() == job.parent.hash())
+                    || at.abs_diff(job.parent.close_time()) > 10
+            }) {
+                idle = None;
+            }
+            let waiting = if batch.is_some() || probe.is_some() || !background || idle.is_some() {
                 c.waiting(st.through, at)
             } else {
                 0
@@ -473,6 +516,50 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 batch, history, repair, first, probe, parent, waiting, join, priority,
             )
         };
+        if batch.is_some()
+            || probe.is_some()
+            || first
+            || repair.is_some()
+            || join
+            || history.is_some()
+            || waiting > 0
+            || failures != 0
+            || skip_peer.is_some()
+            || eligible.is_some()
+        {
+            idle = None;
+        }
+        if let Some(job) = &mut idle
+            && let Some(session) = r.session.as_mut()
+            && session.work == Some(Work::Live)
+            && session.pacing_ready()
+        {
+            let addr = session.stream.get_ref().0.peer_addr()?;
+            let start = Instant::now();
+            job.rounds += 1;
+            let metrics = &traffic.acquisition;
+            metrics.idle_proof_rounds.fetch_add(1, Ordering::Relaxed);
+            session.begin_early();
+            match proofs.prepare_round(session, &job.parent) {
+                Ok(()) => {
+                    session.begin_live();
+                    if let Ok(registry) = proofs.cached_registry(&job.parent) {
+                        parent_cache = Some((job.parent.hash(), registry));
+                        metrics.idle_proof_ready.fetch_add(1, Ordering::Relaxed);
+                        idle = None;
+                    }
+                }
+                Err(e) => {
+                    metrics.idle_proof_failures.fetch_add(1, Ordering::Relaxed);
+                    idle = None;
+                    r.session = None;
+                    collect()?
+                        .peers
+                        .result(addr, Role::Early, Some(e.as_ref()), start.elapsed());
+                }
+            }
+            continue;
+        }
         staging.retain(eligible, Instant::now());
         // At most one base request per successor, only on the already warm
         // writer. Never reconnect, retry or start an alternate for speculation.
@@ -617,6 +704,18 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                             .ok()
                             .map(|registry| (h.hash(), registry))
                     });
+                    if idle_proofs
+                        && parent_cache.is_none()
+                        && let Some(last) = bodies.last()
+                    {
+                        idle = Some(IdleProof {
+                            parent: xrplite::RawLedgerHeader::try_from(
+                                last.body.header.wire_bytes().as_slice(),
+                            )?,
+                            released,
+                            rounds: 0,
+                        });
+                    }
                     r.log.event(log::Level::Debug, "Acquisition", format_args!("Published ledger {through}, support to unlock {:?}, before attempt {:?}, network {:?}, locks {:?}, commit {:?}, prune {:?}", support.and_then(|t| released.checked_duration_since(t)), support.and_then(|t| started.checked_duration_since(t)),timing.network(),locked-locking,committed-locked,released-committed));
                     traffic.latency.record(telemetry::latency::Publication {
                         seq: through,

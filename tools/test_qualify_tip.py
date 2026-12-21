@@ -22,6 +22,9 @@ class Qualification(unittest.TestCase):
         text = "early_header=false\nearly_body=false\npreclose_cache=false"
         for i, mode in enumerate([None, "header", "body", "cache"]):
             self.assertEqual(experimental_config(text, mode, 180, False).count("=true"), i)
+        proofs = text + "\nidle_proofs=false"
+        self.assertEqual(experimental_config(proofs, "proofs", 180, False).count("=true"), 1)
+        self.assertEqual(experimental_config(proofs, "proofs-header", 180, False).count("=true"), 2)
         for seconds, loaded in [(3600, False), (180, True)]:
             with self.assertRaises(ValueError):
                 experimental_config(text, "cache", seconds, loaded)

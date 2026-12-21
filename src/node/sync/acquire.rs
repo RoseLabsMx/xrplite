@@ -13,6 +13,10 @@ type Nodes = BTreeMap<Hash, Vec<u8>>;
 
 #[derive(Default)]
 pub struct ProofCache(Nodes);
+pub const IDLE_ROUNDS: u8 = 4;
+// Two old paths of up to 65 nodes, one new state root and at most
+// two verified children for each idle round. Full resolution trims it.
+const IDLE_NODES: usize = 2 * 65 + 1 + 2 * IDLE_ROUNDS as usize;
 pub struct Ledger {
     pub header: RawLedgerHeader,
     pub rows: Vec<(Vec<u8>, Vec<u8>)>,
@@ -439,48 +443,73 @@ fn walk_nodes<const N: usize>(
     keys: [Hash; N],
     mut fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>,
 ) -> Result<[Vec<Vec<u8>>; N]> {
-    let mut cursors = keys.map(|key| (key, [0; 33], parent.state_root(), Vec::new()));
+    let mut cursors = keys.map(|key| StatePath::new(parent, key));
     loop {
-        let mut ids = Vec::with_capacity(N);
-        let mut required = None;
-        for (key, id, hash, path) in &mut cursors {
-            while *hash != [0; 32] {
-                let Some(node) = cache.get(hash) else {
-                    if !ids.contains(id) {
-                        ids.push(*id);
-                    }
-                    required.get_or_insert(*hash);
-                    break;
-                };
-                path.push(node.clone());
-                let (&tag, data) = node.split_last().ok_or("empty node")?;
-                if tag == 1 {
-                    *hash = [0; 32];
-                    break;
-                }
-                let d = id[32] as usize;
-                require(d < 64, "state depth")?;
-                let slot = usize::from(if d.is_multiple_of(2) {
-                    key[d / 2] >> 4
-                } else {
-                    key[d / 2] & 15
-                });
-                *hash = expand_inner(tag, data)?.as_chunks::<32>().0[slot];
-                *id = child(*id, slot)?;
-            }
-        }
-        let Some(first) = required else {
-            return Ok(cursors.map(|(_, _, _, mut path)| {
-                path.reverse();
-                path
+        let missing = frontier(&mut cursors, cache)?;
+        let Some(&(_, first)) = missing.first() else {
+            return Ok(cursors.map(|mut cursor| {
+                cursor.path.reverse();
+                cursor.path
             }));
         };
+        let ids = missing.iter().map(|&(id, _)| id).collect::<Vec<_>>();
         for node in fetch(&ids)? {
             require(cache.len() < 8192, "state cache")?;
             cache.insert(node_hash(2, &node)?, node);
         }
         require(cache.contains_key(&first), "missing state path")?;
     }
+}
+struct StatePath {
+    key: Hash,
+    id: Id,
+    hash: Hash,
+    path: Vec<Vec<u8>>,
+}
+impl StatePath {
+    fn new(parent: &RawLedgerHeader, key: Hash) -> Self {
+        Self {
+            key,
+            id: [0; 33],
+            hash: parent.state_root(),
+            path: Vec::new(),
+        }
+    }
+}
+fn frontier(cursors: &mut [StatePath], cache: &Nodes) -> Result<Vec<(Id, Hash)>> {
+    let mut missing = Vec::with_capacity(cursors.len());
+    for StatePath {
+        key,
+        id,
+        hash,
+        path,
+    } in cursors
+    {
+        while *hash != [0; 32] {
+            let Some(node) = cache.get(hash) else {
+                if !missing.contains(&(*id, *hash)) {
+                    missing.push((*id, *hash));
+                }
+                break;
+            };
+            path.push(node.clone());
+            let (&tag, data) = node.split_last().ok_or("empty node")?;
+            if tag == 1 {
+                *hash = [0; 32];
+                break;
+            }
+            let d = id[32] as usize;
+            require(d < 64, "state depth")?;
+            let slot = usize::from(if d.is_multiple_of(2) {
+                key[d / 2] >> 4
+            } else {
+                key[d / 2] & 15
+            });
+            *hash = expand_inner(tag, data)?.as_chunks::<32>().0[slot];
+            *id = child(*id, slot)?;
+        }
+    }
+    Ok(missing)
 }
 fn registry_keys() -> [Hash; 2] {
     [digest(b"", b"\0N"), digest(b"", b"\0f")]
@@ -503,6 +532,40 @@ impl ProofCache {
         {
             self.0.insert(h.state_root(), n);
         }
+    }
+    // One paced request. Retain only children named by the exact parent's
+    // authenticated paths, even if the peer returns unrelated siblings.
+    pub fn prepare_round(&mut self, session: &mut Session, parent: &RawLedgerHeader) -> Result<()> {
+        self.prepare_with(parent, |ids| state_nodes(session, parent, ids))
+    }
+    fn prepare_with(
+        &mut self,
+        parent: &RawLedgerHeader,
+        fetch: impl FnOnce(&[Id]) -> Result<Vec<Vec<u8>>>,
+    ) -> Result<()> {
+        let mut cursors = registry_keys().map(|key| StatePath::new(parent, key));
+        let missing = frontier(&mut cursors, &self.0)?;
+        let Some(&(_, first)) = missing.first() else {
+            return Ok(());
+        };
+        let ids = missing.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+        let reply = fetch(&ids)?;
+        require(reply.len() <= ids.len(), "extra state nodes")?;
+        let mut additions = Nodes::new();
+        for node in reply {
+            let hash = node_hash(2, &node)?;
+            require(
+                missing.iter().any(|&(_, h)| h == hash),
+                "unexpected state node",
+            )?;
+            additions.insert(hash, node);
+        }
+        require(
+            additions.contains_key(&first) && self.0.len() + additions.len() <= IDLE_NODES,
+            "incomplete state round",
+        )?;
+        self.0.extend(additions);
+        Ok(())
     }
     pub fn cached_registry(
         &mut self,
@@ -765,6 +828,26 @@ fn writer_rechecks_cached_proofs_on_a_new_route() {
     assert!(cache.0.is_empty());
     cache.seed(&parent, Some(seed));
     assert!(cache.0.contains_key(&parent.state_root()));
+    let mut idle = ProofCache(cache.0.clone());
+    assert!(idle.prepare_with(&parent, |_| Ok(nodes.clone())).is_err());
+    assert_eq!(idle.0, cache.0);
+    idle.prepare_with(&parent, |ids| {
+        assert_eq!(ids.len(), 2);
+        let mut cursors = registry_keys().map(|k| StatePath::new(&parent, k));
+        let missing = frontier(&mut cursors, &cache.0)?;
+        Ok(missing
+            .iter()
+            .map(|(_, hash)| {
+                nodes
+                    .iter()
+                    .find(|n| node_hash(2, n).unwrap() == *hash)
+                    .unwrap()
+                    .clone()
+            })
+            .collect())
+    })
+    .unwrap();
+    assert_eq!(idle.0.len(), 3);
     let mut cold = 0;
     let first = cache
         .resolve(&parent, |id| {
@@ -775,6 +858,9 @@ fn writer_rechecks_cached_proofs_on_a_new_route() {
         })
         .unwrap();
     assert_eq!(cold, 1);
+    let staged = idle.resolve(&parent, |_| Ok(nodes.clone())).unwrap();
+    assert_eq!(staged.0, first.0);
+    assert_eq!(staged.1, first.1);
     assert!(cache.cached_registry(&header("divergent")).is_err());
     // This synthetic policy is independently pinned and lacks current
     // Mainnet rules. Both paths must resolve, then registry must reject it.

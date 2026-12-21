@@ -204,7 +204,7 @@ RSS values are initial, peak and final samples from the status thread. The journ
 
 ### Three-minute live latency diagnostics
 
-Use the M27 environment and an authorized independent reference. Build the release under test, wait for each invocation to exit and run one node at a time. The following command enables all three speculative options on a disposable loopback node with history disabled. Omit `--experiment` for the checkout's default live-only behavior. Use `--experiment header` for early headers alone or `--experiment body` for early headers and transaction replies. Proof batching and route scoring depend on the revision. Short runs always fail the sustained qualification gate.
+Use the M27 environment and an authorized independent reference. Build the release under test, wait for each invocation to exit and run one node at a time. The following command enables all three speculative options on a disposable loopback node with history disabled. Omit `--experiment` for the checkout's default live-only behavior. Use `--experiment header` for early headers alone or `--experiment body` for early headers and transaction replies. Use `--experiment proofs` for idle proof preparation alone or `--experiment proofs-header` to add early headers. Proof batching and route scoring depend on the revision. Short runs always fail the sustained qualification gate.
 
 ```sh
 python -B tools/qualify_tip.py --online --reference-host "$REFERENCE_HOST" \

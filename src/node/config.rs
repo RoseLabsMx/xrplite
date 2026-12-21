@@ -13,6 +13,7 @@ use worker::{Routes, State};
 struct Settings {
     xrpla: Option<network::xrpla::Config>,
     metrics: bool,
+    idle_proofs: bool,
     early_header: bool,
     early_body: bool,
     preclose_cache: bool,
@@ -178,6 +179,9 @@ fn parse(
         .remove("prometheus")
         .unwrap_or_else(|| "false".into())
         .parse::<bool>()?;
+    let idle_proofs = node
+        .remove("idle_proofs")
+        .map_or(Ok(false), |v| v.parse::<bool>())?;
     let early_header = node
         .remove("early_header")
         .map_or(Ok(false), |v| v.parse::<bool>())?;
@@ -257,6 +261,7 @@ fn parse(
         xrpla,
         report_seconds,
         metrics,
+        idle_proofs,
         early_header,
         early_body,
         preclose_cache,
@@ -412,6 +417,7 @@ fn default_rpc_listeners() {
         std::fs::write(&file, config).unwrap();
         let (cfg, _) = load(&file).unwrap();
         assert!(cfg.optional_history);
+        assert!(!cfg.idle_proofs);
         assert!(!cfg.early_header);
         assert!(!cfg.preclose_cache);
         assert_eq!(
@@ -489,6 +495,7 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
         return Ok(());
     }
     let (chain, mut c) = chain::Chain::open(p.clone(), log)?;
+    c.idle_proofs = cfg.idle_proofs;
     c.early_header = cfg.early_header;
     c.early_body = cfg.early_body;
     c.preclose_cache = cfg.preclose_cache;

@@ -15,6 +15,7 @@ struct Round {
     announced: Option<(LedgerHash, Instant)>,
 }
 pub struct Collector {
+    pub idle_proofs: bool,
     pub early_header: bool,
     pub early_body: bool,
     pub preclose_cache: bool,
@@ -46,6 +47,7 @@ impl Collector {
         Self {
             history,
             rounds: BTreeMap::new(),
+            idle_proofs: false,
             early_header: false,
             early_body: false,
             preclose_cache: false,
