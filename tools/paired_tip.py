@@ -24,7 +24,7 @@ COUNTERS = ("history_committed_total", "history_failed_batches_total",
 from history_cost import COST_KEYS, breakdown
 
 OPTIONAL = COST_KEYS + ("early_header_enabled", "early_header_attempts_total", "early_header_reused_total",
-            "idle_proofs_enabled", "idle_proof_rounds_total", "idle_proof_ready_total", "idle_proof_failures_total",
+            "announcement_waits_total", "idle_proofs_enabled", "idle_proof_rounds_total", "idle_proof_ready_total", "idle_proof_failures_total",
             "live_failed_batches_total", "live_backoff_ms_total",
             "early_body_enabled", "early_body_attempts_total", "early_body_reused_total",
             "preclose_cache_enabled", "preclose_seen_total", "preclose_hit_total", "preclose_saved_total",

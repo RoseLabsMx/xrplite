@@ -194,6 +194,7 @@ pub struct Stats {
     list_blobs: u32,
     pub slot: u64,
     status_seq: Option<u32>,
+    accepted: Option<(u32, [u8; 32], Instant)>,
     validation_seq: Option<u32>,
 }
 impl std::fmt::Display for Stats {
@@ -220,6 +221,11 @@ impl std::fmt::Display for Stats {
     }
 }
 impl Stats {
+    pub fn announced(&self, n: u32, hash: &[u8; 32]) -> bool {
+        self.accepted.is_some_and(|(seq, h, t)| {
+            n == seq && hash == &h && t.elapsed() < Duration::from_secs(5)
+        })
+    }
     fn status(&mut self, b: &[u8], source: SocketAddr) -> Result<()> {
         let f = Fields::parse(b, &[1, 2, 3, 6, 7, 8], &[4, 5], 0)?;
         for i in [4, 5] {
@@ -228,6 +234,12 @@ impl Stats {
             }
         }
         let seq = f.num(3)?.filter(|_| f.has(4));
+        // neACCEPTED_LEDGER or neSWITCHED_LEDGER on this socket. Range
+        // advertisements and relayed validations alone are not a hit.
+        self.accepted = match (seq, f.num(2).ok().flatten()) {
+            (Some(n), Some(2 | 3)) => Some((n, f.get(4)?.try_into()?, Instant::now())),
+            _ => None,
+        };
         if let Some(n) = seq {
             self.status_seq = Some(n);
         }
@@ -626,6 +638,22 @@ impl Session {
             .take()
             .filter(|_| self.work == Some(Work::Live))
     }
+    // Drain the same live socket once before speculating. Never send
+    // another request or let unrelated frames renew this deadline.
+    pub fn await_announcement(&mut self, n: u32, hash: &[u8; 32]) -> Result<()> {
+        let until = Instant::now() + Duration::from_millis(90);
+        for _ in 0..128 {
+            if self.stats.announced(n, hash) || Instant::now() >= until {
+                break;
+            }
+            match self.next_before(until) {
+                Err(e) if e.is::<Timeout>() => break,
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+        }
+        Ok(())
+    }
     pub fn idle(&mut self, preclose: bool) -> Result<()> {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
         if self.work != Some(Work::Live) {
@@ -765,6 +793,19 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_matching_accepted_status_signals_readiness() {
+        let mut stats = Stats::default();
+        let addr = "1.1.1.1:1".parse().unwrap();
+        for event in [2, 3, 1, 4] {
+            let mut frame = vec![16, event, 24, 42];
+            bytes(&mut frame, 4, &[7; 32]);
+            stats.status(&frame, addr).unwrap();
+            assert_eq!(stats.announced(42, &[7; 32]), matches!(event, 2 | 3));
+            assert!(!stats.announced(41, &[7; 32]));
+            assert!(!stats.announced(42, &[8; 32]));
+        }
+    }
     #[test]
     fn session_lifetime() {
         let traffic = Arc::new(Traffic::default());

@@ -379,6 +379,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
     let preclose = collect()?.preclose_cache;
     let idle_proofs = collect()?.idle_proofs;
     let mut idle: Option<IdleProof> = None;
+    let mut listened = None;
     let mut staging = acquire::Staging::default();
     let mut skip_peer = None;
     let mut parent_cache = None;
@@ -451,7 +452,12 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                             && c.peers.early_route(addr, n)
                         {
                             let body = staging.attempted == Some(n);
-                            if !body || (c.early_body && staging.can_prepare(Instant::now())) {
+                            let ready = !idle_proofs
+                                || listened != Some(n)
+                                || session.stats.announced(n, hash.as_bytes());
+                            if (!body && ready)
+                                || (body && c.early_body && staging.can_prepare(Instant::now()))
+                            {
                                 early = Some((n, hash, addr, parent.hash(), body));
                             }
                         }
@@ -597,6 +603,21 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 } else {
                     staging.ready = None;
                 }
+                continue;
+            }
+            if idle_proofs && !session.stats.announced(n, hash.as_bytes()) {
+                listened = Some(n);
+                traffic
+                    .acquisition
+                    .announcement_waits
+                    .fetch_add(1, Ordering::Relaxed);
+                if let Err(e) = session.await_announcement(n, hash.as_bytes()) {
+                    r.session = None;
+                    collect()?
+                        .peers
+                        .result(addr, Role::Idle, Some(e.as_ref()), start.elapsed());
+                }
+                // Incoming votes or conflicts may have changed the decision.
                 continue;
             }
             staging.attempted = Some(n);
