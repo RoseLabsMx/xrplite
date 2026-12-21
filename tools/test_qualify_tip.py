@@ -16,6 +16,18 @@ def sample():
 
 
 class Qualification(unittest.TestCase):
+    def test_timeout_warnings_keep_only_known_phases(self):
+        from io import BytesIO
+        from qualify_tip import read_timeouts
+        prefix = b" UTC InboundLedger:WRN Acquisition delayed while "
+        suffix = b" (peer timeout). Ledger 42 took 1500 ms\n"
+        data = (prefix + b"fetching headers" + suffix + prefix + b"remote text" + suffix
+                + prefix + b"checking parent proofs (io error). Ledger 42\n"
+                + prefix + b"fetching transactions" + suffix)
+        events = []
+        read_timeouts(BytesIO(data), events)
+        self.assertEqual([phase for _, phase in events], ["fetching headers", "fetching transactions"])
+
     def test_experimental_config(self):
         from qualify_tip import experimental_config
         from paired_tip import history, COUNTERS

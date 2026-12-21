@@ -1,18 +1,34 @@
 """Run an isolated loopback XRPLite against an authorized read-only reference."""
 import argparse
+from collections import Counter, deque
 from contextlib import closing
 import ipaddress
 import json
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
 import tempfile
+from threading import Thread
 import time
 
 from paired_tip import ERRORS, EXPERIMENT_FLAGS, observe, request
 
 LOCAL = "127.0.0.1"
+
+TIMEOUT = re.compile(
+    rb" InboundLedger:WRN Acquisition delayed while "
+    rb"(connecting|fetching headers|checking parent proofs|fetching transactions|committing verified data)"
+    rb" \(peer timeout\)\. Ledger ")
+
+
+def read_timeouts(stream, events):
+    """Discard log text. Keep only local receipt time and a known phase."""
+    with stream:
+        for line in stream:
+            if match := TIMEOUT.search(line):
+                events.append((time.monotonic(), match[1].decode("ascii")))
 
 
 def assessment(report, history=False):
@@ -101,9 +117,15 @@ def trial(reference, ws, seconds, history=False, relative_timings=False, experim
         if text.count("ip=" + LOCAL) != 2 or "early_header=false" not in text:
             raise ValueError("unexpected sample configuration")
         config.write_text(experimental_config(text, experiment, seconds, history))
+        trace = relative_timings and seconds == 180
+        events = deque(maxlen=512)
         proc = subprocess.Popen(["target/release/xrplite", "run", str(config)],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE if trace else subprocess.DEVNULL)
         try:
+            if trace:
+                reader = Thread(target=read_timeouts, args=(proc.stderr, events), daemon=True)
+                reader.start()
             state = "startup"
             for _ in range(90):
                 time.sleep(2)
@@ -118,9 +140,10 @@ def trial(reference, ws, seconds, history=False, relative_timings=False, experim
                     pass
             else:
                 raise RuntimeError("local warmup incomplete, last state " + state)
+            start = time.monotonic()
             result = observe(lite, reference, seconds, (stream, ws), relative_timings)
+            end = time.monotonic()
             result["qualification"] = assessment(result, history)
-            return result
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGINT)
@@ -132,6 +155,13 @@ def trial(reference, ws, seconds, history=False, relative_timings=False, experim
                     raise
             if proc.returncode:
                 raise RuntimeError("disposable node did not shut down cleanly")
+        if trace:
+            reader.join()
+            if len(events) == events.maxlen:
+                raise RuntimeError("timeout diagnostics overflow")
+            result["timeout_phases"] = dict(Counter(phase for at, phase in events if start <= at < end))
+            result["warmup_timeouts"] = sum(at < start for at, _ in events)
+        return result
 
 
 if __name__ == "__main__":

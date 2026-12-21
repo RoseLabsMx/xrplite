@@ -216,7 +216,7 @@ Use the M27 environment and an authorized independent reference. Build the relea
 | `proofs-body` | `proofs-header` plus early transaction replies |
 | `votes` | `proofs-body` plus observer batching |
 | `depth` | `proofs-body` plus deeper direct transaction replies |
-| `wait` | `depth` plus a passive wait before unstaged direct headers |
+| `wait` | `depth` plus a passive wait before unstaged direct headers and [hash selection](verification.md#requesting-a-selected-header-by-hash) from `72441a8` |
 
 Proof batching and route scoring depend on the revision. Short runs always fail the sustained qualification gate.
 
@@ -224,3 +224,7 @@ Proof batching and route scoring depend on the revision. Short runs always fail 
 python -B tools/qualify_tip.py --online --reference-host "$REFERENCE_HOST" \
   --reference "$REFERENCE_HTTP" --reference-ws "$REFERENCE_WS" --seconds 180 --experiment wait --relative-timings
 ```
+
+For a 180-second run with `--relative-timings`, the disposable runner counts `InboundLedger` peer timeout warnings by acquisition phase. `warmup_timeouts` counts warnings received before observation. `timeout_phases` covers local receipts during observation. Only a fixed set of phases is accepted and log text is discarded. Check the sum against the live timeout counter delta. Warning receipts and metrics endpoints can straddle a window boundary. Failed early preparation uses separate counters and does not trigger the live retry.
+
+Two additional diagnostics use matched notifications only. For each matched sequence, `clock_floor_ms` uses the positive part of the reference's clock lead at receipt. `after_eligible_ms` measures local receipt relative to the later of the reference receipt and the ledger timestamp on the observer clock. Compute the distribution after pairing, since the slowest arrivals and largest clock leads can be on different ledgers. Negative values can reflect earlier local receipt or clock measurement error. Clock error, network delay and rounding limit interpretation, especially with a remote candidate. Qualification always uses the full signed receipt delay in `delay_s`.

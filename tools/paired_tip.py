@@ -343,6 +343,13 @@ def streams_report(streams, pairs, relative_timings=False, measures=()):
         result["relative_ms"] = [
             [round(1000*(t-origin)), round(1000*(a[n]-t)) if n in a else None]
             for n, t in b.items()]
+        # Match each delay to its own eligibility boundary before ranking.
+        # These rounded diagnostics never enter the qualification gate.
+        matched = [(delay, max(0, lead)) for (_, delay), lead in
+                   zip(result["relative_ms"], result["close_lead_ms"], strict=True)
+                   if delay is not None]
+        result["clock_floor_ms"] = stats(floor for _, floor in matched)
+        result["after_eligible_ms"] = stats(delay-floor for delay, floor in matched)
     return result
 
 

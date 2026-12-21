@@ -131,7 +131,22 @@ class Streams(unittest.TestCase):
         self.assertEqual(result["close_lead_ms"], [1250, -500])
         self.assertEqual(result["relative_ms"], [[0, 1250], [5750, None]])
         self.assertEqual(result["delay_s"]["median"], 1.25)
+        self.assertEqual(result["clock_floor_ms"]["n"], 1)
+        self.assertEqual(result["clock_floor_ms"]["p95"], 1250)
+        self.assertEqual(result["after_eligible_ms"]["p95"], 0)
         self.assertNotIn("close_lead_ms", streams_report(streams, []))
+
+    def test_eligibility_is_paired_before_ranking(self):
+        from paired_tip import streams_report
+        e = self.event
+        streams = ([e(2, 10), e(8, 11), e(11, 12)], [e(1, 10), e(6.5, 11), e(11.25, 12)])
+        with patch("paired_tip.time.time", return_value=EPOCH+50), \
+                patch("paired_tip.time.monotonic", return_value=12):
+            result = streams_report(streams, [], True)
+        self.assertEqual(result["after_eligible_ms"]["min"], -250)
+        self.assertEqual(result["after_eligible_ms"]["p95"], 1500)
+        self.assertEqual(result["clock_floor_ms"]["p95"], 1000)
+        self.assertEqual(result["delay_s"]["p95"], 1.5)
 
     def test_subscription(self):
         from paired_tip import Event, Queue, listen
