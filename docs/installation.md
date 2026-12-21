@@ -68,7 +68,7 @@ docker run --name xrplite -p 5105:5005 -p 6106:6006 --read-only --cap-drop ALL \
   --mount type=volume,source=xrplite-data,target=/var/lib/xrplite xrplite:local
 ```
 
-Compose mounts the server sample read-only and stores data in a named volume. Stop with `docker compose -f deploy/compose.yaml down` to retain the volume. The standalone example uses a separate volume. Check from the Docker host with these commands.
+Compose mounts `deploy/xrplite.cfg` read-only and stores data in a named volume. For a [low-latency comparison](configuration.md#live-acquisition), set `low_latency=true` under `[node]` in that file and recreate the container. The bundled default is false. Keep the history setting constant between comparisons. Stop with `docker compose -f deploy/compose.yaml down` to retain the volume. The standalone example uses a separate volume. Check from the Docker host with these commands.
 
 ```sh
 curl -fsS http://127.0.0.1:5105/ -H 'Content-Type: application/json' -d '{"method":"ping"}'

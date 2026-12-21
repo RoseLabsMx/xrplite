@@ -57,12 +57,13 @@ fn sample(
         "catching up"
     };
     let net = format!(
-        "{status} with {} sessions, {} recent peers across {} subnets, {} peer failures since startup ({}). Last list refresh {}",
+        "{status} with {} sessions, {} recent peers across {} subnets, {} peer failures since startup ({}). Slow route switches {}. Last list refresh {}",
         c.traffic.sessions.load(Ordering::Relaxed),
         c.peers.recent(),
         c.peers.diversity(),
         c.peers.failures,
         c.peers.failure_summary(),
+        c.peers.slow_switches,
         c.last_refresh.map_or("pending".into(), |t| format!(
             "{}s ago",
             at.saturating_sub(t)

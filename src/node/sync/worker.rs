@@ -777,13 +777,23 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                     .fetch_add(bodies.len() as u64, Ordering::Relaxed);
                 st.prune(&mut c)?;
                 let (through, pending) = (st.through, st.pending.is_some());
+                let peak = r.session.as_mut().and_then(wire::Session::take_peak_reply);
+                let direct = !first && !pending && timing.seq == through;
+                if tuning == live::Tuning::LOW_LATENCY
+                    && direct
+                    && let (Some(addr), Some(elapsed)) = (used, peak)
+                {
+                    c.peers.direct_reply(addr, elapsed, committed);
+                }
+                let prepare_idle = tuning.idle_proofs
+                    && used.is_some_and(|addr| c.peers.idle_proof_ready(addr, committed));
                 drop(c);
                 drop(state);
                 let released = Instant::now();
                 if !pending {
                     traffic.notifications.publish();
                 }
-                if !first && !pending && timing.seq == through {
+                if direct {
                     parent_cache = bodies.last().and_then(|a| {
                         let h = &a.body.header;
                         proofs
@@ -791,14 +801,9 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                             .ok()
                             .map(|registry| (h.hash(), registry))
                     });
-                    if tuning.idle_proofs
+                    if prepare_idle
                         && parent_cache.is_none()
                         && let Some(last) = bodies.last()
-                        && let Some(addr) = r
-                            .session
-                            .as_ref()
-                            .and_then(|s| s.stream.get_ref().0.peer_addr().ok())
-                        && collect()?.peers.idle_proof_ready(addr, released)
                     {
                         idle = Some(IdleProof {
                             parent: xrplite::RawLedgerHeader::try_from(

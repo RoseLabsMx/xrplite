@@ -572,6 +572,9 @@ pub use preclose::Preclose;
 pub struct Session {
     preclose: Option<Preclose>,
     responses: [ResponseWindow; 3],
+    // Consumed once per live batch. Many requests for one large tree
+    // must never count as several consecutive slow ledgers.
+    peak_reply: Option<Duration>,
     connection: Option<Connection>,
     pub stream: peer::Stream,
     pub deadline: Instant,
@@ -590,6 +593,7 @@ impl Session {
         Self {
             stream,
             responses: Default::default(),
+            peak_reply: None,
             preclose: None,
             connection: None,
             deadline,
@@ -619,8 +623,12 @@ impl Session {
             {
                 conn.0.acquisition.live_tx_replies.fetch_add(1, Relaxed);
             }
+            self.peak_reply = self.peak_reply.max(Some(elapsed));
             window.observe(elapsed)
         }
+    }
+    pub fn take_peak_reply(&mut self) -> Option<Duration> {
+        self.peak_reply.take()
     }
     // Estimate one base, transaction and state round on the same TLS
     // session. Connection, idle, pacing and commit time do not enter it.

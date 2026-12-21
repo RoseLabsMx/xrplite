@@ -359,8 +359,37 @@ pub enum Role {
     Other,
 }
 
+const SLOW_WINDOW: Duration = Duration::from_secs(30);
+#[derive(Default)]
+struct SlowReplies {
+    count: u8,
+    last: Option<Instant>,
+}
+impl SlowReplies {
+    fn active(&self, at: Instant) -> bool {
+        self.count >= 3
+            && self
+                .last
+                .is_some_and(|t| at.saturating_duration_since(t) < SLOW_WINDOW)
+    }
+    fn record(&mut self, elapsed: Duration, at: Instant) {
+        if elapsed < Duration::from_millis(500) {
+            *self = Self::default();
+            return;
+        }
+        if self
+            .last
+            .is_none_or(|t| at.saturating_duration_since(t) >= SLOW_WINDOW)
+        {
+            self.count = 0;
+        }
+        self.count = self.count.saturating_add(1);
+        self.last = Some(at);
+    }
+}
 struct Quality {
     live_cost: Option<(Instant, u64)>,
+    slow: SlowReplies,
     live_timeout_until: Option<Instant>,
     idle_proof_after: Instant,
     busy_until: Instant,
@@ -376,6 +405,8 @@ pub struct Book {
     quality: BTreeMap<SocketAddr, Quality>,
     pub failures: u64,
     pub live_switches: u64,
+    pub slow_switches: u64,
+    slow_switch: Option<Instant>,
     by_role: [u64; 6],
     live_timeouts: u64,
     busy_responses: u64,
@@ -470,6 +501,11 @@ impl Book {
             q.live_cost = cost.map(|ms| (Instant::now(), ms));
         }
     }
+    pub fn direct_reply(&mut self, addr: SocketAddr, elapsed: Duration, at: Instant) {
+        if let Some(q) = self.quality.get_mut(&addr) {
+            q.slow.record(elapsed, at);
+        }
+    }
     // Losing an idle reply retires the socket, not the signed parent. Suppress
     // speculation on this route even if ordinary work succeeds during recovery.
     pub fn idle_proof_failed(
@@ -504,7 +540,13 @@ impl Book {
                 .then_some(cost)
         };
         let current = warm.and_then(measured);
-        let (preferred, faster, _) = (0..seeds.len())
+        let slow = |a| self.quality.get(&a).is_some_and(|q| q.slow.active(at));
+        let replace_slow = warm.is_some_and(slow)
+            && excluded.is_none()
+            && self
+                .slow_switch
+                .is_none_or(|t| at.saturating_duration_since(t) >= SLOW_WINDOW);
+        let (preferred, faster, replacement, _) = (0..seeds.len())
             .map(|i| (i + cursor) % seeds.len())
             .filter(|&i| excluded.is_none_or(|a| a.ip() != seeds[i].ip()))
             .filter(|&i| self.quality.get(&seeds[i]).is_none_or(|q| q.retry <= at))
@@ -535,27 +577,43 @@ impl Book {
                     .is_some_and(|until| until > at);
                 let recovering = !self.idle_proof_ready(a, at);
                 let sample = measured(a);
-                // Require a fresh, near-tip advertisement and enough estimated
-                // savings to pay for reconnecting. Never probe an unknown peer.
+                let delayed = slow(a);
+                // Healthy warm sessions still require a measured advantage.
                 let faster = rank == 0
                     && !recent_timeout
                     && !recovering
+                    && !delayed
                     && sample
                         .zip(current)
                         .is_some_and(|(ms, old)| ms.saturating_add(300) < old);
+                // After repeated slow replies, allow an unmeasured reserved
+                // route for the next normal operation. Never dial to sample.
+                let replacement = replace_slow
+                    && rank != 2
+                    && !recent_timeout
+                    && !recovering
+                    && !delayed
+                    && self.quality.get(&a).is_none_or(|q| q.failures == 0)
+                    && sample.zip(current).is_none_or(|(ms, old)| ms < old);
                 let score = (
                     rank == 2,
                     !faster,
+                    !replacement,
                     Some(a) != warm,
                     recent_timeout,
                     recovering,
+                    delayed,
                     rank,
                     sample.unwrap_or(cost),
                 );
-                (i, faster, score)
+                (i, faster, replacement, score)
             })
-            .min_by_key(|&(_, _, score)| score)?;
-        if faster {
+            .min_by_key(|&(_, _, _, score)| score)?;
+        if replacement {
+            self.slow_switch = Some(at);
+            self.slow_switches = self.slow_switches.saturating_add(1);
+        }
+        if faster || replacement {
             self.live_switches = self.live_switches.saturating_add(1);
         }
         Some(preferred)
@@ -604,6 +662,7 @@ impl Book {
         let now = Instant::now();
         let q = self.quality.entry(a).or_insert(Quality {
             live_cost: None,
+            slow: SlowReplies::default(),
             live_timeout_until: None,
             idle_proof_after: now,
             busy_until: now,
@@ -752,6 +811,83 @@ fn idle_proof_failure_suppresses_only_speculation_on_that_peer() {
     assert_eq!(b.live_route(&seeds, 0, 30, None, None), Some(1));
     assert_eq!(b.live_route(&[a], 0, 30, None, None), Some(0));
     assert_eq!(b.live_route(&seeds, 0, 30, None, Some(a)), Some(0));
+}
+#[test]
+fn slow_replies_require_recent_repetition_and_clear_on_recovery() {
+    let mut replies = SlowReplies::default();
+    let start = Instant::now();
+    let slow = Duration::from_millis(500);
+    for _ in 0..2 {
+        replies.record(slow, start);
+        assert!(!replies.active(start));
+    }
+    let at = start + SLOW_WINDOW;
+    replies.record(slow, at);
+    assert!(!replies.active(at));
+    replies.record(slow, at);
+    replies.record(slow, at);
+    assert!(replies.active(at));
+    assert!(!replies.active(at + SLOW_WINDOW));
+    replies.record(Duration::from_millis(499), at);
+    assert!(!replies.active(at));
+}
+
+#[test]
+fn persistent_delay_can_move_normal_work_once_without_probing() {
+    let mut b = Book::default();
+    let seeds = ["1.1.1.1:1", "8.8.8.8:1", "9.9.9.9:1"].map(|a| a.parse().unwrap());
+    let [a, other, _] = seeds;
+    let warm = Some(a);
+    let delay = Duration::from_millis(600);
+    b.result(a, Role::Live, None, delay);
+    for _ in 0..2 {
+        b.direct_reply(a, delay, Instant::now());
+        assert_eq!(b.live_route(&seeds, 0, 30, None, warm), Some(0));
+    }
+    b.direct_reply(a, delay, Instant::now());
+    assert_eq!(b.live_route(&[a], 0, 30, None, warm), Some(0));
+    assert_eq!(b.live_route(&seeds[..2], 0, 30, Some(other), warm), Some(0));
+    b.range(other, 1, 27);
+    assert_eq!(b.live_route(&seeds[..2], 0, 30, None, warm), Some(0));
+    b.range(other, 1, 30);
+    assert_eq!(b.live_switches, 0);
+    assert_eq!(b.live_route(&seeds, 0, 30, None, warm), Some(1));
+    assert_eq!((b.live_switches, b.slow_switches, b.failures), (1, 1, 0));
+    b.result(other, Role::Live, None, delay);
+    for _ in 0..3 {
+        b.direct_reply(other, delay, Instant::now());
+    }
+    // The third endpoint remains available, but no immediate second change.
+    assert_eq!(b.live_route(&seeds, 0, 30, None, Some(other)), Some(1));
+    b.slow_switch = Some(Instant::now() - SLOW_WINDOW);
+    assert_eq!(b.live_route(&seeds, 0, 30, None, Some(other)), Some(2));
+}
+
+#[test]
+fn slow_peer_preference_respects_cooldown_and_measured_cost() {
+    let mut b = Book::default();
+    let seeds = ["1.1.1.1:1", "8.8.8.8:1"].map(|a| a.parse().unwrap());
+    let [a, other] = seeds;
+    for addr in seeds {
+        b.result(addr, Role::Live, None, Duration::from_millis(50));
+        b.range(addr, 1, 30);
+    }
+    for _ in 0..3 {
+        b.direct_reply(a, Duration::from_millis(750), Instant::now());
+    }
+    b.live_sample(a, Some(650));
+    b.live_sample(other, Some(900));
+    assert_eq!(b.live_route(&seeds, 0, 30, None, Some(a)), Some(0));
+    b.live_sample(other, Some(100));
+    b.result(other, Role::Live, Some(&wire::Timeout), Duration::ZERO);
+    assert_eq!(b.live_route(&seeds, 0, 30, None, Some(a)), Some(0));
+    b.result(other, Role::Other, None, Duration::ZERO);
+    assert_eq!(b.live_route(&seeds, 0, 30, None, Some(a)), Some(0));
+    b.result(other, Role::Live, None, Duration::ZERO);
+    b.idle_proof_failed(other, &wire::Timeout, Duration::ZERO);
+    b.result(other, Role::Live, None, Duration::ZERO);
+    assert_eq!(b.live_route(&seeds, 0, 30, None, Some(a)), Some(0));
+    assert_eq!(b.live_switches, 0);
 }
 #[test]
 fn warm_route_requires_a_measured_advantage_to_switch() {
