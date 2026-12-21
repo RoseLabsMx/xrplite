@@ -322,6 +322,11 @@ def streams_report(streams, pairs, relative_timings=False, measures=()):
                   unmatched_lite=len(a)-len(delays))
     if relative_timings:
         # Emit no absolute timestamps, endpoint information or ledger identifiers.
+        # Map monotonic receipts to the observer's XRPL clock. This estimate
+        # explains possible deferrals without subtracting them from delay.
+        offset = time.time() - time.monotonic() - EPOCH
+        result["close_lead_ms"] = [round(1000*(closes[n] - (t + offset)))
+                                   for n, t in b.items()]
         origin = next(iter(b.values()), measures[0][0] if measures else 0)
         if measures:
             baseline = measures[0][1]["history_committed_total"]

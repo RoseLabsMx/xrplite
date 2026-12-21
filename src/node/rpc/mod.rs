@@ -42,6 +42,7 @@ pub struct Subscription {
     binary: bool,
     cursor: u32,
     v2: bool,
+    waiting_at: Option<u32>,
 }
 
 // RPC tests load a signed, time-limited fixture from a fixed epoch.
@@ -651,11 +652,13 @@ fn notifications_at(
     sub: &mut Subscription,
     clock: impl FnOnce() -> Result<u32>,
 ) -> Result<Vec<Value>> {
+    sub.waiting_at = None;
     if !sub.ledger && !sub.tx {
         return Ok(vec![]);
     }
     let mut state = lock(s)?;
     let (st, view) = available(&mut state, clock)?;
+    sub.waiting_at = view.waiting.then_some(view.at);
     let r = &view.range;
     let n = *r.end();
     if view.waiting && !view.latest {
@@ -1191,6 +1194,7 @@ fn future_close_preserves_cursor_without_publishing() {
                 .is_empty()
         );
         assert_eq!(sub.cursor, n - 1);
+        assert_eq!(sub.waiting_at, Some(close - ahead));
     }
     assert!(notifications_at(&state, &mut sub, || Ok(close - 6)).is_err());
     assert!(notifications_at(&state, &mut sub, || Ok(close + 31)).is_err());
@@ -1198,6 +1202,7 @@ fn future_close_preserves_cursor_without_publishing() {
     assert!(notifications_at(&state, &mut sub, || Ok(close - 1)).is_err());
     lock(&state).unwrap().native.as_mut().unwrap().pending = None;
     let events = notifications_at(&state, &mut sub, || Ok(close)).unwrap();
+    assert_eq!(sub.waiting_at, None);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["ledger_index"], n);
     assert_eq!(sub.cursor, n);

@@ -373,6 +373,37 @@ impl Write for Client {
         self.stream.flush()
     }
 }
+// A guarded future close becomes eligible only on a whole-second boundary.
+// This timer only wakes the loop. notifications() checks the full view again.
+fn notification_wait(waiting_at: Option<u32>, utc: impl FnOnce() -> Option<Duration>) -> Duration {
+    let maintenance = Duration::from_millis(300);
+    let Some(at) = waiting_at else {
+        return maintenance;
+    };
+    let Some(now) = utc() else { return maintenance };
+    let boundary = Duration::from_secs(946684800 + u64::from(at) + 1);
+    boundary
+        .saturating_sub(now)
+        .clamp(Duration::from_millis(1), maintenance)
+}
+
+#[test]
+fn deferred_notification_wakes_at_next_second() {
+    let wait =
+        |ms: u64| notification_wait(Some(10), || Some(Duration::from_millis(946684810000 + ms)));
+    assert_eq!(wait(10), Duration::from_millis(300));
+    assert_eq!(wait(984), Duration::from_millis(16));
+    assert_eq!(wait(1001), Duration::from_millis(1));
+    assert_eq!(
+        notification_wait(Some(10), || None),
+        Duration::from_millis(300)
+    );
+    assert_eq!(
+        notification_wait(None, || unreachable!()),
+        Duration::from_millis(300)
+    );
+}
+
 fn ws(
     stream: Timed,
     state: &Shared,
@@ -416,7 +447,10 @@ fn ws(
     let mut sub = rpc::Subscription::default();
     let mut count = 0;
     while Instant::now() < until && count < 4096 && !stop.load(Ordering::Relaxed) {
-        socket.get_mut().stream.1 = Instant::now() + Duration::from_millis(300);
+        let wait = notification_wait(sub.waiting_at, || {
+            SystemTime::now().duration_since(UNIX_EPOCH).ok()
+        });
+        socket.get_mut().stream.1 = Instant::now() + wait;
         let msg = socket.read();
         socket.get_mut().stream.1 = Instant::now() + Duration::from_secs(5);
         match msg {
