@@ -128,7 +128,7 @@ fn recover(
         let h = header.ok_or("no pack header")?;
         h.check_hash(expected)?;
         expected = h.parent_hash();
-        let body = rows_cached(h, None, nodes, |ids| {
+        let body = rows_cached(h, None, nodes, 0, |ids| {
             require(seq == n, "incomplete suffix")?;
             supplement.take().ok_or("pack supplement limit")?(ids)
         });

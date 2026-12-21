@@ -411,11 +411,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                             && c.peers.early_route(addr, n)
                         {
                             let body = staging.attempted == Some(n);
-                            if !body
-                                || (c.early_body
-                                    && c.peers.recently_serves(addr, n)
-                                    && staging.can_prepare(Instant::now()))
-                            {
+                            if !body || (c.early_body && staging.can_prepare(Instant::now())) {
                                 early = Some((n, hash, addr, parent.hash(), body));
                             }
                         }
@@ -478,9 +474,8 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             && repair.is_none()
             && !join
             && let Some((n, hash, addr, parent, body)) = early
-            // A header may overlap vote collection before the first parent
-            // probe. The following pass reselects work and rechecks support.
-            && (!body || probe.is_none())
+            // Preparation can precede the probe only while a normal
+            // acquisition is not ready. Reselect after each single request.
             && let Some(session) = r.session.as_mut()
         {
             let start = Instant::now();

@@ -182,7 +182,7 @@ pub struct Base {
     pub header: RawLedgerHeader,
     pub state: Option<Vec<u8>>,
     tx: Option<Vec<u8>>,
-    prepared: Option<Vec<Vec<u8>>>,
+    prepared: Option<Nodes>,
 }
 fn checked(node: Option<&Vec<u8>>, kind: u32, root: Hash) -> Option<Vec<u8>> {
     let node = node?;
@@ -238,12 +238,13 @@ fn rows(
     seed: Option<Vec<u8>>,
     fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>,
 ) -> Result<Ledger> {
-    rows_cached(header, seed, Nodes::new(), fetch)
+    rows_cached(header, seed, Nodes::new(), 0, fetch)
 }
 fn rows_cached(
     header: RawLedgerHeader,
     seed: Option<Vec<u8>>,
     mut cache: Nodes,
+    mut rounds: usize,
     mut fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>,
 ) -> Result<Ledger> {
     let root = *header.transaction_root().as_bytes();
@@ -260,7 +261,6 @@ fn rows_cached(
         cache.insert(root, node);
     }
     let mut seen = BTreeSet::new();
-    let mut rounds = 0;
     while let Some(&(id, hash)) = todo.front() {
         require(
             seen.len() < 131072 && seen.insert(hash),
@@ -358,20 +358,22 @@ impl Base {
         let nodes = fetch(&ids)?;
         require(nodes.len() <= 65536, "early node count")?;
         let mut left = 8usize * 1024 * 1024;
-        let mut found = false;
-        for node in &nodes {
+        let mut prepared = Nodes::new();
+        for node in nodes {
             left = left.checked_sub(node.len()).ok_or("early node bytes")?;
-            found |= node_hash(1, node)? == expected;
+            prepared.insert(node_hash(1, &node)?, node);
         }
-        require(found, "missing early branch")?;
-        self.prepared = Some(nodes);
+        require(prepared.contains_key(&expected), "missing early branch")?;
+        self.prepared = Some(prepared);
         Ok(())
     }
-    fn finish(mut self, mut fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>) -> Result<Ledger> {
-        rows(self.header, self.tx, |ids| match self.prepared.take() {
-            Some(nodes) => Ok(nodes),
-            None => fetch(ids),
-        })
+    fn finish(self, fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>) -> Result<Ledger> {
+        // Only node indexing moves earlier. Count the speculative round and
+        // still traverse from the exact root, check leaves and rebuild the set.
+        match self.prepared {
+            Some(nodes) => rows_cached(self.header, self.tx, nodes, 1, fetch),
+            None => rows(self.header, self.tx, fetch),
+        }
     }
 }
 pub struct Paths(pub Vec<Vec<u8>>, pub Vec<Vec<u8>>);
@@ -673,6 +675,8 @@ fn public_ledger() {
     };
     assert!(bad.prepare_with(|_| Ok(vec![nodes[0].clone()])).is_err());
     assert!(!bad.prepared());
+    bad.prepare_with(|_| Ok(vec![seed.clone()])).unwrap();
+    assert!(bad.finish(|_| Ok(Vec::new())).is_err());
     let seeded = rows(h(), Some(seed), |ids| {
         assert!(ids.iter().all(|id| id[32] == 1));
         Ok(nodes[..nodes.len() - 1].to_vec())
