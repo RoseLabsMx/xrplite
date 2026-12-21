@@ -581,7 +581,7 @@ impl Session {
     pub fn pacing_ready(&self) -> bool {
         Instant::now() >= self.next_request
     }
-    pub fn begin_early_body(&mut self) {
+    pub fn begin_early(&mut self) {
         self.deadline = Instant::now() + Duration::from_millis(750);
         self.stream.get_mut().1 = self.deadline;
     }

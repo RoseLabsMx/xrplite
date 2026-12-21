@@ -417,6 +417,13 @@ impl Book {
             .get(&addr)
             .is_some_and(|q| q.failures == 0 && q.retry <= Instant::now())
     }
+    // Status ranges can lag a signed successor by one close. This is only
+    // a scheduling hint for a bounded header request on an existing route.
+    pub fn early_route(&self, addr: SocketAddr, n: u32) -> bool {
+        self.recently_serves(addr, n)
+            || n.checked_sub(1)
+                .is_some_and(|parent| self.recently_serves(addr, parent))
+    }
     pub fn providers(&self, seq: u32) -> usize {
         let now = Instant::now();
         self.ranges
@@ -653,6 +660,20 @@ impl Book {
             .filter(|(_, s)| s.len() >= 2)
             .map(|(addr, _)| *addr)
     }
+}
+#[test]
+fn early_header_requires_a_recent_healthy_route() {
+    let mut b = Book::default();
+    let addr = "1.1.1.1:1".parse().unwrap();
+    b.range(addr, 10, 12);
+    assert!(!b.early_route(addr, 13));
+    b.result(addr, Role::Live, None, Duration::from_millis(10));
+    assert!(b.early_route(addr, 12));
+    assert!(b.early_route(addr, 13));
+    assert!(!b.recently_serves(addr, 13));
+    assert!(!b.early_route(addr, 14));
+    b.result(addr, Role::Live, Some(&wire::Timeout), Duration::ZERO);
+    assert!(!b.early_route(addr, 13));
 }
 #[test]
 fn scoring_and_recovery() {

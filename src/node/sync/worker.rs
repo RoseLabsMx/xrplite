@@ -396,7 +396,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                         .filter(|(h, _)| *h == parent.hash())
                         .map(|(_, d)| d);
                     batch = c.successor(st.through, at, Some(known.unwrap_or(&empty)));
-                    if known.is_some_and(|set| set.is_empty())
+                    if known.is_none_or(|set| set.is_empty())
                         && at.abs_diff(parent.close_time()) <= 10
                     {
                         eligible = c.early_target(st.through, at);
@@ -407,12 +407,13 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                             && let Some(session) =
                                 r.session.as_ref().filter(|s| s.work == Some(Work::Live))
                             && let Ok(addr) = session.stream.get_ref().0.peer_addr()
-                            && c.peers.recently_serves(addr, n)
+                            && session.pacing_ready()
+                            && c.peers.early_route(addr, n)
                         {
                             let body = staging.attempted == Some(n);
                             if !body
                                 || (c.early_body
-                                    && session.pacing_ready()
+                                    && c.peers.recently_serves(addr, n)
                                     && staging.can_prepare(Instant::now()))
                             {
                                 early = Some((n, hash, addr, parent.hash(), body));
@@ -476,8 +477,10 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             && !first
             && repair.is_none()
             && !join
-            && probe.is_none()
             && let Some((n, hash, addr, parent, body)) = early
+            // A header may overlap vote collection before the first parent
+            // probe. The following pass reselects work and rechecks support.
+            && (!body || probe.is_none())
             && let Some(session) = r.session.as_mut()
         {
             let start = Instant::now();
@@ -489,7 +492,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 {
                     staging.body_after = Some(start + Duration::from_secs(30));
                     traffic.early_body_attempts.fetch_add(1, Ordering::Relaxed);
-                    session.begin_early_body();
+                    session.begin_early();
                     if let Err(e) = b.prepare(session) {
                         staging.body_after = Some(start + Duration::from_secs(60));
                         r.session = None;
@@ -509,7 +512,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             }
             staging.attempted = Some(n);
             traffic.early_attempts.fetch_add(1, Ordering::Relaxed);
-            session.begin_live();
+            session.begin_early();
             match acquire::base(session, n).and_then(|b| {
                 require(
                     b.header.hash() == hash && b.header.parent_hash() == parent,
@@ -517,7 +520,10 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 )?;
                 Ok(b)
             }) {
-                Ok(b) => staging.ready = Some((start, b)),
+                Ok(b) => {
+                    session.begin_live();
+                    staging.ready = Some((start, b));
+                }
                 Err(e) => {
                     r.session = None;
                     collect()?
