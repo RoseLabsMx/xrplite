@@ -32,6 +32,7 @@ Paths must not contain parent traversal or symlink components. Keep the node, gu
 | `preclose_cache` | false | Experimental in-memory reuse of transaction bytes already received while idle. No extra requests. Restart to change. |
 | `early_body` | false | Requires `early_header=true`. Allow one early transaction tree request at most every 30 seconds. Restart to change. |
 | `observer_batches` | false | Experimentally group consecutive observer validation frames for the existing guarded journal. Restart to change. |
+| `direct_wait` | false | Allow one passive wait up to 90 ms for a peer announcement on the first direct acquisition attempt. Restart to change. |
 | `deep_live` | false | Request one extra transaction tree level on ordinary direct successors with a base root. Restart to change. |
 | `idle_proofs` | false | Experimental parent proof preparation on the idle live route. See [bounds](architecture.md). Restart to change. |
 | `early_header` | false | Experimental single early successor header on a warm live connection. See [safeguards](m27.md). Restart to change. |

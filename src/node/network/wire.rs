@@ -657,7 +657,7 @@ impl Session {
             .take()
             .filter(|_| self.work == Some(Work::Live))
     }
-    // Drain the same live socket once before speculating. Never send
+    // Drain the same live socket once before a scheduling decision. Never send
     // another request or let unrelated frames renew this deadline.
     pub fn await_announcement(&mut self, n: u32, hash: &[u8; 32]) -> Result<()> {
         let until = Instant::now() + Duration::from_millis(90);

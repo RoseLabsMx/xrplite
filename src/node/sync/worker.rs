@@ -376,6 +376,26 @@ fn idle_proof_budget_expires() {
 
 mod history;
 use history::backfill;
+#[derive(Default)]
+struct DirectWait(Option<u32>);
+impl DirectWait {
+    fn start(&mut self, seq: u32, failures: u32, announced: bool) -> bool {
+        if failures != 0 || announced || self.0 == Some(seq) {
+            return false;
+        }
+        self.0 = Some(seq);
+        true
+    }
+}
+#[test]
+fn direct_wait_never_repeats_or_delays_an_alternate() {
+    let mut wait = DirectWait::default();
+    assert!(!wait.start(42, 0, true));
+    assert!(wait.start(43, 0, false));
+    assert!(!wait.start(43, 0, false));
+    assert!(!wait.start(44, 1, false));
+    assert!(wait.start(45, 0, false));
+}
 fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Result<()> {
     let live = r.live.clone();
     let collect = || live.lock().map_err(|_| "collector");
@@ -384,6 +404,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
     let preclose = collect()?.preclose_cache;
     let idle_proofs = collect()?.idle_proofs;
     let deep_live = collect()?.deep_live;
+    let mut direct_wait = collect()?.direct_wait.then(DirectWait::default);
     let mut idle: Option<IdleProof> = None;
     let mut listened = None;
     let mut staging = acquire::Staging::default();
@@ -573,6 +594,31 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
             continue;
         }
         staging.retain(eligible, Instant::now());
+        // A peer can still be closing the ledger after local quorum. Give
+        // the warm route one bounded read, then reselect even on silence.
+        if !first
+            && !join
+            && repair.is_none()
+            && staging.ready.is_none()
+            && let Some(wait) = &mut direct_wait
+            && let Some(&[(n, hash)]) = batch.as_deref()
+            && let Some(session) = r.session.as_mut().filter(|s| s.work == Some(Work::Live))
+            && wait.start(n, failures, session.stats.announced(n, hash.as_bytes()))
+        {
+            let addr = session.stream.get_ref().0.peer_addr()?;
+            let start = Instant::now();
+            let metrics = &traffic.acquisition;
+            metrics.direct_waits.fetch_add(1, Ordering::Relaxed);
+            if let Err(e) = session.await_announcement(n, hash.as_bytes()) {
+                r.session = None;
+                collect()?
+                    .peers
+                    .result(addr, Role::Idle, Some(e.as_ref()), start.elapsed());
+            } else if session.stats.announced(n, hash.as_bytes()) {
+                metrics.direct_announcements.fetch_add(1, Ordering::Relaxed);
+            }
+            continue;
+        }
         // At most one base request per successor, only on the already warm
         // writer. Never reconnect, retry or start an alternate for speculation.
         if batch.is_none()

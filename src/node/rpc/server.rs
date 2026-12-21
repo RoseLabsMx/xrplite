@@ -74,6 +74,11 @@ fn metrics(state: &Shared) -> Result<String> {
     if let Some(live) = &s.authority {
         let c = live.lock().map_err(|_| "live evidence lock")?;
         traffic = Some(c.traffic.clone());
+        writeln!(
+            out,
+            "xrplite_direct_wait_enabled {}",
+            u8::from(c.direct_wait)
+        )?;
         writeln!(out, "xrplite_deep_live_enabled {}", u8::from(c.deep_live))?;
         writeln!(
             out,
@@ -842,7 +847,48 @@ fn bounded_acquisition_scrape() {
     assert!(scrape.contains("xrplite_history_active 0\n"));
     assert!(scrape.contains("xrplite_repair_committed_total 0\n"));
     assert!(scrape.contains("xrplite_live_attempts_total 0\n"));
-    assert!(scrape.len() + 20 * scrape.lines().count() + 1024 < 12288);
+    assert!(scrape.contains("xrplite_first_retained "));
+    assert!(scrape.contains("xrplite_list_refresh_age_seconds "));
+    assert!(scrape.contains("xrplite_direct_wait_enabled 0\n"));
+    assert!(scrape.contains("xrplite_direct_waits_total 0\n"));
+    assert!(scrape.contains("xrplite_direct_announcements_total 0\n"));
+    // Account for the maximum rendered decimal width, replacing the
+    // fixture value. Durations can exceed u64 once scaled to ms or us.
+    let mut worst = 0;
+    for line in scrape.lines() {
+        let (key, value) = line.split_once(' ').unwrap();
+        let width = match key.strip_prefix("xrplite_").unwrap() {
+            "observer_quarantined" | "lists_ready" | "history_paused" | "join_pending" => 1,
+            k if k.ends_with("_enabled") => 1,
+            "network_id"
+            | "unanchored_hint"
+            | "bodies_through"
+            | "first_retained"
+            | "list_refresh_age_seconds"
+            | "direct_latest_sequence"
+            | "direct_slowest_sequence" => 10,
+            "direct_samples" | "direct_support_samples" => 3, // 256-slot window
+            k if k.starts_with("direct_") && k.ends_with("_us") => {
+                Duration::MAX.as_micros().to_string().len()
+            }
+            k if k.starts_with("direct_") && k.contains("_ms_p") || k == "history_stalled_ms" => {
+                Duration::MAX.as_millis().to_string().len()
+            }
+            _ => 20,
+        };
+        assert!(
+            value.len() <= width && value.bytes().all(|b| b.is_ascii_digit()),
+            "{key}"
+        );
+        worst += key.len() + width + 2; // space and newline
+    }
+    // Reserve the periodic resource and history progress block as before.
+    eprintln!("Maximum metrics size with reserve {} bytes", worst + 1024);
+    assert!(
+        worst + 1024 < 12288,
+        "maximum scrape with reserve {}",
+        worst + 1024
+    );
 }
 
 #[test]

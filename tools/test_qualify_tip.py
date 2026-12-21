@@ -33,6 +33,10 @@ class Qualification(unittest.TestCase):
         self.assertIn("deep_live=true", config)
         self.assertIn("observer_batches=false", config)
         self.assertEqual(config.count("=true"), 4)
+        config = experimental_config(deep + "\ndirect_wait=false", "wait", 180, False)
+        self.assertIn("direct_wait=true", config)
+        self.assertIn("observer_batches=false", config)
+        self.assertEqual(config.count("=true"), 5)
         for seconds, loaded in [(3600, False), (180, True)]:
             with self.assertRaises(ValueError):
                 experimental_config(text, "cache", seconds, loaded)

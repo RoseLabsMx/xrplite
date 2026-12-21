@@ -14,6 +14,7 @@ struct Settings {
     xrpla: Option<network::xrpla::Config>,
     metrics: bool,
     observer_batches: bool,
+    direct_wait: bool,
     deep_live: bool,
     idle_proofs: bool,
     early_header: bool,
@@ -184,6 +185,9 @@ fn parse(
     let observer_batches = node
         .remove("observer_batches")
         .map_or(Ok(false), |v| v.parse::<bool>())?;
+    let direct_wait = node
+        .remove("direct_wait")
+        .map_or(Ok(false), |v| v.parse::<bool>())?;
     let deep_live = node
         .remove("deep_live")
         .map_or(Ok(false), |v| v.parse::<bool>())?;
@@ -270,6 +274,7 @@ fn parse(
         report_seconds,
         metrics,
         observer_batches,
+        direct_wait,
         deep_live,
         idle_proofs,
         early_header,
@@ -428,6 +433,7 @@ fn default_rpc_listeners() {
         let (cfg, _) = load(&file).unwrap();
         assert!(cfg.optional_history);
         assert!(!cfg.observer_batches);
+        assert!(!cfg.direct_wait);
         assert!(!cfg.deep_live);
         assert!(!cfg.idle_proofs);
         assert!(!cfg.early_header);
@@ -508,6 +514,7 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
     }
     let (chain, mut c) = chain::Chain::open(p.clone(), log)?;
     c.observer_batches = cfg.observer_batches;
+    c.direct_wait = cfg.direct_wait;
     c.deep_live = cfg.deep_live;
     c.idle_proofs = cfg.idle_proofs;
     c.early_header = cfg.early_header;

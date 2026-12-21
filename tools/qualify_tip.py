@@ -63,6 +63,7 @@ def assessment(report, history=False):
 
 
 EXPERIMENTS = {
+    "wait": ("direct_wait", "deep_live", "idle_proofs", "early_header", "early_body"),
     "depth": ("deep_live", "idle_proofs", "early_header", "early_body"),
     "votes": ("observer_batches", "idle_proofs", "early_header", "early_body"),
     "proofs": ("idle_proofs",),

@@ -16,6 +16,7 @@ struct Round {
 }
 pub struct Collector {
     pub observer_batches: bool,
+    pub direct_wait: bool,
     pub deep_live: bool,
     pub idle_proofs: bool,
     pub early_header: bool,
@@ -50,6 +51,7 @@ impl Collector {
             history,
             rounds: BTreeMap::new(),
             observer_batches: false,
+            direct_wait: false,
             deep_live: false,
             idle_proofs: false,
             early_header: false,
