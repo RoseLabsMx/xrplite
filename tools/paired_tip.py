@@ -243,7 +243,7 @@ def report(pairs, measures=(), max_age=30):
                    for i, name in enumerate(("lite", "reference"))})
 
 
-def listen(endpoint, stop, sink):
+def listen(endpoint, stop, sink, clock_offsets=None):
     delay = 5
     while not stop.is_set():
         try:
@@ -252,6 +252,9 @@ def listen(endpoint, stop, sink):
                 for at, raw in stream:
                     if stop.is_set():
                         return
+                    if clock_offsets is not None and not ack:
+                        # Capture alongside the receipt, before decoding or queuing.
+                        clock_offsets[at] = time.time() - time.monotonic() - EPOCH
                     obj = decode(raw)
                     tag = message(obj)[0]
                     require(tag == (b"A" if ack else b"C"))
@@ -277,7 +280,7 @@ def listen(endpoint, stop, sink):
             delay = min(delay*2, 60)
 
 
-def streams_report(streams, pairs, relative_timings=False, measures=()):
+def streams_report(streams, pairs, relative_timings=False, measures=(), clock_offsets=None):
     seen, closes = {}, {}
     arrivals, health = [], []
     for _, a, b in pairs:
@@ -325,8 +328,13 @@ def streams_report(streams, pairs, relative_timings=False, measures=()):
         # Emit no absolute timestamps, endpoint information or ledger identifiers.
         # Map monotonic receipts to the observer's XRPL clock. This estimate
         # explains possible deferrals without subtracting them from delay.
-        offset = time.time() - time.monotonic() - EPOCH
-        result["close_lead_ms"] = [round(1000*(closes[n] - (t + offset)))
+        # Offline callers may only have the original monotonic events.
+        if clock_offsets is None:
+            clock_offsets = dict.fromkeys(b.values(), time.time() - time.monotonic() - EPOCH)
+        elif b:
+            offsets = [clock_offsets[t] for t in b.values()]
+            result["clock_offset_range_ms"] = round(1000*(max(offsets)-min(offsets)))
+        result["close_lead_ms"] = [round(1000*(closes[n] - (t + clock_offsets[t])))
                                    for n, t in b.items()]
         origin = next(iter(b.values()), measures[0][0] if measures else 0)
         if measures:
@@ -387,8 +395,10 @@ def diagnostics(report):
 def observe(lite, reference, seconds, sockets=(), relative_timings=False):
     stop = Event()
     queues = [Queue(maxsize=8192) for _ in sockets]
-    for endpoint, sink in zip(sockets, queues):
-        Thread(target=listen, args=(endpoint, stop, sink), daemon=True).start()
+    clock_offsets = {} if relative_timings else None
+    for i, (endpoint, sink) in enumerate(zip(sockets, queues)):
+        Thread(target=listen, args=(endpoint, stop, sink, clock_offsets if i == 1 else None),
+               daemon=True).start()
     try:
         pairs, measures = polls(lite, reference, seconds)
     finally:
@@ -399,7 +409,7 @@ def observe(lite, reference, seconds, sockets=(), relative_timings=False):
     if sockets:
         require(not any(q.full() for q in queues))
         events = [[q.get_nowait() for _ in range(q.qsize())] for q in queues]
-        result["streams"] = streams_report(events, pairs, relative_timings, measures)
+        result["streams"] = streams_report(events, pairs, relative_timings, measures, clock_offsets)
     result["diagnostics"] = diagnostics(result)
     return result
 

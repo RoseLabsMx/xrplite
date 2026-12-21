@@ -129,6 +129,7 @@ class Streams(unittest.TestCase):
                 patch("paired_tip.time.monotonic", return_value=12):
             result = streams_report(streams, [], True)
         self.assertEqual(result["close_lead_ms"], [1250, -500])
+        self.assertNotIn("clock_offset_range_ms", result)
         self.assertEqual(result["relative_ms"], [[0, 1250], [5750, None]])
         self.assertEqual(result["delay_s"]["median"], 1.25)
         self.assertEqual(result["clock_floor_ms"]["n"], 1)
@@ -148,6 +149,16 @@ class Streams(unittest.TestCase):
         self.assertEqual(result["clock_floor_ms"]["p95"], 1000)
         self.assertEqual(result["delay_s"]["p95"], 1.5)
 
+    def test_offset_change_does_not_rewrite_earlier_receipts(self):
+        from paired_tip import streams_report
+        e = self.event
+        streams = ([e(2, 10), e(6, 11)], [e(1, 10), e(5, 11)])
+        result = streams_report(streams, [], True, clock_offsets={1: 38, 5: 38.1})
+        self.assertEqual(result["clock_offset_range_ms"], 100)
+        self.assertEqual(result["close_lead_ms"], [1000, 900])
+        self.assertEqual(result["after_eligible_ms"]["p95"], 100)
+        self.assertEqual(result["delay_s"]["p95"], 1)
+
     def test_subscription(self):
         from paired_tip import Event, Queue, listen
         stop, sink = Event(), Queue()
@@ -157,8 +168,10 @@ class Streams(unittest.TestCase):
             yield 1, (b'{"type":"ledgerClosed","ledger_index":11,"ledger_time":44,'
                       b'"ledger_hash":"' + b'B'*64 + b'"}')
             stop.set()
+        offsets = {}
         with patch("paired_tip.messages", return_value=feed()) as stream:
-            listen(("127.0.0.1", 6006), stop, sink)
+            listen(("127.0.0.1", 6006), stop, sink, offsets)
             stream.assert_called_once_with(("127.0.0.1", 6006), timed=True)
+        self.assertEqual(list(offsets), [1])
         self.assertEqual(sink.get_nowait()[:3], (0, "snapshot", 10))
         self.assertEqual(sink.get_nowait()[:3], (1, "close", 11))
