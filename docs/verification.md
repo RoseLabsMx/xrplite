@@ -87,3 +87,7 @@ All observer workers share a start interval when opening new connections. Establ
 The policy grants no accumulated credits. Lower diversity releases the extra spacing while retaining each endpoint's cooldown. Repeated busy observer responses on one endpoint impose delays starting at 30 seconds, doubling with up to 10% additional jitter and capped at five minutes. A successful observer window resets that streak. Live, repair and history workers keep their own budgets and retries. The scheduler never changes quorum or the minimum diversity for trusted admission.
 
 The Network log counts observer dial reservations and separates observer HTTP 429 and 503 responses. These responses also count toward the all-role busy total. Local pacing deferrals do not count as failures. A reservation can precede a handshake by a reporting boundary.
+
+### Paired parent proof requests
+
+At the existing parent probe gate the writer advances both Negative UNL and Amendments paths through cached nodes before requesting data. Each round sends at most two distinct missing node IDs in the same depth-zero request for the exact parent. A shared prefix costs one ID. A partial reply must supply at least the first expected hash to make progress. Both completed paths still undergo independent checks. This uses the repeated node IDs in TMGetLedger and the sender's per-ID traversal in the [pinned xrpld schema and PeerImp](#fetch-pack-references). No additional request credits or connections are granted.

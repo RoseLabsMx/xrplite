@@ -393,52 +393,78 @@ pub fn walk(
     cache: &mut Nodes,
     key: Hash,
 ) -> Result<Vec<Vec<u8>>> {
-    walk_nodes(parent, cache, key, |id| state_nodes(session, parent, id))
+    let [path] = walk_nodes(parent, cache, [key], |ids| {
+        state_nodes(session, parent, ids)
+    })?;
+    Ok(path)
 }
-fn state_nodes(session: &mut Session, parent: &RawLedgerHeader, id: Id) -> Result<Vec<Vec<u8>>> {
+fn state_nodes(
+    session: &mut Session,
+    parent: &RawLedgerHeader,
+    ids: &[Id],
+) -> Result<Vec<Vec<u8>>> {
     Ok(request(
         session,
         2,
         parent.sequence(),
         Some(*parent.hash().as_bytes()),
-        &[id],
+        ids,
     )?
     .1)
 }
-fn walk_nodes(
+// Advance each key as far as authenticated cache links allow. Share a request
+// for distinct missing branches, without asking for siblings or extra depth.
+fn walk_nodes<const N: usize>(
     parent: &RawLedgerHeader,
     cache: &mut Nodes,
-    key: Hash,
-    mut fetch: impl FnMut(Id) -> Result<Vec<Vec<u8>>>,
-) -> Result<Vec<Vec<u8>>> {
-    let mut path = Vec::new();
-    let mut id = [0; 33];
-    let mut hash = parent.state_root();
-    while hash != [0; 32] {
-        if !cache.contains_key(&hash) {
-            for node in fetch(id)? {
-                require(cache.len() < 8192, "state cache")?;
-                cache.insert(node_hash(2, &node)?, node);
+    keys: [Hash; N],
+    mut fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>,
+) -> Result<[Vec<Vec<u8>>; N]> {
+    let mut cursors = keys.map(|key| (key, [0; 33], parent.state_root(), Vec::new()));
+    loop {
+        let mut ids = Vec::with_capacity(N);
+        let mut required = None;
+        for (key, id, hash, path) in &mut cursors {
+            while *hash != [0; 32] {
+                let Some(node) = cache.get(hash) else {
+                    if !ids.contains(id) {
+                        ids.push(*id);
+                    }
+                    required.get_or_insert(*hash);
+                    break;
+                };
+                path.push(node.clone());
+                let (&tag, data) = node.split_last().ok_or("empty node")?;
+                if tag == 1 {
+                    *hash = [0; 32];
+                    break;
+                }
+                let d = id[32] as usize;
+                require(d < 64, "state depth")?;
+                let slot = usize::from(if d.is_multiple_of(2) {
+                    key[d / 2] >> 4
+                } else {
+                    key[d / 2] & 15
+                });
+                *hash = expand_inner(tag, data)?.as_chunks::<32>().0[slot];
+                *id = child(*id, slot)?;
             }
         }
-        let node = cache.get(&hash).ok_or("missing state path")?;
-        path.push(node.clone());
-        let (&tag, data) = node.split_last().ok_or("empty node")?;
-        if tag == 1 {
-            break;
+        let Some(first) = required else {
+            return Ok(cursors.map(|(_, _, _, mut path)| {
+                path.reverse();
+                path
+            }));
+        };
+        for node in fetch(&ids)? {
+            require(cache.len() < 8192, "state cache")?;
+            cache.insert(node_hash(2, &node)?, node);
         }
-        let d = id[32] as usize;
-        require(d < 64, "state depth")?;
-        let slot = usize::from(if d.is_multiple_of(2) {
-            key[d / 2] >> 4
-        } else {
-            key[d / 2] & 15
-        });
-        hash = expand_inner(tag, data)?.as_chunks::<32>().0[slot];
-        id = child(id, slot)?;
+        require(cache.contains_key(&first), "missing state path")?;
     }
-    path.reverse();
-    Ok(path)
+}
+fn registry_keys() -> [Hash; 2] {
+    [digest(b"", b"\0N"), digest(b"", b"\0f")]
 }
 pub fn state_object(
     session: &mut Session,
@@ -464,13 +490,9 @@ impl ProofCache {
         parent: &RawLedgerHeader,
     ) -> Result<BTreeSet<xrplite::evidence::PublicKey>> {
         // Refuse a network miss without evicting useful checked branches.
-        let mut local = |key| {
-            walk_nodes(parent, &mut self.0, key, &mut |_| {
-                Err("uncached branch".into())
-            })
-        };
-        let negative = local(digest(b"", b"\0N"))?;
-        let amendments = local(digest(b"", b"\0f"))?;
+        let [negative, amendments] = walk_nodes(parent, &mut self.0, registry_keys(), |_| {
+            Err("uncached branch".into())
+        })?;
         Ok(ParentProofs {
             negative_unl: &refs(&negative),
             amendments: &refs(&amendments),
@@ -478,18 +500,16 @@ impl ProofCache {
         .registry(parent)?)
     }
     pub fn paths(&mut self, session: &mut Session, parent: &RawLedgerHeader) -> Result<Paths> {
-        self.resolve(parent, |id| state_nodes(session, parent, id))
+        self.resolve(parent, |ids| state_nodes(session, parent, ids))
     }
     fn resolve(
         &mut self,
         parent: &RawLedgerHeader,
-        mut fetch: impl FnMut(Id) -> Result<Vec<Vec<u8>>>,
+        fetch: impl FnMut(&[Id]) -> Result<Vec<Vec<u8>>>,
     ) -> Result<Paths> {
-        // The writer keeps only the last checked pair of paths, never the
-        // peer's unrequested siblings. Even a hit walks from the exact root.
         let mut cache = std::mem::take(&mut self.0);
-        let mut walk = |key| walk_nodes(parent, &mut cache, key, &mut fetch);
-        let p = Paths(walk(digest(b"", b"\0N"))?, walk(digest(b"", b"\0f"))?);
+        let [negative, amendments] = walk_nodes(parent, &mut cache, registry_keys(), fetch)?;
+        let p = Paths(negative, amendments);
         p.compare(parent)?;
         let mut checked = Nodes::new();
         for node in p.0.iter().chain(&p.1) {
@@ -681,12 +701,32 @@ fn writer_rechecks_cached_proofs_on_a_new_route() {
         .iter()
         .find_map(|node| checked(Some(node), 2, parent.state_root()))
         .unwrap();
+    // The initial shared root must be requested only once. A partial
+    // response must not turn a missing path into proof of absence.
+    let mut calls = 0;
+    assert!(
+        cache
+            .resolve(&parent, |ids| {
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(ids, &[[0; 33]]);
+                    Ok(vec![seed.clone()])
+                } else {
+                    assert_eq!(ids.len(), 2);
+                    Ok(Vec::new())
+                }
+            })
+            .is_err()
+    );
+    assert_eq!(calls, 2);
+    assert!(cache.0.is_empty());
     cache.seed(&parent, Some(seed));
     assert!(cache.0.contains_key(&parent.state_root()));
     let mut cold = 0;
     let first = cache
         .resolve(&parent, |id| {
-            assert_ne!(id, [0; 33]);
+            assert_eq!(id.len(), 2);
+            assert_ne!(id[0], id[1]);
             cold += 1;
             Ok(nodes.clone())
         })
