@@ -14,6 +14,7 @@ from threading import Thread
 import time
 
 from paired_tip import ERRORS, EXPERIMENT_FLAGS, observe, request
+from ledger_stream import check_websockets
 
 LOCAL = "127.0.0.1"
 
@@ -111,18 +112,28 @@ def experimental_config(text, experiment, seconds, history):
     return text
 
 
+def latency_profile(text, peers_max):
+    if text.splitlines().count("/var/lib/xrplite/mainnet") != 1:
+        raise ValueError("unexpected server database path")
+    setting = "[peers_max]\n20\n"
+    if text.count(setting) != 1 or type(peers_max) is not int or not 2 <= peers_max <= 50:
+        raise ValueError("expected server sample and peer limit between 2 and 50")
+    return (text.replace("/var/lib/xrplite/mainnet", "db")
+            .replace(setting, f"[peers_max]\n{peers_max}\n")
+            .replace("low_latency=false", "low_latency=true"))
+
+
 def trial(reference, ws, seconds, history=False, relative_timings=False, experiment=None,
-          low_latency=False):
+          low_latency=False, peers_max=None):
     if low_latency and (experiment or seconds not in (300, 900)):
         raise ValueError("low latency diagnostics require 300 or 900 seconds without experiments")
+    if peers_max is not None and not low_latency:
+        raise ValueError("peer limit override requires low latency diagnostics")
+    check_websockets()
     with tempfile.TemporaryDirectory(prefix="xrplite-tip-") as temp:
         config = Path(temp) / "local.cfg"
         sample = "deploy/xrplite.cfg" if low_latency else "deploy/local.cfg"
         text = Path(sample).read_text().replace("ip=0.0.0.0", "ip=" + LOCAL)
-        if low_latency:
-            if text.splitlines().count("/var/lib/xrplite/mainnet") != 1:
-                raise ValueError("unexpected server database path")
-            text = text.replace("/var/lib/xrplite/mainnet", "db")
         with closing(socket.socket()) as a, closing(socket.socket()) as b:
             a.bind((LOCAL, 0))
             b.bind((LOCAL, 0))
@@ -133,7 +144,8 @@ def trial(reference, ws, seconds, history=False, relative_timings=False, experim
         if text.count("ip=" + LOCAL) != 2 or text.splitlines().count("low_latency=false") != 1:
             raise ValueError("unexpected sample configuration")
         if low_latency:
-            text = text.replace("low_latency=false", "low_latency=true")
+            peers_max = 20 if peers_max is None else peers_max
+            text = latency_profile(text, peers_max)
         config.write_text(experimental_config(text, experiment, seconds, history))
         trace = low_latency or (relative_timings and seconds == 180)
         events = deque(maxlen=512)
@@ -162,6 +174,8 @@ def trial(reference, ws, seconds, history=False, relative_timings=False, experim
             result = observe(lite, reference, seconds, (stream, ws), relative_timings, low_latency)
             end = time.monotonic()
             result["qualification"] = assessment(result, history)
+            if low_latency:
+                result["peers_max"] = peers_max
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGINT)
@@ -190,10 +204,13 @@ if __name__ == "__main__":
     parser.add_argument("--reference-ws", type=int, required=True)
     parser.add_argument("--seconds", type=int, choices=(60, 180, 300, 600, 900, 3600), default=600)
     parser.add_argument("--low-latency", action="store_true", help="One or three five-minute server profile diagnostics")
+    parser.add_argument("--peers-max", type=int, help="Override the outbound limit for low latency diagnostics")
     parser.add_argument("--experiment", choices=EXPERIMENTS, help="Cumulative 180s live-only experiment")
     parser.add_argument("--history", action="store_true", help="Enable optional backfill on the disposable node")
     parser.add_argument("--relative-timings", action="store_true")
     args = parser.parse_args()
+    if args.peers_max is not None and (not args.low_latency or not 2 <= args.peers_max <= 50):
+        parser.error("--peers-max requires --low-latency and a limit between 2 and 50")
     if args.low_latency != (args.seconds in (300, 900)):
         parser.error("use --low-latency together with --seconds 300 or 900")
     if args.experiment and (args.seconds != 180 or args.history):
@@ -204,5 +221,5 @@ if __name__ == "__main__":
             0 < args.reference <= 65535 and 0 < args.reference_ws <= 65535 and args.reference != args.reference_ws):
         parser.error("expected authorized private or loopback host with distinct ports")
     result = trial((host, args.reference), (host, args.reference_ws), args.seconds, args.history,
-                   args.relative_timings, args.experiment, args.low_latency)
+                   args.relative_timings, args.experiment, args.low_latency, args.peers_max)
     print(json.dumps(result))

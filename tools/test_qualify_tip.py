@@ -16,6 +16,18 @@ def sample():
 
 
 class Qualification(unittest.TestCase):
+    def test_peer_limit_diagnostic(self):
+        from pathlib import Path
+        from qualify_tip import latency_profile
+        sample = (Path(__file__).resolve().parents[1] / "deploy/xrplite.cfg").read_text()
+        base = latency_profile(sample, 20)
+        self.assertIn("[database_path]\ndb\n", base)
+        self.assertIn("low_latency=true", base.splitlines())
+        self.assertEqual(latency_profile(sample, 40), base.replace("[peers_max]\n20\n", "[peers_max]\n40\n"))
+        for limit in (1, 51, "40"):
+            with self.assertRaises(ValueError):
+                latency_profile(sample, limit)
+
     def test_timeout_warnings_keep_only_known_phases(self):
         from io import BytesIO
         from qualify_tip import read_timeouts

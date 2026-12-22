@@ -142,7 +142,7 @@ The `qualification` object applies the M27 thresholds. Require the same tip on a
 
 ### Five-minute low-latency diagnostics
 
-Use the server sample with 20 peer slots, disposable storage and loopback listeners. Add `--history` for normal backfill. Use `--seconds 300` for one window or `--seconds 900` for three consecutive windows on one warmed process.
+Use the server sample with 20 peer slots, disposable storage and loopback listeners. Add `--history` for normal backfill. Use `--seconds 300` for one window or `--seconds 900` for three consecutive windows on one warmed process. To compare outbound limits repeat with `--peers-max 40`. Check actual sessions in `history.gauges.peer_sessions` as well as the configured limit. The extra slots can take time to fill. Keep acquisition limits and observation load fixed.
 
 ```sh
 python -B tools/qualify_tip.py --online --reference-host "$REFERENCE_HOST" \

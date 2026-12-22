@@ -76,17 +76,21 @@ def message(obj):
             raise ValueError("unexpected stream event")
 
 
+def check_websockets():
+    import websockets
+    require(websockets.__version__ == "17.4")
+
+
 def messages(endpoint=None, *, timed=False):
     # Direct connections only. The default public reference always uses TLS.
     # The paired probe supplies an explicitly authorized private HTTP/WS host.
-    import websockets
     from websockets.client import ClientProtocol
     from websockets.frames import Opcode
     from websockets.http11 import Response
     from websockets.protocol import OPEN
     from websockets.uri import parse_uri
 
-    require(websockets.__version__ == "17.4")
+    check_websockets()
     uri = parse_uri("wss://s1.ripple.com/" if endpoint is None else f"ws://{endpoint[0]}:{endpoint[1]}/")
     ws = ClientProtocol(uri, max_size=MESSAGE)
     ws.send_request(ws.connect())
