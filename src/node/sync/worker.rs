@@ -400,6 +400,40 @@ fn direct_wait_never_repeats_or_delays_an_alternate() {
     assert!(!wait.start(44, 1, false));
     assert!(wait.start(45, 0, false));
 }
+
+// Wake only for an opportunity that was still paced at selection time.
+// Once due, a rejected candidate must fall back to the normal idle wait.
+#[derive(Default)]
+struct PreparationWait(Option<Instant>);
+impl PreparationWait {
+    fn ready(&mut self, due: Instant, now: Instant) -> bool {
+        self.0 = (due > now).then_some(due);
+        self.0.is_none()
+    }
+    fn timeout(&self, now: Instant) -> Duration {
+        let normal = Duration::from_millis(100);
+        self.0
+            .map_or(normal, |t| t.saturating_duration_since(now).min(normal))
+    }
+}
+#[test]
+fn paced_preparation_wakes_once_without_catch_up() {
+    let at = Instant::now();
+    let due = at + Duration::from_millis(125);
+    let mut wait = PreparationWait::default();
+    assert!(!wait.ready(due, at));
+    assert_eq!(wait.timeout(at), Duration::from_millis(100));
+    assert_eq!(
+        wait.timeout(at + Duration::from_millis(90)),
+        Duration::from_millis(35)
+    );
+    assert_eq!(
+        wait.timeout(at + Duration::from_millis(130)),
+        Duration::ZERO
+    );
+    assert!(wait.ready(due, due));
+    assert_eq!(wait.timeout(due), Duration::from_millis(100));
+}
 fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Result<()> {
     let live = r.live.clone();
     let collect = || live.lock().map_err(|_| "collector");
@@ -420,6 +454,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
     while !stop.load(Ordering::Relaxed) {
         let mut early = None;
         let mut eligible = None;
+        let mut paced = PreparationWait::default();
         let ready = inline.ready(Instant::now(), traffic.acquisition.get(Work::History));
         let (batch, history, repair, first, probe, parent, waiting, join, priority) = {
             let mut state = lock(s)?;
@@ -477,17 +512,17 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                             && let Some(session) =
                                 r.session.as_ref().filter(|s| s.work == Some(Work::Live))
                             && let Ok(addr) = session.stream.get_ref().0.peer_addr()
-                            && session.pacing_ready()
                             && c.peers.early_route(addr, n)
                         {
                             let body = staging.attempted == Some(n);
                             let ready = !tuning.idle_proofs
                                 || listened != Some(n)
                                 || session.stats.announced(n, hash.as_bytes());
-                            if (!body && ready)
+                            if ((!body && ready)
                                 || (body
                                     && tuning.early_body
-                                    && staging.can_prepare(Instant::now()))
+                                    && staging.can_prepare(Instant::now())))
+                                && paced.ready(session.request_due(), Instant::now())
                             {
                                 early = Some((n, hash, addr, parent.hash(), body));
                             }
@@ -569,7 +604,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
         if let Some(job) = &mut idle
             && let Some(session) = r.session.as_mut()
             && session.work == Some(Work::Live)
-            && session.pacing_ready()
+            && paced.ready(session.request_due(), Instant::now())
         {
             let addr = session.stream.get_ref().0.peer_addr()?;
             let start = Instant::now();
@@ -999,7 +1034,7 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                 r.session = None;
             }
             // Only shorten idle waits. Never bypass cooldown or retry timers.
-            let _ = wake.recv_timeout(Duration::from_millis(100));
+            let _ = wake.recv_timeout(paced.timeout(Instant::now()));
             if priority {
                 counts
                     .priority_ms

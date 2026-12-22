@@ -660,8 +660,8 @@ impl Session {
         };
         self.left = 96 * 1024 * 1024;
     }
-    pub fn pacing_ready(&self) -> bool {
-        Instant::now() >= self.next_request
+    pub fn request_due(&self) -> Instant {
+        self.next_request
     }
     pub fn begin_early(&mut self) {
         self.deep_live = false;
