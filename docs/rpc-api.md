@@ -6,11 +6,14 @@ The [autonomous node](../README.md#quick-start) exposes both listeners in [the e
 |---|---|---|
 | `ping`, `version` | HTTP, WS | None |
 | `server_info`, `server_state` | HTTP, WS | None. Coverage fields depend on the store |
+| `ledger_provenance` | HTTP, WS | Retained selector or fresh complete tip. Returns the supporting sequence and direct status |
 | `ledger_closed` | HTTP, WS | Fresh complete tip |
 | `ledger`, `ledger_header` | HTTP, WS | Retained ledger or fresh complete tip |
 | `tx`, `transaction_entry` | HTTP, WS | Retained transactions. Use `binary:true` for exact wire bytes |
 | `account_info`, `ledger_entry` | HTTP, WS | Optional verified AccountRoot proofs |
 | `subscribe`, `unsubscribe` | WS | Available coverage. Starting a subscription also requires a fresh tip |
+
+Both API versions use the same method and transport matrix. Omit `api_version` for v1. Select a ledger by index **or** hash, or use a fresh default. Unknown parameters, conflicting selectors and unsupported shapes fail. See [errors](#errors) and the [CTID compatibility register](release.md#compatibility-and-discrepancies).
 
 There are no fee, submission, signing, admin, SQL or attestation methods. Clients should check returned status and fields before advancing a cursor.
 
@@ -32,9 +35,9 @@ HTTP success puts `status` inside `result`. A valid HTTP exchange can return HTT
 
 ```jsonl
 {"id":1,"result":{"status":"success"}}
-{"id":2,"result":{"status":"error","error":"noNetwork"}}
+{"id":2,"result":{"status":"error","error":"noNetwork","error_code":17,"error_message":"Not synced to the network."}}
 {"id":3,"type":"response","status":"success","result":{}}
-{"id":4,"type":"response","status":"error","error":"notReady"}
+{"id":4,"type":"response","status":"error","error":"notReady","error_code":13,"error_message":"Not ready to handle this request."}
 ```
 
 ## Health and coverage
@@ -135,14 +138,14 @@ Pending evidence or incomplete backfill can pause delivery. For a close up to fi
 
 | Error | Meaning |
 |---|---|
-| `unknownCmd` | Unknown method or an HTTP subscription attempt with available coverage |
-| `invalidParams` | Invalid JSON shape, unknown option, unsupported version or incompatible options |
-| `noNetwork` | No guarded store is configured |
-| `notReady` | No complete range, an outstanding trust record or failed latest-tip check |
-| `lgrNotFound` | Outside retained coverage or the bounded hash search |
-| `txnNotFound` | No match in the explicitly searched ledger or bounded interval |
-| `notSupported` | Requested expansion or stream encoding unavailable |
-| `tooBusy` | Response assembly or scan exceeded its budget |
+| `unknownCmd` (32) | Unknown method or an HTTP subscription attempt with available coverage |
+| `invalidParams` (31) | Invalid JSON shape, unknown option, unsupported version or incompatible options |
+| `noNetwork` (17) | No guarded store is configured |
+| `notReady` (13) | No complete range, an outstanding trust record or failed latest-tip check |
+| `lgrNotFound` (21) | Outside retained coverage or the bounded hash search |
+| `txnNotFound` (29) | No match in the explicitly searched ledger or bounded interval |
+| `notSupported` (75) | Requested expansion or stream encoding unavailable |
+| `tooBusy` (9) | Response assembly or scan exceeded its budget |
 | `unavailable` | Implicit search miss, projection, storage or other unclassified failure |
 
 Checks run in order, so unavailable coverage can prevent later parameter checks. Transport errors and oversize requests may close the connection without any JSON reply. Never interpret a timeout, missing ledger or bounded search miss as global transaction absence.
@@ -161,6 +164,19 @@ Use a classic address with the usual ledger selector. `account_info` supports `a
 ```
 
 ## Optional metrics
+
+`server_info` and `server_state` also report [xrpld release and parent majority diagnostics](amendments.md) when available. Release metadata can be stale and is independent of trust. The [health probes](operations.md#probes-and-alerts) work with metrics disabled.
+
+| Metric suffix after `xrplite_` | Interpretation |
+|---|---|
+| `ready`, `writer_failed` | Fresh RPC eligibility at scrape time and failed writer state |
+| `process_start_ms`, `uptime_ms`, `startup_ms`, `first_ready_ms` | Approximate Unix start in ms, monotonic elapsed time, time through listener setup and first observed fresh eligibility. First readiness is sampled every five seconds or on a scrape. Absent until observed. |
+| `join_pending_seconds`, `repair_pending_seconds`, `pressure_changes_total` | Current sampled episode durations and sampled disk pressure transitions. Brief episodes can be missed. |
+| `journal_bytes`, `segment_bytes`, `guard_bytes` | File lengths sampled outside the writer lock every minute. Guard covers the head. Volumes may be shared. Never add the two free-space readings. |
+| `retention_count`, `retention_span_seconds`, `retention_complete` | Protected coverage progress and strict time and count floors when a continuous point exists |
+| `xrpld_check_enabled`, `xrpld_check_failed`, `xrpld_check_age_seconds`, `xrpld_newer` | Latest release monitor status. Age appears only after success. Check enablement, failure and age before interpreting a zero. |
+| `amendment_review_seconds` | Estimated window remaining from the earliest unreviewed majority. Omitted when unavailable. |
+| `unreviewed_majorities`, `majority_malformed` | Unreviewed majority count and incomplete entry indicator. Confirm that the parent observation exists and is current. |
 
 `xrplite_low_latency_enabled` reports the effective [low-latency profile](configuration.md#live-acquisition). Compare changes in `xrplite_idle_proof_failures_total`, `xrplite_idle_proof_ready_total`, `xrplite_live_probes_total`, `xrplite_live_probe_ms_total` and `xrplite_live_errors_total{reason="timeout"}` over the same interval. `xrplite_live_switch_total` counts latency-based route selections, including selections that fail to connect. The Network log breaks out the number of slow route switches.
 

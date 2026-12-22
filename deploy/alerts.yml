@@ -1,0 +1,68 @@
+groups:
+  - name: xrplite
+    rules:
+      - alert: XRPLiteMissing
+        expr: up{job="xrplite"} == 0 or absent(up{job="xrplite"})
+        for: 2m
+        annotations:
+          action: Check the process, replay logs and scrape configuration.
+      - alert: XRPLiteStale
+        expr: xrplite_ready == 0
+        for: 2m
+        annotations:
+          action: Check the clock, lists, subnets and complete coverage.
+      - alert: XRPLiteHalted
+        expr: xrplite_observer_quarantined == 1 or xrplite_writer_failed == 1
+        for: 0m
+        annotations:
+          action: Isolate the writer and preserve both database and guard.
+      - alert: XRPLiteStalled
+        expr: changes(xrplite_bodies_through[3m]) == 0 and xrplite_ready == 1
+        for: 1m
+        annotations:
+          action: Compare the visible tip with a healthy reference and check acquisition.
+      - alert: XRPLiteRepair
+        expr: xrplite_pending_repairs > 0 or xrplite_join_pending == 1
+        for: 5m
+        annotations:
+          action: Inspect missing ranges, peer availability and repair progress.
+      - alert: XRPLiteReserve
+        expr: xrplite_available_bytes <= 4294967296 or xrplite_guard_available_bytes <= 268435456
+        for: 1m
+        annotations:
+          action: Expand storage and preserve the protected head.
+      - alert: XRPLiteRestart
+        expr: changes(xrplite_process_start_ms[15m]) > 0
+        for: 0m
+        annotations:
+          action: Review shutdown, OOM and replay logs for each restart.
+      - alert: XRPLiteLatency
+        expr: xrplite_direct_support_to_unlock_ms_p95 > 750
+        for: 10m
+        annotations:
+          action: Check lock and commit times and compare a paired window.
+      - alert: XRPLitePressure
+        expr: xrplite_process_resident_bytes >= 6442450944 or xrplite_process_cpu_millicores > 2000 or increase(xrplite_cgroup_oom_kill_total[5m]) > 0 or (xrplite_cgroup_memory_current_bytes / xrplite_cgroup_memory_limit_bytes > 0.95)
+        for: 1m
+        annotations:
+          action: Check cgroup pressure and suspend optional history if necessary.
+      - alert: XRPLiteRelease
+        expr: xrplite_xrpld_newer == 1
+        for: 0m
+        annotations:
+          action: Review the new xrpld release today using docs/amendments.md.
+      - alert: XRPLiteReleaseUnavailable
+        expr: xrplite_xrpld_check_failed == 1 or xrplite_xrpld_check_age_seconds > 46800 or (xrplite_xrpld_check_enabled == 1 unless xrplite_xrpld_check_age_seconds)
+        for: 2m
+        annotations:
+          action: Check public GitHub access and review releases manually.
+      - alert: XRPLiteAmendment
+        expr: xrplite_unreviewed_majorities > 0 or xrplite_majority_malformed == 1
+        for: 0m
+        annotations:
+          action: Page the protocol maintainer now and inspect server_info amendment_watch.
+      - alert: XRPLiteAmendmentUrgent
+        expr: xrplite_amendment_review_seconds <= 259200
+        for: 0m
+        annotations:
+          action: Escalate to operators now. The majority estimate is within 72 hours or has passed.

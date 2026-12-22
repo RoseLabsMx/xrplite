@@ -14,7 +14,7 @@ It relies on validator agreement for transaction execution. It does not execute 
 
 Use Linux or macOS with Rust, a C toolchain, CMake, pkg-config and OpenSSL. See [installation](docs/installation.md) for setup and deployment.
 
-**Network access** — Both samples listen on all IPv4 interfaces. HTTP RPC and `/metrics` use port 5005 and WebSocket uses 6006. There is no authentication or TLS. Restrict inbound access before starting. For local-only access, set `ip=127.0.0.1` in both port sections. [Compose](docs/installation.md#docker-and-compose) publishes host ports 5105 and 6106.
+**Network access** — The local sample binds HTTP RPC and metrics to `127.0.0.1:5005` and WebSocket to `127.0.0.1:6006`. The server sample accepts IPv4 connections on all interfaces. [Compose](docs/installation.md#docker-and-compose) publishes ports 5105 and 6106 on host loopback. Neither service authenticates clients or provides TLS. The default [xrpld release check](docs/amendments.md) contacts public GitHub every six hours. To opt out, set `xrpld_version_check=false` under `[node]`.
 
 ```sh
 cargo build --locked --release
@@ -33,7 +33,14 @@ curl -sS http://127.0.0.1:5005/ -H 'Content-Type: application/json' \
   --data '{"method":"server_info","params":[{}]}'
 ```
 
-Look for `validated_ledger` and `complete_ledgers`. The node can serve older retained ledgers while it waits for a fresh tip. Stop with Ctrl-C.
+Look for `validated_ledger` and `complete_ledgers`. When tracking, request a first validated read.
+
+```sh
+curl -fsS http://127.0.0.1:5005/ -H 'Content-Type: application/json' \
+  --data '{"method":"ledger","params":[{"ledger_index":"validated","api_version":2}]}'
+```
+
+Check `result.status` and `result.validated`. The node can serve older retained ledgers while it waits for a fresh tip. Stop with Ctrl-C.
 
 ## Documentation
 
@@ -43,6 +50,8 @@ Look for `validated_ledger` and `complete_ledgers`. The node can serve older ret
 | [Configuration](docs/configuration.md) | [Verification](docs/verification.md) |
 | [HTTP and WebSocket API](docs/rpc-api.md) | [Trust model](docs/trust-model.md) |
 | [Logging and recovery](docs/operations.md) | [Testing](docs/testing.md) |
+| [Health and alerts](docs/operations.md#probes-and-alerts) | [Release evidence](docs/release.md) |
+| [Backup and restore](docs/storage.md#verified-backup-and-restore) | [Amendment response](docs/amendments.md) |
 | [Storage](docs/storage.md) | [Roadmap](docs/roadmap.md) |
 
 See [contributing](CONTRIBUTING.md) and [security reporting](SECURITY.md). Original work is distributed under [MIT](LICENSE). [Third-party notices](THIRD_PARTY.md) cover derived data and dependencies.

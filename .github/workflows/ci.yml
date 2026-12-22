@@ -48,6 +48,16 @@ jobs:
           (cd tests/fixtures && shasum -a 256 -c SHA256SUMS)
           .venv/bin/python -B tools/check_signatures.py
           .venv/bin/python -B -m unittest discover -s tools
+          .venv/bin/python -B tools/check_docs.py
+      - name: Rehearse native artifacts using disposable keys
+        run: .venv/bin/python -B tools/release_check.py "$RUNNER_TEMP/rehearsal" --repeat
+      - name: Test Prometheus rules
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends prometheus
+          promtool check rules deploy/alerts.yml
+          promtool test rules deploy/alerts.test.yml
 
   audit:
     runs-on: ubuntu-24.04
@@ -70,3 +80,9 @@ jobs:
       - run: docker build -t xrplite:ci .
       - run: docker run --rm --network none xrplite:ci version
       - run: docker run --rm --network none xrplite:ci check --config /etc/xrplite/xrplite.cfg
+      - run: python3 -B tools/container_smoke.py --image xrplite:ci
+      - run: python3 -B tools/container_smoke.py --image xrplite:ci --tmpfs
+      - name: Inventory image packages and local digest
+        run: |
+          docker image inspect --format '{{.Id}} {{.Os}} {{.Architecture}}' xrplite:ci
+          docker run --rm --network none --entrypoint dpkg-query xrplite:ci -W

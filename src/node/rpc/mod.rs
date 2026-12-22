@@ -61,6 +61,9 @@ impl View {
         require(self.latest, "notReady")
     }
 }
+pub(super) fn ready(state: &mut State) -> bool {
+    available(state, now).is_ok_and(|(_, view)| view.latest)
+}
 fn available(
     s: &mut State,
     clock: impl FnOnce() -> Result<u32>,
@@ -517,6 +520,17 @@ fn dispatch_with_clock(
         if let Some(c) = &s.authority {
             let c = c.lock().map_err(|_| "notReady")?;
             let observed = Instant::now();
+            if let Ok(upstream) = c.traffic.upstream.try_lock() {
+                info["xrpld_release"] = upstream.info();
+            }
+            if let Some(st) = &s.native
+                && !st.failed
+                && let Some(risk) = st.majority_risk()
+            {
+                info["amendment_watch"] = json!({"unreviewed":risk.unreviewed,"malformed":risk.malformed,
+                    "earliest":risk.earliest.map(|(since,id)|json!({"since":since,"id":hex(&id)})),
+                    "parent_sequence":st.signing_time.and_then(|(n,_)| n.checked_sub(1))});
+            }
             info["unanchored_peer_hint"] = c.hints.latest(observed).into();
             for (name, hint) in c.hints.recent(observed) {
                 let mut detail = json!({
@@ -540,7 +554,7 @@ fn dispatch_with_clock(
                 }
             }
             let at = clock()?;
-            info["server_state"] = if c.blocked {
+            info["server_state"] = if c.blocked || s.native.as_ref().is_some_and(|st| st.failed) {
                 "halted"
             } else if c.peers.diversity() < 2 {
                 "connecting"
@@ -1116,6 +1130,17 @@ fn documented_requests() {
     let log = Log { level: Level::Warn };
     let mut sub = Subscription::default();
     let mut ids = std::collections::BTreeSet::new();
+    let mut replies = 0;
+    let halted_path = support::Paths::new();
+    let halted = fixture_state(Some(&halted_path), 30);
+    lock(&halted)
+        .unwrap()
+        .authority
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .blocked = true;
     for block in include_str!("../../../docs/rpc-api.md")
         .split("```jsonl\n")
         .skip(1)
@@ -1123,6 +1148,23 @@ fn documented_requests() {
         for raw in block.split_once("```").unwrap().0.lines() {
             let req: Value = serde_json::from_str(raw).unwrap();
             if req.get("method").is_none() && req.get("command").is_none() {
+                let (node, request, ws) = match req["id"].as_u64().unwrap() {
+                    1 => (&offline, json!({"method":"ping","id":1}), false),
+                    2 => (&offline, json!({"method":"ledger","id":2}), false),
+                    3 => (&state, json!({"command":"ping","id":3}), true),
+                    4 => (&halted, json!({"command":"ledger","id":4}), true),
+                    _ => panic!("missing response fixture"),
+                };
+                let mut subscription = Subscription::default();
+                let actual: Value = serde_json::from_slice(&response(
+                    node,
+                    request.to_string().as_bytes(),
+                    ws.then_some(&mut subscription),
+                    log,
+                ))
+                .unwrap();
+                assert_eq!(actual, req);
+                replies += 1;
                 continue;
             }
             let id = req["id"].as_str().unwrap();
@@ -1182,6 +1224,7 @@ fn documented_requests() {
         }
     }
     assert_eq!(ids.len(), 14);
+    assert_eq!(replies, 4);
 }
 pub(crate) mod account;
 pub(crate) mod expand;
@@ -1446,4 +1489,50 @@ fn rpc_keeps_only_a_recent_direct_parent_until_due() {
     c.lock().unwrap().refreshed = true;
     c.lock().unwrap().blocked = true;
     denied(&mut s, close - 1);
+}
+
+#[test]
+fn reconnect_requires_explicit_reconciliation() {
+    let dir = support::Paths::new();
+    let state = fixture_state(Some(&dir), u32::MAX);
+    let subscribe = |sub: &mut Subscription| -> Value {
+        serde_json::from_slice(&response(
+            &state,
+            br#"{"command":"subscribe","streams":["ledger"]}"#,
+            Some(sub),
+            Log { level: Level::Warn },
+        ))
+        .unwrap()
+    };
+    lock(&state).unwrap().chain().unwrap().through = 43;
+    let mut original = Subscription::default();
+    assert_eq!(subscribe(&mut original)["result"]["ledger_index"], 43);
+    lock(&state).unwrap().chain().unwrap().through = 45;
+    let mut reconnect = Subscription::default();
+    assert_eq!(subscribe(&mut reconnect)["result"]["ledger_index"], 45);
+    assert!(notifications(&state, &mut reconnect).unwrap().is_empty());
+    for seq in 44..=45 {
+        let mut s = lock(&state).unwrap();
+        let explicit = dispatch(
+            &mut s,
+            "ledger",
+            Params {
+                ledger_index: Some(json!(seq)),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        drop(s);
+        let events = notifications(&state, &mut original).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["ledger_hash"], explicit["ledger_hash"]);
+    }
+    assert!(notifications(&state, &mut original).unwrap().is_empty());
+    original.cursor = 40;
+    assert!(notifications(&state, &mut original).is_err());
+    assert_eq!(original.cursor, 40);
+    lock(&state).unwrap().chain().unwrap().failed = true;
+    assert!(!ready(&mut lock(&state).unwrap()));
+    assert!(notifications(&state, &mut reconnect).is_err());
 }

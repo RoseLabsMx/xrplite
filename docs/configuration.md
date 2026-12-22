@@ -17,7 +17,7 @@ Run `xrplite check --config FILE` after editing. This parses the settings and ch
 | `fallback` | Up to two optional HTTPS or WSS root URLs. No query, fragment or user info. |
 | `server` | Up to four listener section names beginning with `port_`. Each needs a distinct address, nonzero `port` and `protocol=http` or `protocol=ws`. `ip` defaults to `0.0.0.0` (all IPv4 interfaces). Set `127.0.0.1` or `::1` for loopback only. See [proxy restrictions](rpc-api.md#proxy-restrictions). |
 
-**Upgrades** — A port section without `ip` now permits remote IPv4 clients. An explicit loopback address stays local. HTTP RPC and enabled metrics share the same access settings. Neither transport provides authentication or TLS.
+**Upgrades** — A port section without `ip` permits remote IPv4 clients. An explicit loopback address stays local. HTTP RPC and enabled metrics share the same access settings. Neither transport provides authentication or TLS.
 
 Paths must not contain parent traversal or symlink components. Keep the node, guard and configuration directories under your control.
 
@@ -29,6 +29,7 @@ Paths must not contain parent traversal or symlink components. Keep the node, gu
 | `log` | warn | fatal, error, warn, info, debug or trace |
 | `report_seconds` | 30 | Periodic status interval, 5–3600 seconds |
 | `prometheus` | false | Enable `GET /metrics` on HTTP listeners |
+| `xrpld_version_check` | true | Check GitHub on startup and every six hours during `run`. [Warnings and response](amendments.md) |
 | `low_latency` | false | Enable bounded live acquisition optimizations together. See [migration](#live-acquisition). Restart to change. |
 | `history_fetch_packs` | false | Experimental optional history on eligible warm sessions. Use only with controlled peers while sender qualification is pending. Requires a dedicated lane. |
 | `optional_history` | true | Schedule older history. Set false for live-only measurements. Required joins, repairs and both retention floors remain active. Restart to change. |

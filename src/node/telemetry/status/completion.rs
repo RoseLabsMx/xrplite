@@ -2,8 +2,9 @@
 use super::*;
 use std::fs;
 
-fn store_bytes(root: &Path) -> Option<u64> {
-    let mut total = 0u64;
+pub(super) fn sizes(root: &Path) -> Option<(u64, u64)> {
+    let mut journal = 0u64;
+    let mut segments = 0u64;
     for entry in fs::read_dir(root).ok()? {
         let entry = entry.ok()?;
         let name = entry.file_name();
@@ -18,10 +19,19 @@ fn store_bytes(root: &Path) -> Option<u64> {
             if !metadata.is_file() {
                 return None;
             }
-            total = total.checked_add(metadata.len())?;
+            let total = if name.starts_with("ledger-") {
+                &mut segments
+            } else {
+                &mut journal
+            };
+            *total = total.checked_add(metadata.len())?;
         }
     }
-    Some(total)
+    Some((journal, segments))
+}
+fn store_bytes(root: &Path) -> Option<u64> {
+    let (journal, segments) = sizes(root)?;
+    journal.checked_add(segments)
 }
 
 #[derive(Default)]

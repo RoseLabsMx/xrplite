@@ -10,6 +10,7 @@ mod storage;
 mod support;
 mod sync;
 mod telemetry;
+mod upstream;
 use sha2::{Digest, Sha512};
 use std::{
     io::{self, Read, Write},
@@ -47,6 +48,21 @@ fn network(s: &str) -> Result<u32> {
 }
 fn run(args: &[String]) -> Result<()> {
     match args {
+        [op, flag, file, archive] if op == "backup" && flag == "--config" => {
+            return config::snapshot(file, archive, None);
+        }
+        [op, flag, file, archive, trust, guard]
+            if op == "restore" && flag == "--config" && trust == "--trusted-guard" =>
+        {
+            return config::snapshot(file, archive, Some(guard));
+        }
+        [op] if op == "check-xrpld" => return upstream::check(),
+        [op, flag, file, ready] if op == "health" && flag == "--config" && ready == "--ready" => {
+            return config::health(Path::new(file), true);
+        }
+        [op, flag, file] if op == "health" && flag == "--config" => {
+            return config::health(Path::new(file), false);
+        }
         [op, child, bundle] if op == "check-bundle" => {
             return cli::bundle::check(Path::new(child), Path::new(bundle));
         }
@@ -155,6 +171,10 @@ fn main() -> std::process::ExitCode {
     if !matches!(
         op,
         "run"
+            | "backup"
+            | "restore"
+            | "health"
+            | "check-xrpld"
             | "check"
             | "compact"
             | "verify-store"
@@ -179,6 +199,8 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             if let Some(action) = match op {
+                "backup" | "restore" => Some("Snapshot failed"),
+                "health" => Some("Health check failed"),
                 "check" => Some("Configuration check failed"),
                 "compact" => Some("Store compaction failed"),
                 "verify-store" => Some("Store verification failed"),

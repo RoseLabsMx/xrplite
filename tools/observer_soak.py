@@ -22,11 +22,16 @@ def sample(port):
         response = connection.getresponse()
         if response.status != 200:
             raise ValueError("scrape failed")
-        body = response.read(12289)
-        if len(body) > 12288 or not body.endswith(b"\n"):
+        body = response.read(14337)
+        if len(body) > 14336 or not body.endswith(b"\n"):
             raise ValueError("oversize or truncated scrape")
-        return {k: int(v) for k, v in
-                (line.split() for line in body.decode().splitlines())}
+        gauges = {}
+        for line in body.decode("ascii").splitlines():
+            name, value = line.split()
+            if name in gauges or not value.isdecimal():
+                raise ValueError("invalid metric")
+            gauges[name] = int(value)
+        return gauges
     finally:
         connection.close()
 
@@ -116,6 +121,7 @@ protocol=http
     tip = 0
     begin = time.monotonic()
     last_compare = -100
+    load = monitor = None
     for stage in range(2 if args.restart else 1):
         start = time.monotonic()
         end = start + args.seconds / (2 if args.restart else 1)
@@ -144,6 +150,16 @@ protocol=http
                     info = call(port, "server_info", {})["info"]
                     seq = info.get("validated_ledger", {}).get("seq")
                     if seq:
+                        if not fresh and binary == args.binary:
+                            subprocess.run([binary, "health", "--config", config, "--ready"],
+                                           timeout=6, check=True)
+                        if args.load and load is None and binary == args.binary:
+                            load = subprocess.Popen([sys.executable, "-B", "tools/indexer_load.py",
+                                "--online", "--port", str(port), "--seconds", "30"])
+                            monitor_sink = (work/"monitor.jsonl").open("w+")
+                            monitor = subprocess.Popen([sys.executable, "-B", "tools/monitor_node.py",
+                                "--port", str(port), "--seconds", "35", "--profile", "release"],
+                                stdout=monitor_sink, text=True)
                         fresh.add(seq)
                     size = sum(f.stat().st_size for f in work.glob("db/ledger-*.bin"))
                     journal = work / "db/observations.v1"
@@ -166,6 +182,9 @@ protocol=http
                         compare(port, seq)
                         last_compare = time.monotonic()
             finally:
+                for child in (load, monitor):
+                    if child and child.poll() is None:
+                        child.terminate()
                 stop = time.monotonic()
                 abrupt=args.abrupt and stage==0
                 if proc.poll() is None:
@@ -203,6 +222,29 @@ protocol=http
             raise RuntimeError("insufficient fresh progress or shutdown failure")
         if args.legacy_binary:
             conversion(args.binary, args.legacy_binary, config, guard, upgrade=(stage == 0))
+    if args.load:
+        from qualification_report import diagnostics
+        if not load or load.wait(timeout=10) or monitor.wait(timeout=10):
+            raise RuntimeError("incomplete load trial")
+        with monitor_sink:
+            monitor_sink.seek(0)
+            print(json.dumps(diagnostics(monitor_sink)), flush=True)
+    if args.restore:
+        dest = work / "restored.cfg"
+        dest.write_text(config.read_text().replace("\ndb\n", "\nrestored\n"))
+        archive = work / "backup"
+        def offline(*parts):
+            return json.loads(subprocess.check_output([args.binary, *parts], timeout=180))
+        snap = offline("backup", "--config", config, archive)
+        result = offline("restore", "--config", dest, archive, "--trusted-guard", guard.parent)
+        before = offline("verify-store", "--config", config)
+        after = offline("verify-store", "--config", dest)
+        if (snap["through"] != result["through"] or result["through"] < tip or
+                any(before[k] != after[k] for k in before if not k.endswith("_free_bytes")) or
+                guard.read_bytes() != (work/"restored/guard/head").read_bytes() or
+                key.read_bytes() == (work/"restored/identity/overlay.key").read_bytes()):
+            raise RuntimeError("inconsistent restore")
+        print(dict(backup=snap, restore=result), flush=True)
     if args.body_cost:
         # The node has exited. Read the guarded input offline and write only
         # to fresh disposable benchmark stores. Never export body contents.
@@ -224,6 +266,8 @@ if __name__ == "__main__":
     parser.add_argument("--compact", action="store_true", help="repack evidence between runs")
     parser.add_argument("--legacy-binary", metavar="PATH",
                         help="start on the previous binary, migrate, restart on v1 and roll back")
+    parser.add_argument("--load", action="store_true", help="30-second two-client workload after readiness")
+    parser.add_argument("--restore", action="store_true", help="verify an isolated stopped copy")
     parser.add_argument("--body-cost", action="store_true",
                         help="compare body codecs offline on the stopped disposable trial")
     args = parser.parse_args()
@@ -234,4 +278,4 @@ if __name__ == "__main__":
     if not (4 <= args.peers <= 50 and (120 if args.restart else 60) <= args.seconds <= 3600):
         parser.error("use 4–50 peers and 60–3600 seconds, minimum 120 with restart")
     with tempfile.TemporaryDirectory(prefix="xrplite-trial-") as root:
-        run(args, Path(root))
+        run(args, Path(root).resolve())

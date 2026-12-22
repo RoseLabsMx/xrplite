@@ -12,6 +12,8 @@ cargo clippy --offline --locked --all-targets -- -D warnings
 cargo test --offline --locked --release
 python -B -m unittest discover -s tools
 python -B tools/check_signatures.py
+cargo build --offline --locked --release
+python -B tools/check_docs.py
 (cd tests/fixtures && shasum -a 256 -c SHA256SUMS)
 ```
 
@@ -118,6 +120,53 @@ The separate strict `--compare` trial stopped at ledger 109156914 on binary API 
 The tip probe pairs one-second loopback polls with public ledger notifications. Reported age uses local UTC minus the complete ledger's close time. A negative value signals a future timestamp. Positive sequence lag means the local node trails the last notification. Notifications older than 12 seconds are excluded. An optional `--rpc-samples FILE` accepts sanitized JSON lines with receipt time `utc`, validated index `seq` and uppercase `hash` from an authorized reference. The report pairs observations within 750 ms and rejects conflicting hashes.
 
 For longer evaluations, `monitor_node.py` samples local readiness and `qualification_report.py` checks continuity of monitoring and comparison logs. Review gaps, unavailable reads, hash agreement, CPU, resident memory, disk growth and overlay traffic before drawing conclusions. A short trial does not qualify a release.
+
+## Candidate monitoring and recovery
+
+See the [release register](release.md) for observed results, historical limitations and hold criteria. The following offline checks use a locally built image and promtool. The smoke test uses a unique Compose project with no external network or published ports. It removes only its own disposable volume. Use the ordinary volume for persistence and the second run for a capped Linux filesystem.
+
+```sh
+promtool check rules deploy/alerts.yml
+promtool test rules deploy/alerts.test.yml
+docker compose -f deploy/compose.yaml config --quiet
+python3 -B tools/container_smoke.py --image xrplite:local
+python3 -B tools/container_smoke.py --image xrplite:local --tmpfs
+```
+
+For the public short rehearsal, build the previous reader from `a17a028` separately and set `PREVIOUS_XRPLITE` to its executable. Run only on disposable storage. The test deliberately kills the first process, compacts, migrates, resumes with the current binary, runs a local workload and short monitor, stops, rolls back, verifies with the previous binary and restores into a second directory.
+
+```sh
+python3 -B tools/observer_soak.py --online --seconds 180 --restart --abrupt --compact --restore --load --legacy-binary "$PREVIOUS_XRPLITE"
+```
+
+For sustained monitoring use a release build from the specified clean revision. Keep logs private. Run each schedule separately and preserve interrupted logs. The sampler contacts only HTTP loopback. Substitute the actual node port and revision when the monitor runs outside the build checkout.
+
+```sh
+umask 077
+trial=$(mktemp -d)
+revision=$(git rev-parse HEAD)
+python3 -B tools/monitor_node.py --seconds 2592000 --port 5005 --profile release --revision "$revision" > "$trial/monitor.jsonl"
+python3 -B tools/qualification_report.py --monitor "$trial/monitor.jsonl"
+```
+
+Schema 2 records one slot every 30 seconds. It separates the stored high end from the visible tip, validates provenance and permits one deferred direct parent. A mismatch triggers one resample with the original pair retained. Readiness, clocks, identities, coverage, schedules, process starts, uptime and counter changes are checked independently. An outage, restart or unresolved skew prevents a clean continuity verdict. Short schedules and interrupted logs remain diagnostic. Older logs lack reliable deferral and restart data. A 14 KiB scrape cap and 20 KiB line cap accommodate a measured worst case of 13,770 bytes including the resource allowance. The separate paired client already bounds all replies at 64 KiB.
+
+The diagnostic summary counts observed restart boundaries as a lower bound and lists at most 100 timestamp intervals. Free-space projections use the last 121 uninterrupted tracking observations over at least 3,590 seconds. For each volume divide headroom above the history or guard threshold by net consumption per second. Suppress estimates on increases in free space, nonpositive consumption, resets and short windows. Treat both as independent warnings even on shared storage. Start new logs after maintenance or policy changes. Record CPU limits, memory, filesystem and durable traffic separately. For retention, track `retention_complete` and repeated changes in `first_retained` alongside the strict floors, then verify retired lookup boundaries and protected history.
+
+## Differential campaigns and load
+
+Run only against a separately authorized independent Mainnet xrpld 3.5.0 on a distinct loopback port. Set `FIRST` and `END` inside the **shared retained range**. Keep the same first sequence, revision and private checkpoint when extending the end. Every invocation rechecks the last complete pair, which must still be retained. The online mode never falls back to public RPC. The export mode is offline.
+
+```sh
+python3 -B tools/compare_campaign.py "$trial/pairs.db" --online --port 5005 --reference "$REFERENCE_PORT" --revision "$revision" --first "$FIRST" --end "$END"
+python3 -B tools/compare_campaign.py "$trial/pairs.db" --export --first "$FIRST" > "$trial/pairs.txt"
+python3 -B tools/qualification_report.py --comparisons "$trial/pairs.txt"
+python3 -B tools/indexer_load.py --online --port 5005 --seconds 3600
+```
+
+The baseline is binary v2 plus expanded v1. The campaign also compares binary v1 and expanded v2 before committing the pair to SQLite. It waits 250 ms between ledgers and stops on the first failure. Review the saved error counts and retry only after investigation. A match covers the checked projections, commitments and order. The offline stream checker only establishes the shape and continuity of a million pairs. It cannot prove the provenance of reported results.
+
+The load tool uses two clients staggered by 500 ms, each scheduled once per second with a five-second HTTP timeout and no catch-up burst. The fixed request list starts with service and latest-close reads. It checks retained endpoints, a segment boundary and midpoint, using validated binary bodies, provenance, full ID, CTID and transaction entry reads when rows exist. Stop on incorrect content. The report includes per-method p50/p95/p99, reserialized result bytes, failures, and before/after resource and publication counters. Use one-hour matched [paired windows](#sustained-history-comparison) and prove a real history backlog for comparisons. Keep a separate saturation test outside these measurement windows.
 
 ## Backfill qualification
 

@@ -7,6 +7,10 @@
 5. Acquire the complete transaction and metadata set. Recompute transaction identifiers, reject duplicates and compare the canonical SHAMap root with the header. A missing response cannot establish an empty ledger.
 6. Commit durably. If the new anchor leaves a gap, stage it until verified parent links connect it to retained coverage. Never publish the gap as complete.
 
+## Amendment diagnostics
+
+The existing pinned field table maps the parent Amendments entry, Majorities array, Majority object, CloseTime and Amendment. [Rules](../src/protocol/mod.rs) records a separate advisory summary after decoding. The active set and monotonicity check still use only enabled IDs. The node publishes the summary of the most recent guarded direct parent. See [release checks and escalation](amendments.md).
+
 ## Network scheduling
 
 The writer uses one active acquisition route. See [M27 scheduling](m27.md) for rolling live budgets and optional, untrusted candidate preparation. On the first socket timeout it can try a different eligible IP after 200 ms if trust and diversity remain sufficient. A failed alternate returns to normal backoff. Peer cooldowns remain in force. Storage, clock, proof and signature failures do not qualify for prompt failover.

@@ -129,6 +129,13 @@ pub fn reason(e: &(dyn std::error::Error + 'static)) -> &'static str {
         "report_seconds must be 5..3600" => "report_seconds must be 5..3600",
         "amendment rollback" => "an enabled amendment disappeared from parent state",
         "insufficient votes" => "enabled validator quorum unavailable",
+        "trusted guard mismatch" | "independent guard required" => {
+            "independent trusted guard does not match. Preserve both stores"
+        }
+        "snapshot changed" => "backup integrity check failed",
+        "unsafe snapshot destination" => "choose a fresh, separate destination",
+        "not ready" => "no fresh validated coverage",
+        "no local HTTP listener" => "need a loopback or wildcard HTTP listener",
         "disk reserve" => "insufficient free disk space",
         "index full" | "duplicate or full store" => "ledger or transaction index limit reached",
         "missing guard or mismatched store" => "database and guard do not match",

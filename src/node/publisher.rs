@@ -64,6 +64,11 @@ impl Sites {
             refresh,
         })
     }
+    pub fn verify_copy(mut self, root: &Path) -> Result<()> {
+        self.cache = root.join("lists.bin");
+        self.open()?;
+        Ok(())
+    }
     pub fn open(&self) -> Result<Cache> {
         let mut file = OpenOptions::new()
             .append(true)

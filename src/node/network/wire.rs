@@ -469,6 +469,8 @@ pub fn transport<T>(r: Result<T>) -> Result<T> {
 
 #[derive(Default)]
 pub struct Traffic {
+    pub upstream: Arc<std::sync::Mutex<upstream::Status>>,
+    pub runtime: telemetry::runtime::Runtime,
     signatures: Signatures,
     pending_votes: std::sync::Mutex<Vec<(Validation, Vec<u8>)>>,
     pub preclose_seen: AtomicU64,

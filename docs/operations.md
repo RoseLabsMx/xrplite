@@ -2,6 +2,14 @@
 
 Use `xrplite check --config FILE` to validate configuration. `xrplite run --config FILE` creates a store or reopens it. Send SIGINT or SIGTERM for a clean stop. With the node stopped, `xrplite verify-store --config FILE` checks an existing store without modifying it. See [storage maintenance](storage.md#maintenance) for recovery and compaction and [body conversion](storage.md#upgrading-and-rolling-back) for offline migration and downgrade.
 
+## Probes and alerts
+
+Run `xrplite health --config FILE` for liveness. Add `--ready` for fresh service. Exit 0 indicates success, exit 1 indicates unavailable or invalid configuration. Both send one bounded `server_info` request through the first HTTP listener reachable on loopback. The three-second client timeout excludes configuration parsing. No store is opened. An installation with only a trusted proxy needs a separate loopback listener. A full connection budget can delay probes.
+
+[Docker and Compose](installation.md#docker-and-compose) use liveness every 30 seconds, a five-second timeout, three retries and a five-minute startup allowance. Replay on large stores may take longer. Allow that time before diagnosing a hang. Do not restart solely on a readiness failure. During list refresh, joining, repair or quarantine, keep fresh traffic withdrawn and inspect the cause.
+
+For optional monitoring, enable `prometheus=true`, use a Prometheus scrape job named `xrplite` at the HTTP port and load [alerts.yml](../deploy/alerts.yml). Import the [Grafana dashboard](../deploy/dashboard.json) and choose your Prometheus data source. Each rule includes a suggested action. Treat latency as local publication delay. Use [paired windows](testing.md#m27-tip-qualification) to measure consumer delay. Route release and majority warnings to the [protocol owner](amendments.md). Inspect the [metric definitions](rpc-api.md#optional-metrics) and [disk reserves](storage.md#retention) before tuning.
+
 ## Readiness
 
 Inspect `server_info`, `complete_ledgers` and the returned `validated_ledger`. Latest reads require current trust, enough active peer subnets, complete coverage, no pending join and a close timestamp within the allowed age. A tracking node can still trail a reference. Use the [tip probe](testing.md#live-checks) to measure lag.

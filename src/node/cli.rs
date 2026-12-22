@@ -8,6 +8,10 @@ use xrplite::{HashMismatch, ParseLedgerHashError, RawLedgerHeader};
 
 const NODE_USAGE: &str = "Usage: xrplite run|check|compact|verify-store [--config] FILE
        xrplite migrate-bodies|rollback-bodies [--config] FILE
+       xrplite backup --config FILE DEST
+       xrplite restore --config FILE BACKUP --trusted-guard DIR
+       xrplite health --config FILE [--ready]
+       xrplite check-xrpld
        xrplite version
        xrplite --help";
 const DIAGNOSTICS: &str = "Diagnostics (untrusted observations)

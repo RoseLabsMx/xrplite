@@ -59,6 +59,37 @@ The node protects two successors and a predecessor beyond the time cutoff. It re
 | Database at or below 1 GiB or guard at or below 256 MiB | Pause body acquisition. Resume above 2 GiB and 384 MiB respectively. |
 | Database below 512 MiB or guard below 128 MiB | Journal writes cannot safely proceed. Investigate before restarting. |
 
+## Verified backup and restore
+
+Stop the writer. Record `complete_ledgers`, one known transaction and its provenance beforehand. Keep the effective configuration and any separate validator file securely alongside your recovery records. The manifest binds the policy fingerprint. It excludes configuration contents and paths. Use a fresh target under a private directory with mode 0700 and enough free space for a full copy. Use absolute paths without symlinks. The example assumes the original default guard is still independently trustworthy and the replacement configuration selects a **new** database with the same policy.
+
+```sh
+xrplite verify-store --config "$original"
+xrplite backup --config "$original" "$private/copy-001"
+xrplite restore --config "$replacement" "$private/copy-001" --trusted-guard "$original_db/guard"
+xrplite verify-store --config "$replacement"
+```
+
+For a separate guard, mount its parent and keep the independently protected directory in place. Point both the replacement `[guard_path]` and `--trusted-guard` at that directory. Stop all processes using it. Never select the backup's own head as the independent reference. If the protected head is newer, the backup is stale. Preserve both, locate a matching store, or bootstrap into new paths. A backup alone cannot establish continuity after loss of the protected guard. Protecting the guard on the same volume does not protect against rollback of the entire volume.
+
+The offline commands take exclusive journal and guard locks, replay and check retained bodies, then copy only the active journal, retained segment files, guard head, publisher cache and protected overlay identity. File lengths and SHA-256 digests are checked on readback. The private manifest covers this ordered inventory. The staged copy passes replay and cache validation before a no-replace rename and parent sync. Backups contain a private key. Protect them like the original store, store a separate encrypted copy and never start a node inside the archive. Restore creates a **fresh overlay identity**. Retire the old writer before starting the replacement.
+
+A failed copy can leave a private `.xrplite-staging-*` directory or a published path if the final sync failed. Preserve it for investigation, check space, permissions, locks and evidence, then retry into a new location. Never repurpose an interrupted copy. Verify before starting, wait for readiness, then compare stored coverage, known transaction bytes and provenance before switching clients. Record time to readiness and any unavailable ranges.
+
+### Compose rehearsal
+
+Keep the same project, volume and service account. Stop the service first. Use `run` for stopped-store work. For this default layout prepare an absolute host directory `$backup_dir` private to UID 10001 and a readable `$replacement` file selecting `/var/lib/xrplite/recovered` with the same settings. The original guard must still be trusted. Place additional mounts on every command when using an external guard.
+
+```sh
+docker compose -f deploy/compose.yaml stop xrplite
+docker compose -f deploy/compose.yaml run --rm --no-deps xrplite verify-store --config /etc/xrplite/xrplite.cfg
+docker compose -f deploy/compose.yaml run --rm --no-deps -v "$backup_dir:/backup" xrplite backup --config /etc/xrplite/xrplite.cfg /backup/copy-001
+docker compose -f deploy/compose.yaml run --rm --no-deps -v "$backup_dir:/backup:ro" -v "$replacement:/restore.cfg:ro" xrplite restore --config /restore.cfg /backup/copy-001 --trusted-guard /var/lib/xrplite/mainnet/guard
+docker compose -f deploy/compose.yaml run --rm --no-deps -v "$replacement:/restore.cfg:ro" xrplite verify-store --config /restore.cfg
+```
+
+For a rehearsal, leave the verified copy stopped and restart only the original. For a real cutover, review the active mount and change the service configuration to the verified destination before starting. Once a writer advances the head, do not switch back to stale data.
+
 ## Maintenance
 
 1. Stop the node gracefully and confirm the writer has exited.

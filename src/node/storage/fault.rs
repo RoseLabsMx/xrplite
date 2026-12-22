@@ -37,6 +37,10 @@ pub(super) enum Site {
     PackedSync,
     PackedRename,
     PackedDir,
+    Snapshot,
+    SnapshotSync,
+    SnapshotDir,
+    SnapshotPublish,
 }
 
 #[derive(Clone, Copy, Debug)]

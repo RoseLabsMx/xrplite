@@ -41,7 +41,8 @@ OPTIONAL = COST_KEYS + EXPERIMENT_FLAGS + (
             "process_write_bytes_total", "cgroup_memory_high_total", "cgroup_oom_kill_total",
             "cgroup_cpu_throttled_us_total",
             'history_errors_total{reason="busy"}', 'live_errors_total{reason="busy"}')
-GAUGES = ("first_retained", "bodies_through", "history_staged_peak_bytes", "process_resident_bytes", "process_cpu_millicores", "cgroup_memory_current_bytes",
+GAUGES = ("startup_ms", "first_ready_ms", "journal_bytes", "segment_bytes", "guard_bytes",
+          "join_pending_seconds", "repair_pending_seconds", "first_retained", "bodies_through", "history_staged_peak_bytes", "process_resident_bytes", "process_cpu_millicores", "cgroup_memory_current_bytes",
           "cgroup_memory_peak_bytes", "cgroup_inactive_file_bytes", "history_stalled_ms",
           "history_paused", "peer_sessions", "cgroup_memory_limit_bytes",
           "cgroup_cpu_limit_millicores")

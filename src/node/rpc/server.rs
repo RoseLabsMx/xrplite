@@ -61,9 +61,11 @@ fn valid_host(host: &str, bind: SocketAddr) -> bool {
 }
 fn metrics(state: &Shared) -> Result<String> {
     use std::fmt::Write;
-    let s = worker::lock(state)?;
+    let mut s = worker::lock(state)?;
     require(s.metrics, "disabled")?;
     let mut out = String::new();
+    let ready = rpc::ready(&mut s);
+    writeln!(out, "xrplite_ready {}", u8::from(ready))?;
     writeln!(out, "xrplite_network_id {}", s.network)?;
     writeln!(
         out,
@@ -192,6 +194,21 @@ fn metrics(state: &Shared) -> Result<String> {
         }
     }
     if let Some(st) = &s.native {
+        let risk = st.majority_risk().unwrap_or_default();
+        if let Some((since, _)) = risk.earliest {
+            writeln!(
+                out,
+                "xrplite_amendment_review_seconds {}",
+                upstream::review_time_left(since, now()?)
+            )?;
+        }
+        writeln!(out, "xrplite_unreviewed_majorities {}", risk.unreviewed)?;
+        writeln!(
+            out,
+            "xrplite_majority_malformed {}",
+            u8::from(risk.malformed)
+        )?;
+        writeln!(out, "xrplite_writer_failed {}", u8::from(st.failed))?;
         writeln!(out, "xrplite_backfilled_total {}", st.filled)?;
         writeln!(out, "xrplite_bodies_through {}", st.through)?;
         writeln!(out, "xrplite_pending_repairs {}", st.repair.len())?;
@@ -232,6 +249,11 @@ fn metrics(state: &Shared) -> Result<String> {
                 "xrplite_vote_{key}_total {}",
                 value.load(Ordering::Relaxed)
             )?;
+        }
+        t.runtime.observe(ready);
+        t.runtime.render(&mut out)?;
+        if let Ok(check) = t.upstream.lock() {
+            check.render(&mut out)?;
         }
         t.acquisition.render(&mut out)?;
         t.latency.render(&mut out)?;
@@ -830,6 +852,8 @@ fn bounded_acquisition_scrape() {
         prune: Duration::ZERO,
         released: at,
     });
+    c.traffic.runtime.start(at);
+    c.traffic.runtime.observe(true);
     let a = &c.traffic.acquisition;
     let history = a.get(Work::History);
     let _ = history.attempt::<()>(|| Err("arbitrary remote text".into()));
@@ -896,12 +920,12 @@ fn bounded_acquisition_scrape() {
         );
         worst += key.len() + width + 2; // space and newline
     }
-    // Reserve the periodic resource and history progress block as before.
-    eprintln!("Maximum metrics size with reserve {} bytes", worst + 1024);
+    // Reserve periodic resources, history progress and optional warning timestamps.
+    eprintln!("Maximum metrics size with reserve {} bytes", worst + 2048);
     assert!(
-        worst + 1024 < 12288,
+        worst + 2048 < 14336,
         "maximum scrape with reserve {}",
-        worst + 1024
+        worst + 2048
     );
 }
 
@@ -983,4 +1007,15 @@ fn published_tip_reaches_idle_websocket() {
         "24 fixture release-to-receipt events, median {:?}, p95 {:?}",
         delays[11], delays[22]
     );
+}
+
+#[test]
+fn bounded_client_budget_recovers_after_saturation() {
+    let mut budget = Budget(Instant::now(), 0);
+    for _ in 0..64 {
+        assert!(budget.take());
+    }
+    assert!(!budget.take());
+    budget.0 = Instant::now() - Duration::from_secs(1);
+    assert!(budget.take());
 }

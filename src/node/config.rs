@@ -13,6 +13,7 @@ use worker::{Routes, State};
 struct Settings {
     xrpla: Option<network::xrpla::Config>,
     metrics: bool,
+    xrpld_version_check: bool,
     tuning: live::Tuning,
     history_fetch_packs: bool,
     optional_history: bool,
@@ -214,6 +215,9 @@ fn parse(
         .remove("prometheus")
         .unwrap_or_else(|| "false".into())
         .parse::<bool>()?;
+    let xrpld_version_check = node
+        .remove("xrpld_version_check")
+        .map_or(Ok(true), |v| v.parse::<bool>())?;
     let tuning = live_tuning(&mut node)?;
     let history_fetch_packs = node
         .remove("history_fetch_packs")
@@ -279,6 +283,7 @@ fn parse(
     )?;
     Ok(Settings {
         xrpla,
+        xrpld_version_check,
         report_seconds,
         metrics,
         tuning,
@@ -430,7 +435,10 @@ fn default_rpc_listeners() {
     let dir = crate::support::Paths::new();
     let file = dir.0.with_file_name("node.cfg");
     let sample = include_str!("../../deploy/local.cfg").replace("optional_history=true", "");
-    for config in [sample.clone(), sample.replace("ip=0.0.0.0", "")] {
+    for (config, ip) in [
+        (sample.clone(), "127.0.0.1"),
+        (sample.replace("ip=127.0.0.1", ""), "0.0.0.0"),
+    ] {
         std::fs::write(&file, config).unwrap();
         let (cfg, _) = load(&file).unwrap();
         assert!(cfg.optional_history);
@@ -438,8 +446,8 @@ fn default_rpc_listeners() {
         assert_eq!(
             cfg.listeners,
             [
-                ("0.0.0.0:5005".parse().unwrap(), false, None),
-                ("0.0.0.0:6006".parse().unwrap(), true, None),
+                (format!("{ip}:5005").parse().unwrap(), false, None),
+                (format!("{ip}:6006").parse().unwrap(), true, None),
             ]
         );
     }
@@ -505,6 +513,7 @@ fn optional_history_switch() {
     }
 }
 pub fn node(op: &str, file: &Path) -> Result<()> {
+    let start = Instant::now();
     let (cfg, p) = load(file)?;
     if op == "check" {
         return Ok(());
@@ -534,6 +543,9 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
     require(op == "run", "unexpected arguments")?;
     let (chain, mut c) = chain::Chain::open(p.clone(), log)?;
     c.tuning = cfg.tuning;
+    let traffic = c.traffic.clone();
+    let upstream = traffic.upstream.clone();
+    upstream.lock().map_err(|_| "release monitor")?.enabled = cfg.xrpld_version_check;
     let live = Arc::new(Mutex::new(c));
     let key = peer::identity(Some(&p.root.join("identity")))?;
     let sites = cfg.publishers;
@@ -589,7 +601,12 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
         network: 0,
         max_age: cfg.max_age,
     }));
+    traffic.runtime.start(start);
     std::thread::scope(|scope| -> Result<()> {
+        if cfg.xrpld_version_check {
+            let flag = stop.clone();
+            scope.spawn(move || upstream::watch(upstream, flag, log));
+        }
         let flag = stop.clone();
         let s = state.clone();
         let server = scope.spawn(move || {
@@ -679,4 +696,86 @@ fn history_source_selection() {
         std::fs::write(&path, invalid).unwrap();
         assert!(load(&path).is_err());
     }
+}
+
+pub fn health(file: &Path, ready: bool) -> Result<()> {
+    let (cfg, _) = load(file)?;
+    let mut addr = cfg
+        .listeners
+        .into_iter()
+        .find(|(addr, ws, proxy)| {
+            !ws && proxy.is_none() && (addr.ip().is_loopback() || addr.ip().is_unspecified())
+        })
+        .ok_or("no local HTTP listener")?
+        .0;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+    }
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .max_response_header_size(8192)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .new_agent();
+    let mut resp = agent
+        .post(format!("http://{addr}/"))
+        .header("Content-Type", "application/json")
+        .send(r#"{"method":"server_info","params":[{}]}"#)?;
+    require(resp.status() == 200, "probe status")?;
+    let raw = resp.body_mut().with_config().limit(16384).read_to_vec()?;
+    let body: serde_json::Value = serde_json::from_slice(&raw)?;
+    check_health(&body["result"], ready)?;
+    println!("{}", if ready { "ready" } else { "live" });
+    Ok(())
+}
+fn check_health(result: &serde_json::Value, ready: bool) -> Result<()> {
+    let info = &result["info"];
+    require(
+        result["status"] == "success"
+            && info["network_id"] == 0
+            && info["build_version"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("XRPLite/")),
+        "invalid service",
+    )?;
+    if ready {
+        let (first, last) = info["complete_ledgers"]
+            .as_str()
+            .and_then(|r| r.split_once('-'))
+            .ok_or("not ready")?;
+        let low = first.parse::<u32>()?;
+        let high = last.parse::<u32>()?;
+        require(
+            info["server_state"] == "tracking"
+                && low > 0
+                && low <= high
+                && info["validated_ledger"]["seq"] == high,
+            "not ready",
+        )?;
+    }
+    Ok(())
+}
+#[test]
+fn distinguish_service_and_trust() {
+    let mut reply = serde_json::json!({"status":"success","info":{"network_id":0,"build_version":"XRPLite/test","complete_ledgers":"42-48","server_state":"tracking","deferred_ledgers":1,"validated_ledger":{"seq":48}}});
+    assert!(check_health(&reply, true).is_ok());
+    for state in ["waiting_for_lists", "halted", "syncing", "connecting"] {
+        reply["info"]["server_state"] = state.into();
+        assert!(check_health(&reply, false).is_ok());
+        assert!(check_health(&reply, true).is_err());
+    }
+    reply["info"]["server_state"] = "tracking".into();
+    reply["info"]["complete_ledgers"] = "42-47".into();
+    assert!(check_health(&reply, true).is_err());
+}
+
+pub fn snapshot(file: &str, archive: &str, trusted: Option<&str>) -> Result<()> {
+    let (cfg, p) = load(Path::new(file))?;
+    let base = std::env::current_dir()?.canonicalize()?;
+    let archive = policy::resolve(&base, archive)?;
+    let trusted = trusted.map(|p| policy::resolve(&base, p)).transpose()?;
+    let report = chain::Chain::snapshot(p, cfg.log, archive, trusted, cfg.publishers)?;
+    writeln!(io::stdout().lock(), "{report}")?;
+    Ok(())
 }

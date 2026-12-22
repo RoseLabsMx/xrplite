@@ -1,6 +1,9 @@
 import io
 import json
 import unittest
+from unittest.mock import patch
+
+from monitor_node import record
 
 from qualification_report import comparisons, samples
 
@@ -38,6 +41,50 @@ class Campaign(unittest.TestCase):
                 samples(log(rows), 90)
         with self.assertRaises(ValueError):
             samples(log(list(monitor())[:-1]), 90)
+
+    def test_parent_and_resample(self):
+        m = list(monitor())[0]["metrics"]
+        info = dict(complete_ledgers="42-48", validated_ledger=dict(seq=48, age=2, hash="A"*64),
+                    network_id=0, server_state="tracking", deferred_ledgers=1)
+        support = dict(ledger_index=48, supporting_sequence=48, direct_quorum=True)
+
+        def read(sequence):
+            with patch("monitor_node.sample", side_effect=[dict(m, xrplite_bodies_through=n)
+                                                        for n in sequence]), patch(
+                    "monitor_node.call", side_effect=lambda p, name, args:
+                    dict(info=info) if name == "server_info" else support):
+                return record(5005, 47)
+        row = read([49])
+        self.assertEqual(row["deferred"], 1)
+        self.assertEqual(read([47, 49])["first"]["through"], 47)
+        with self.assertRaisesRegex(ValueError, "sampling skew") as exc:
+            read([47, 48])
+        self.assertEqual(len(exc.exception.observations), 2)
+        for bad in [0, 2, True]:
+            info["deferred_ledgers"] = bad
+            with self.assertRaises(ValueError):
+                read([49, 49])
+        del info["deferred_ledgers"]
+        with self.assertRaises(ValueError):
+            read([49, 49])
+        info.update(complete_ledgers="42-49", validated_ledger=dict(seq=49, age=0, hash="B"*64))
+        support.update(ledger_index=49, supporting_sequence=49)
+        self.assertEqual(read([48, 49])["deferred"], 0)
+        support.update(direct_quorum=False)
+        with self.assertRaises(ValueError):
+            read([49])
+
+    def test_deferred_report(self):
+        rows = list(monitor())
+        row = rows[1]
+        row.update(through=3, deferred=1, support=dict(ledger_index=2, direct_quorum=True,
+                                                      supporting_sequence=2))
+        row["metrics"]["xrplite_bodies_through"] = 3
+        self.assertEqual(samples(log(rows), 90)["samples"], 3)
+        for key, bad in [("deferred", 0), ("support", {}), ("coverage", "1-1,2-2"),
+                         ("fresh", dict(seq=2, age=121))]:
+            with self.assertRaises(ValueError):
+                samples(log([rows[0], dict(row, **{key: bad}), *rows[2:]]), 90)
 
     def test_backfill(self):
         from backfill_report import report

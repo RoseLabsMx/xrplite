@@ -133,17 +133,18 @@ fn sample(
     ])
 }
 pub fn watch(s: worker::Shared, stop: Arc<AtomicBool>, log: Log, seconds: u64, provider: bool) {
-    let Some((traffic, root)) = worker::lock(&s).ok().and_then(|state| {
-        if log.level < Info && !state.metrics && !provider {
-            return None;
-        }
+    let Some((traffic, root, guard)) = worker::lock(&s).ok().and_then(|state| {
         Some((
             state.authority.as_ref()?.lock().ok()?.traffic.clone(),
             state.native.as_ref()?.policy.root.clone(),
+            state.native.as_ref()?.policy.guard.clone(),
         ))
     }) else {
         return;
     };
+    let mut transitions = super::runtime::Transitions::default();
+    let mut storage = String::new();
+    let mut scan = Instant::now();
     let mut completion = completion::Completion::default();
     let mut prev = (Instant::now(), 0);
     let mut window = Window::default();
@@ -154,10 +155,44 @@ pub fn watch(s: worker::Shared, stop: Arc<AtomicBool>, log: Log, seconds: u64, p
     let mut eta = None;
     while !stop.load(Ordering::Relaxed) {
         if Instant::now() >= poll {
-            let point = worker::lock(&s)
-                .ok()
-                .and_then(|state| Point::read(state.native.as_ref()?, &traffic.acquisition));
+            use std::fmt::Write;
             let mut out = String::new();
+            let (point, warning) = worker::lock(&s)
+                .ok()
+                .and_then(|mut state| {
+                    traffic.runtime.observe(rpc::ready(&mut state));
+                    let st = state.native.as_ref()?;
+                    Some((
+                        Point::read(st, &traffic.acquisition),
+                        transitions.sample(st, &mut out),
+                    ))
+                })
+                .unwrap_or_default();
+            if let Some(r) = warning {
+                log.event(log::Level::Warn,"Protocol",format_args!(
+                    "Review amendments immediately. {} unsupported majorities, incomplete fields {}. Check server_info amendment_watch and docs/amendments.md",
+                    r.unreviewed,r.malformed
+                ));
+            }
+            if Instant::now() >= scan {
+                storage.clear();
+                if let Some((journal, segments)) = completion::sizes(&root) {
+                    let _ = writeln!(storage, "xrplite_journal_bytes {journal}");
+                    let _ = writeln!(storage, "xrplite_segment_bytes {segments}");
+                }
+                if let Ok(m) = std::fs::symlink_metadata(guard.join("head"))
+                    && m.is_file()
+                {
+                    let _ = writeln!(storage, "xrplite_guard_bytes {}", m.len());
+                }
+                scan = Instant::now() + Duration::from_secs(60);
+            }
+            out.push_str(&storage);
+            if let Some(p) = point {
+                let _ = writeln!(out, "xrplite_retention_count {}", p.count);
+                let _ = writeln!(out, "xrplite_retention_span_seconds {}", p.span);
+                let _ = writeln!(out, "xrplite_retention_complete {}", u8::from(p.complete()));
+            }
             eta = window.update(point, &mut out);
             usage = sampler.sample();
             if log.level >= Info {

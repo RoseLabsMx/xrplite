@@ -8,6 +8,8 @@ A validated response means that the local node accepted the ledger under its Mai
 * The host clock is synchronized, signed updates arrive in time, and the host protects the journal, guard and binaries. An isolated view can hide a revocation or competing ledger. Multiple peers reduce exposure to isolation without proving timely delivery.
 * The reviewed wire formats and amendment rules apply. A validation alone does not identify the network. Bootstrap and new anchors check a Mainnet fingerprint at ledger 109037056 through a parent LedgerHashes proof. This fingerprint alone authorizes no later ledger.
 
+The GitHub [release check](amendments.md) is advisory. A majority in a verified parent can trigger a warning. It cannot enable a rule or relax the rejection of an unsupported activation.
+
 ## Authorization
 
 Both publishers must refresh successfully. A validator needs membership under the configured threshold, a valid delegation and a current eligible signed vote. Duplicate deliveries and rotated keys cannot increase a master's weight. The collector excludes equivocators and halts on evidence that makes conflicting certificates possible. Expired trust, clock gaps and insufficient diversity block progress. The node must recover fresh evidence before resuming.

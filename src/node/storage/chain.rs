@@ -6,6 +6,7 @@ mod replace;
 mod replay;
 mod scan;
 mod segment;
+mod snapshot;
 use crate::*;
 use live::Collector;
 use std::{
@@ -242,6 +243,12 @@ impl Chain {
     }
     pub fn header(&self, n: u32) -> Result<&Header> {
         Ok(&self.entries.get(&n).ok_or("missing header")?.h)
+    }
+    pub fn majority_risk(&self) -> Option<xrplite::protocol::MajorityRisk> {
+        if self.failed {
+            return None;
+        }
+        self.parent_rules.as_ref().map(|r| r.majority_risk())
     }
     pub fn coverage(&self) -> Result<Option<RangeInclusive<u32>>> {
         require(!self.failed && self.repair.is_empty(), "writer fault")?;

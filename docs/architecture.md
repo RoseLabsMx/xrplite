@@ -20,6 +20,7 @@ Peer headers, proofs and transaction sets ─→ verification
 | `src/node/sync` | Vote collection, acquisition, history scheduling and the single writer |
 | `src/node/storage` | Evidence replay, body segments, lookup indexes and repair |
 | `src/node/rpc`, `src/node/telemetry` | Read-only requests, subscriptions, logs and metrics |
+| `src/node/upstream.rs` | Independent [xrpld release warnings](amendments.md). No path to admission or automatic update. |
 | `src/node/config.rs`, `policy.rs`, `publisher.rs` | Configuration, policy binding and list refresh |
 
 The collector continues to observe votes during network acquisition. The writer rechecks support under the current policy before committing. The server reads only complete ranges. Telemetry never supplies evidence. The [storage guide](storage.md) describes recovery and the [verification guide](verification.md) describes scheduling.

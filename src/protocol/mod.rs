@@ -315,7 +315,32 @@ pub fn amendment_id(name: &str) -> [u8; 32] {
 
 /// A structural review against one supplied parent, never a global rule set.
 #[derive(Debug)]
-pub struct Rules(std::collections::BTreeSet<&'static str>);
+pub struct Rules(std::collections::BTreeSet<&'static str>, MajorityRisk);
+
+/// Advisory summary only. Timestamps are XRPL seconds from the parent entry.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct MajorityRisk {
+    pub unreviewed: usize,
+    pub earliest: Option<(u32, [u8; 32])>,
+    pub malformed: bool,
+}
+
+fn majority(item: &Field<'_>) -> Option<(u32, [u8; 32])> {
+    if item.name() != "Majority" {
+        return None;
+    }
+    let value = |key: &str| {
+        item.children()
+            .iter()
+            .find(|f| f.name() == key)
+            .map(Field::value)
+    };
+    Some((
+        u32::from_be_bytes(value("CloseTime")?.try_into().ok()?),
+        value("Amendment")?.try_into().ok()?,
+    ))
+}
+
 impl Rules {
     pub fn from_entry(raw: &[u8]) -> Result<Self> {
         let object = Object::decode(raw)?;
@@ -323,22 +348,45 @@ impl Rules {
             return Err(Error::Encoding);
         }
         let mut enabled = std::collections::BTreeSet::new();
-        if let Some(ids) = object.get("Amendments") {
-            if ids.value.len() / 32 > FEATURES.len() {
-                return Err(Error::Limit);
-            }
+        let mut risk = MajorityRisk::default();
+        if object.get("Amendments").is_some() || object.get("Majorities").is_some() {
             let known: std::collections::BTreeMap<_, _> = FEATURES
                 .iter()
                 .map(|&(name, status)| (amendment_id(name), (name, status)))
                 .collect();
-            for id in ids.value.as_chunks::<32>().0 {
-                let &(name, status) = known.get(id).ok_or(Error::Unknown)?;
-                if status == Status::Unsupported || !enabled.insert(name) {
-                    return Err(Error::Encoding);
+            if let Some(array) = object.get("Majorities") {
+                for item in array.children() {
+                    let Some((time, id)) = majority(item) else {
+                        risk.malformed = true;
+                        continue;
+                    };
+                    if known
+                        .get(&id)
+                        .is_none_or(|(_, s)| *s == Status::Unsupported)
+                    {
+                        risk.unreviewed += 1;
+                        if risk.earliest.is_none_or(|old| (time, id) < old) {
+                            risk.earliest = Some((time, id));
+                        }
+                    }
+                }
+            }
+            if let Some(ids) = object.get("Amendments") {
+                if ids.value.len() / 32 > FEATURES.len() {
+                    return Err(Error::Limit);
+                }
+                for id in ids.value.as_chunks::<32>().0 {
+                    let &(name, status) = known.get(id).ok_or(Error::Unknown)?;
+                    if status == Status::Unsupported || !enabled.insert(name) {
+                        return Err(Error::Encoding);
+                    }
                 }
             }
         }
-        Ok(Self(enabled))
+        Ok(Self(enabled, risk))
+    }
+    pub fn majority_risk(&self) -> MajorityRisk {
+        self.1
     }
     /// Activated amendments persist. Majority changes have no effect on this set.
     pub fn retains(&self, earlier: &Self) -> bool {
@@ -408,4 +456,30 @@ impl Ctid {
             self.sequence, self.index, self.network
         ))
     }
+}
+
+#[test]
+fn majority_is_advisory_only() {
+    let mut raw = vec![
+        0x11, 0, 102, 0x22, 0, 0, 0, 0, 0xf0, 16, 0xe0, 18, 0x27, 0, 0, 0, 42, 0x50, 19,
+    ];
+    raw.extend([0xab; 32]);
+    raw.extend([0xe1, 0xf1]);
+    let rules = Rules::from_entry(&raw).unwrap();
+    assert_eq!(rules.majority_risk().earliest, Some((42, [0xab; 32])));
+    let supported = Rules::from_entry(&raw[..8]).unwrap();
+    assert!(rules.retains(&supported) && supported.retains(&rules));
+    raw[19..51].copy_from_slice(&amendment_id("SmartEscrow"));
+    assert_eq!(
+        Rules::from_entry(&raw).unwrap().majority_risk().unreviewed,
+        1
+    );
+    raw[19..51].copy_from_slice(&amendment_id("fixAmendmentMajorityCalc"));
+    assert_eq!(
+        Rules::from_entry(&raw).unwrap().majority_risk().unreviewed,
+        0
+    );
+    raw.extend([0x03, 19, 32]);
+    raw.extend([0xab; 32]);
+    assert!(Rules::from_entry(&raw).is_err());
 }

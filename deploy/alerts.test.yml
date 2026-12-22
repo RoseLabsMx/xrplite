@@ -1,0 +1,57 @@
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{job="xrplite"}'
+        values: '1x6'
+      - series: xrplite_ready
+        values: '1 0 0 0 1 1'
+      - series: xrplite_unreviewed_majorities
+        values: '0 1 1 0 0 0'
+      - series: xrplite_amendment_review_seconds
+        values: '259201 259200 0 stale _ _'
+      - series: xrplite_process_start_ms
+        values: '1 1 2 2 2 2'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: XRPLiteStale
+        exp_alerts:
+          - exp_annotations:
+              action: Check the clock, lists, subnets and complete coverage.
+      - eval_time: 4m
+        alertname: XRPLiteStale
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: XRPLiteAmendment
+        exp_alerts:
+          - exp_annotations:
+              action: Page the protocol maintainer now and inspect server_info amendment_watch.
+      - eval_time: 3m
+        alertname: XRPLiteAmendment
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: XRPLiteAmendmentUrgent
+        exp_alerts:
+          - exp_annotations:
+              action: Escalate to operators now. The majority estimate is within 72 hours or has passed.
+      - eval_time: 3m
+        alertname: XRPLiteAmendmentUrgent
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: XRPLiteRestart
+        exp_alerts:
+          - exp_annotations:
+              action: Review shutdown, OOM and replay logs for each restart.
+      - eval_time: 4m
+        alertname: XRPLiteMissing
+        exp_alerts: []
+  - interval: 1m
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: XRPLiteMissing
+        exp_alerts:
+          - exp_labels:
+              job: xrplite
+            exp_annotations:
+              action: Check the process, replay logs and scrape configuration.

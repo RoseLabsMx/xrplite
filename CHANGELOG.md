@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* Add [xrpld release and amendment warnings](docs/amendments.md), enabled by default. Set `xrpld_version_check=false` to disable outbound release checks. Remove this new option before running an older binary.
+* Add loopback [health probes and alerts](docs/operations.md#probes-and-alerts), fix deferred-tip monitoring and limit new local sample and Compose host bindings to loopback. Existing explicit listeners and omitted `ip` behavior stay unchanged.
+* Add stopped-store [backup and restore](docs/storage.md#verified-backup-and-restore) with an independent protected head and fresh identity on restore.
+* Add resumable local comparisons, bounded load tests and a [release rehearsal](docs/release.md). Sustained qualification and independent reviews remain open.
+
 * Use versioned Zstandard level 1 body segments for new databases. Existing raw stores remain readable and writable. Add [offline migration and rollback](docs/storage.md#upgrading-and-rolling-back) with verified copy-on-write repairs.
 
 * Halt direct publication on a failed segment directory sync. Exercise returned disk errors and short writes alongside process exits. Compare [body storage costs](docs/body-storage.md) on disposable stores.
