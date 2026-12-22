@@ -106,6 +106,9 @@ struct Frame {
     used: usize,
 }
 impl Frame {
+    fn ledger_in_progress(&self) -> bool {
+        self.used >= 6 && u16::from_be_bytes([self.header[4], self.header[5]]) == 32
+    }
     fn read(&mut self, r: &mut impl Read, left: &mut usize) -> Result<(u16, Vec<u8>)> {
         loop {
             if self.used == 6 && self.data.is_empty() {
@@ -520,6 +523,10 @@ struct ResponseWindow {
     next: usize,
 }
 impl ResponseWindow {
+    fn silence(&self, body: bool) -> Duration {
+        let peak = self.ms.iter().copied().max().unwrap_or_default();
+        Duration::from_millis((peak * 3 + 100).clamp(if body { 750 } else { 500 }, 1500))
+    }
     fn observe(&mut self, elapsed: Duration) {
         self.ms[self.next] = elapsed.as_millis().clamp(1, 5000) as u64;
         self.next = (self.next + 1) % self.ms.len();
@@ -548,6 +555,22 @@ fn route_median_needs_multiple_replies() {
     }
     window.observe(Duration::from_millis(100));
     assert_eq!(window.median_ms(), Some(200));
+}
+#[test]
+fn silence_limit_tracks_peak_but_preserves_transfer_budget() {
+    let mut w = ResponseWindow::default();
+    assert_eq!(w.silence(false), Duration::from_millis(500));
+    assert_eq!(w.silence(true), Duration::from_millis(750));
+    w.observe(Duration::from_millis(300));
+    assert_eq!(w.silence(true), Duration::from_millis(1000));
+    w.observe(Duration::from_secs(2));
+    assert_eq!(w.silence(true), Duration::from_millis(1500));
+    assert_eq!(w.budget(true), Duration::from_secs(5));
+    for _ in 0..16 {
+        w.observe(Duration::from_millis(80));
+    }
+    assert_eq!(w.silence(true), Duration::from_millis(750));
+    assert_eq!(w.budget(true), Duration::from_secs(3));
 }
 #[test]
 fn conservative_deadlines() {
@@ -583,6 +606,7 @@ pub struct Session {
     next_request: Instant,
     pub work: Option<Work>,
     pub deep_live: bool,
+    pub limit_silence: bool,
     left: usize,
     pub stats: Stats,
 }
@@ -602,6 +626,7 @@ impl Session {
             next_request: Instant::now(),
             work: None,
             deep_live: false,
+            limit_silence: false,
             left: 96 * 1024 * 1024,
             stats: Stats::default(),
         }
@@ -613,6 +638,32 @@ impl Session {
             return window.budget(kind == 1);
         }
         Duration::from_secs(5)
+    }
+    pub fn reply_start(&self, kind: u32, sent: Instant) -> Option<Instant> {
+        if self.limit_silence && self.work == Some(Work::Live) {
+            return self
+                .responses
+                .get(kind as usize)
+                .map(|w| sent + w.silence(kind == 1));
+        }
+        None
+    }
+    pub fn next_reply_frame(
+        &mut self,
+        start_by: Option<Instant>,
+        until: Instant,
+    ) -> Result<(u16, Vec<u8>)> {
+        let Some(limit) = start_by.filter(|t| *t < until) else {
+            return self.next_before(until);
+        };
+        match self.next_before(limit) {
+            // Keep the original absolute deadline for a large ledger frame
+            // already in flight. Other overlay traffic never buys more time.
+            Err(e) if e.is::<Timeout>() && self.frame.ledger_in_progress() => {
+                self.next_before(until)
+            }
+            result => result,
+        }
     }
     pub fn replied(&mut self, kind: u32, elapsed: Duration) {
         if self.work == Some(Work::Live)
@@ -665,11 +716,13 @@ impl Session {
     }
     pub fn begin_early(&mut self) {
         self.deep_live = false;
+        self.limit_silence = false;
         self.deadline = Instant::now() + Duration::from_millis(750);
         self.stream.get_mut().1 = self.deadline;
     }
     pub fn begin_live(&mut self) {
         self.work = Some(Work::Live);
+        self.limit_silence = false;
         // Operation deadline is independent of the rolling transport budget.
         self.deadline = Instant::now() + Duration::from_secs(60);
         self.stream.get_mut().1 = self.deadline;
@@ -956,6 +1009,23 @@ mod tests {
         );
         for data in [[0, 0, 0, 1, 0, 3], [128, 0, 0, 1, 0, 3], [0; 6]] {
             assert!(Frame::default().read(&mut &data[..], &mut left).is_err())
+        }
+    }
+    #[test]
+    fn only_an_incomplete_ledger_frame_keeps_the_transfer_deadline() {
+        for kind in [3, 32, 34, 41] {
+            let mut frame = Frame::default();
+            let mut left = 8;
+            assert!(frame.read(&mut &[0, 0, 0, 2, 0][..], &mut left).is_err());
+            assert!(!frame.ledger_in_progress());
+            assert!(frame.read(&mut &[kind, 8][..], &mut left).is_err());
+            assert_eq!(frame.ledger_in_progress(), kind == 32);
+            assert_eq!(
+                frame.read(&mut &[0][..], &mut left).unwrap(),
+                (u16::from(kind), vec![8, 0])
+            );
+            assert!(!frame.ledger_in_progress());
+            assert_eq!(left, 0);
         }
     }
     #[test]

@@ -104,8 +104,9 @@ fn request(
     let query = ledger_query(kind, seq, hash, ids, deep)?;
     let result = session.send(31, &query).and_then(|_| {
         let started = Instant::now();
+        let start_by = session.reply_start(kind, started);
         let response = reply(seq, kind, hash, session.reply_budget(kind), |until| {
-            session.next_before(until)
+            session.next_reply_frame(start_by, until)
         })?;
         session.replied(kind, started.elapsed());
         Ok(response)

@@ -37,14 +37,14 @@ pub struct Routes {
 }
 impl Routes {
     pub fn peer<T>(&mut self, op: impl FnOnce(&mut wire::Session) -> Result<T>) -> Result<T> {
-        self.attempt(None, Role::Other, &mut None, op)
+        self.attempt(None, Role::Other, &mut None, |s, _| op(s))
     }
     fn peer_for<T>(
         &mut self,
         seq: Option<u32>,
         op: impl FnOnce(&mut wire::Session) -> Result<T>,
     ) -> Result<T> {
-        self.attempt(seq, Role::Body, &mut None, op)
+        self.attempt(seq, Role::Body, &mut None, |s, _| op(s))
     }
     fn reusable(&self, session: &wire::Session, seq: Option<u32>) -> Result<bool> {
         let Some(n) = seq else { return Ok(true) };
@@ -59,7 +59,7 @@ impl Routes {
         seq: Option<u32>,
         role: Role,
         used: &mut Option<SocketAddr>,
-        op: impl FnOnce(&mut wire::Session) -> Result<T>,
+        op: impl FnOnce(&mut wire::Session, bool) -> Result<T>,
     ) -> Result<T> {
         // On a prompt retry exclude the failed IP even if its cooldown has
         // elapsed while we were waiting for votes or for the scheduler.
@@ -73,27 +73,37 @@ impl Routes {
                 }
             }
         };
-        let preferred = if role == Role::Live {
+        let (preferred, spare) = if role == Role::Live {
             let warm = self
                 .session
                 .as_ref()
                 .and_then(|s| s.stream.get_ref().0.peer_addr().ok());
-            Some(
-                self.live
-                    .lock()
-                    .map_err(|_| "collector")?
-                    .peers
-                    .live_route(
+            let mut c = self.live.lock().map_err(|_| "collector")?;
+            let slot = c
+                .peers
+                .live_route(
+                    &self.peers,
+                    self.cursor,
+                    seq.ok_or("no live target")?,
+                    excluded,
+                    warm,
+                )
+                .ok_or("peer cooldown")?;
+            // This only sizes the initial silence budget. Check eligibility
+            // again at failure and at the start of any sequential alternate.
+            let spare = excluded.is_none()
+                && c.peers
+                    .select_except(
                         &self.peers,
                         self.cursor,
-                        seq.ok_or("no live target")?,
-                        excluded,
-                        warm,
+                        Instant::now(),
+                        None,
+                        Some(self.peers[slot]),
                     )
-                    .ok_or("peer cooldown")?,
-            )
+                    .is_some();
+            (Some(slot), spare)
         } else {
-            None
+            (None, false)
         };
         let mut session = match self.session.take() {
             Some(s)
@@ -145,7 +155,7 @@ impl Routes {
         session.stats.live = Some(self.live.clone());
         let addr = session.stream.get_ref().0.peer_addr()?;
         *used = Some(addr);
-        let result = op(&mut session);
+        let result = op(&mut session, spare);
         let cost = (role == Role::Live && result.is_ok())
             .then(|| session.live_cost_ms())
             .flatten();
@@ -216,7 +226,7 @@ fn diagnostic(
         .map_err(|_| "collector")?
         .tuning
         .observer_batches;
-    r.attempt(None, Role::Observer, &mut None, |session| {
+    r.attempt(None, Role::Observer, &mut None, |session, _| {
         while !stop.load(Ordering::Relaxed)
             && session.deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(3)
         {
@@ -766,36 +776,39 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
         let busy = live_request || repair.is_some() || history.is_some();
         let run = || -> Result<bool> {
             if let Some(batch) = batch {
-                let bodies = r.attempt(Some(timing.seq), Role::Live, &mut used, |session| {
-                    session.begin_live();
-                    session.deep_live = tuning.deep_live && !first;
-                    batch
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (n, h))| {
-                            let prepared = staging.take((n, h));
-                            if prepared.as_ref().is_some_and(acquire::Base::prepared) {
-                                traffic.early_body_reused.fetch_add(1, Ordering::Relaxed);
-                            }
-                            if prepared.is_some() {
-                                traffic.early_reused.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let expected = (!first && direct_wait.is_some()).then_some(h);
-                            anchor::fetch(
-                                session,
-                                (n, h),
-                                |s| match prepared {
-                                    Some(data) => Ok(data),
-                                    None => acquire::candidate_base(s, n, expected),
-                                },
-                                first && i == 0,
-                                parent.as_ref(),
-                                &mut timing,
-                                &mut proofs,
-                            )
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })?;
+                let bodies =
+                    r.attempt(Some(timing.seq), Role::Live, &mut used, |session, spare| {
+                        session.begin_live();
+                        session.deep_live = tuning.deep_live && !first;
+                        session.limit_silence =
+                            tuning == live::Tuning::LOW_LATENCY && !first && failures == 0 && spare;
+                        batch
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (n, h))| {
+                                let prepared = staging.take((n, h));
+                                if prepared.as_ref().is_some_and(acquire::Base::prepared) {
+                                    traffic.early_body_reused.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if prepared.is_some() {
+                                    traffic.early_reused.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let expected = (!first && direct_wait.is_some()).then_some(h);
+                                anchor::fetch(
+                                    session,
+                                    (n, h),
+                                    |s| match prepared {
+                                        Some(data) => Ok(data),
+                                        None => acquire::candidate_base(s, n, expected),
+                                    },
+                                    first && i == 0,
+                                    parent.as_ref(),
+                                    &mut timing,
+                                    &mut proofs,
+                                )
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })?;
                 timing.enter(anchor::Phase::Commit);
                 let locking = Instant::now();
                 let mut state = lock(s)?;
@@ -882,8 +895,11 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                     ),
                 );
             } else if let Some(parent) = probe {
-                let disabled =
-                    r.attempt(Some(parent.sequence()), Role::Live, &mut used, |session| {
+                let disabled = r.attempt(
+                    Some(parent.sequence()),
+                    Role::Live,
+                    &mut used,
+                    |session, _| {
                         session.begin_live();
                         timing.enter(anchor::Phase::Proofs);
                         let paths = proofs.paths(session, &parent)?;
@@ -892,7 +908,8 @@ fn track(s: &Shared, r: &mut Routes, stop: &AtomicBool, background: bool) -> Res
                             amendments: &acquire::refs(&paths.1),
                         }
                         .registry(&parent)?)
-                    })?;
+                    },
+                )?;
                 parent_cache = Some((parent.hash(), disabled));
             } else if let Some((n, h)) = repair.or(history) {
                 last_history = Instant::now();
