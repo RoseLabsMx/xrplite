@@ -79,6 +79,7 @@ fn available(
     let range = st.coverage()?.ok_or("notReady")?;
     let at = clock()?;
     let healthy = c.healthy(at) && c.peers.diversity() >= 2 && st.pending.is_none();
+    let low_latency = c.tuning == live::Tuning::LOW_LATENCY && c.last_event <= at;
     drop(c);
     let first = *range.start();
     let tip = *range.end();
@@ -87,7 +88,7 @@ fn available(
     let mut end = tip;
     if ahead > 0 {
         // Strictly increasing verified closes make the visible prefix unique.
-        // Hide all future bodies, even from explicit history and tx scans.
+        // First find the due prefix for all selectors, including tx scans.
         require(st.header(first)?.close_time() <= at, "notReady")?;
         let mut low = first;
         while low < end {
@@ -112,13 +113,35 @@ fn available(
                 && st.support(end)? == end
                 && st.support(tip)? == tip
                 && anchor::linked(last, child).is_ok()));
+    // The same direct pair that permits a fresh parent can expose its
+    // guarded successor within two seconds of the recorded close. Require
+    // the decision's signing median to be due and fresh through that close.
+    // Never use a peer timestamp, or a median belonging to another ledger.
+    let signed_tip = low_latency
+        && latest
+        && (1..=2).contains(&ahead)
+        && child
+            .close_time()
+            .checked_sub(last.close_time())
+            .is_some_and(|span| span <= s.max_age)
+        && st.signing_time.is_some_and(|(n, median)| {
+            n == tip
+                && median <= at
+                && child
+                    .close_time()
+                    .checked_sub(median)
+                    .is_some_and(|age| age <= s.max_age.min(5))
+        });
+    if signed_tip {
+        end = tip;
+    }
     Ok((
         st,
         View {
             range: first..=end,
             at,
             latest,
-            waiting,
+            waiting: waiting && !signed_tip,
         },
     ))
 }
@@ -1244,6 +1267,76 @@ fn compact_ids_follow_metadata_in_all_ledger_projections() {
             assert!(row["tx_json"].get("ctid").is_none());
         }
     }
+}
+
+#[test]
+fn low_latency_requires_an_already_signed_direct_tip() {
+    let dir = support::Paths::new();
+    let state = fixture_state(Some(&dir), 30);
+    let mut s = lock(&state).unwrap();
+    let c = s.authority.clone().unwrap();
+    let close = s.native.as_ref().unwrap().header(49).unwrap().close_time();
+    let at = close - 2;
+    {
+        let mut c = c.lock().unwrap();
+        c.tuning = live::Tuning::LOW_LATENCY;
+        c.last_refresh = Some(close - 20);
+        c.last_event = close - 3;
+    }
+    let tip = |s: &mut State, clock| {
+        let view = available(s, || Ok(clock)).unwrap().1;
+        (*view.range.end(), view.latest, view.waiting)
+    };
+    for invalid in [
+        None,
+        Some((48, at)),
+        Some((49, at + 1)),
+        Some((49, close - 6)),
+    ] {
+        s.native.as_mut().unwrap().signing_time = invalid;
+        assert_eq!(tip(&mut s, at), (48, true, true));
+    }
+    s.native.as_mut().unwrap().signing_time = Some((49, close - 5));
+    assert_eq!(tip(&mut s, close - 3), (48, true, true));
+    assert_eq!(tip(&mut s, at), (49, true, false));
+    c.lock().unwrap().last_event = at + 1;
+    assert_eq!(tip(&mut s, at), (48, true, true));
+    c.lock().unwrap().last_event = at;
+    s.native.as_mut().unwrap().pending = Some(51);
+    assert_eq!(tip(&mut s, at), (48, false, false));
+    s.native.as_mut().unwrap().pending = None;
+    c.lock().unwrap().refreshed = false;
+    assert_eq!(tip(&mut s, at), (48, false, false));
+    c.lock().unwrap().refreshed = true;
+    s.max_age = 8;
+    assert_eq!(tip(&mut s, at), (48, true, true));
+    s.max_age = 30;
+    s.native.as_mut().unwrap().signing_time = Some((49, at));
+    let info =
+        dispatch_with_clock(&mut s, "server_info", Params::default(), None, || Ok(at)).unwrap();
+    assert_eq!(info["info"]["validated_ledger"]["seq"], 49);
+    assert_eq!(info["info"]["validated_ledger"]["age"], 0);
+    assert_eq!(info["info"]["complete_ledgers"], "42-49");
+    assert!(info["info"].get("deferred_ledgers").is_none());
+    let ledger =
+        dispatch_with_clock(&mut s, "ledger_closed", Params::default(), None, || Ok(at)).unwrap();
+    assert_eq!(ledger["ledger_time"], close);
+    drop(s);
+    let mut sub = Subscription {
+        ledger: true,
+        cursor: 48,
+        ..Default::default()
+    };
+    let events = notifications_at(&state, &mut sub, || Ok(at)).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["ledger_index"], 49);
+    assert_eq!(events[0]["ledger_time"], close);
+    assert_eq!(sub.waiting_at, None);
+    assert!(
+        notifications_at(&state, &mut sub, || Ok(close))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

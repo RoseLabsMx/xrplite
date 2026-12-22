@@ -150,7 +150,7 @@ python -B tools/qualify_tip.py --online --reference-host "$REFERENCE_HOST" \
   --low-latency --history --seconds 900 --relative-timings
 ```
 
-The observer includes five seconds before the windows and ten seconds afterwards in the overall report. Each `streams.five_minutes` row groups first reference receipts in a half-open 300-second interval and matches across boundaries. Inspect both streams for single subscriptions, gaps and errors. Require complete matches in each window. For a strict sub-750 ms p95, fewer than or equal to 5% of arrivals may take 750 ms or longer. Check `at_least_750ms` before rounding. The clock columns compare against a strict UTC close boundary and never change `raw_ms`. These short diagnostics keep the existing qualification failures for short and experimental runs.
+The observer includes five seconds before the windows and ten seconds afterwards in the overall report. Each `streams.five_minutes` row groups first reference receipts in a half-open 300-second interval and matches across boundaries. Inspect both streams for single subscriptions, gaps and errors. Require complete matches in each window. For a strict sub-750 ms p95, fewer than or equal to 5% of arrivals may take 750 ms or longer. Check `at_least_750ms` before rounding. The clock columns compare against a strict UTC close boundary and never change `raw_ms`. For the low-latency profile, `clock_floor_ms` describes the wait under the default strict rule. A negative `after_eligible_ms` can mean the verified tip was already visible under the bounded signing-time rule. These short diagnostics keep the existing qualification failures for short and experimental runs.
 
 ### Sustained history comparison
 
