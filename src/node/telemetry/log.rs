@@ -132,6 +132,13 @@ pub fn reason(e: &(dyn std::error::Error + 'static)) -> &'static str {
         "disk reserve" => "insufficient free disk space",
         "index full" | "duplicate or full store" => "ledger or transaction index limit reached",
         "missing guard or mismatched store" => "database and guard do not match",
+        "ambiguous journal" => "both journal versions exist. Preserve both and investigate",
+        "unknown segment version" | "unexpected segment version" => {
+            "incompatible body storage format"
+        }
+        "invalid body slot" | "invalid body location" | "invalid body frame" => {
+            "invalid body segment"
+        }
         "foreign policy" => "stored policy differs from configuration",
         "guard lock" => {
             "cannot lock the guard directory. Check for another writer and filesystem lock support"

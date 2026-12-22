@@ -24,7 +24,7 @@ target/release/xrplite check --config "$work/xrplite.cfg"
 target/release/xrplite run --config "$work/xrplite.cfg"
 ```
 
-The node creates its own identity and database next to the copied configuration. It connects to public peers and validator list sites, then begins accumulating history. Keep the directory for restarts. Use a persistent location for longer runs and [plan disk capacity](docs/storage.md) before starting.
+The node creates its own identity and database next to the copied configuration. It connects to public peers and validator list sites, then begins accumulating history. Keep the directory for restarts. New stores use Zstandard. See [storage migration and rollback](docs/storage.md#upgrading-and-rolling-back) before upgrading an existing store or returning to an older binary. Use a persistent location for longer runs and [plan disk capacity](docs/storage.md) before starting.
 
 From another terminal, inspect local progress.
 

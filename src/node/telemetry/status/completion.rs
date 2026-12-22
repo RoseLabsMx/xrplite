@@ -8,7 +8,7 @@ fn store_bytes(root: &Path) -> Option<u64> {
         let entry = entry.ok()?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name == "observations"
+        if matches!(name, "observations" | "observations.v1")
             || name
                 .strip_prefix("ledger-")
                 .and_then(|s| s.strip_suffix(".bin"))

@@ -2,7 +2,8 @@
 //! filename, a missing index entry, or the current coverage floor.
 use super::*;
 use journal::Mode;
-use std::{fs, os::unix::fs::MetadataExt};
+use segment::check_file;
+use std::fs;
 
 struct Change {
     segment: u32,
@@ -15,24 +16,25 @@ pub(super) struct Plan {
     changes: Vec<Change>,
     retired_bytes: u64,
     tail_bytes: u64,
-}
-
-fn check_file(m: &fs::Metadata) -> Result<()> {
-    require(
-        m.is_file() && m.nlink() == 1 && m.mode() & 0o077 == 0,
-        "unsafe segment",
-    )
+    stored_bytes: u64,
+    v1_segments: usize,
 }
 
 impl Plan {
     // Called only for authenticated retirements. Most files will already
     // be absent. Do not change anything until replay AND body checks finish.
-    pub(super) fn retired(&mut self, chain: &Chain, segment: u32, end: u64) -> Result<()> {
+    pub(super) fn retired(
+        &mut self,
+        chain: &Chain,
+        segment: u32,
+        regions: &[scan::Region],
+    ) -> Result<()> {
         let before = match fs::symlink_metadata(chain.segment(segment * 256)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             other => other?,
         };
         check_file(&before)?;
+        let (_, end) = chain.segment_layout(segment, regions)?;
         require(before.len() == end, "changed segment")?;
         self.retired_bytes = self
             .retired_bytes
@@ -50,7 +52,14 @@ impl Plan {
         for change in &self.changes {
             require(!chain.ends.contains_key(&change.segment), "unsafe prune")?;
         }
-        for (&segment, &keep) in &chain.ends {
+        for &segment in chain.ends.keys() {
+            let (versioned, keep) = chain.segment_layout(segment, &chain.regions(segment))?;
+            require(!versioned || chain.versioned, "unexpected segment version")?;
+            self.stored_bytes = self
+                .stored_bytes
+                .checked_add(keep)
+                .ok_or("invalid location")?;
+            self.v1_segments += usize::from(versioned);
             let before = fs::symlink_metadata(chain.segment(segment * 256))?;
             check_file(&before)?;
             require(keep > 0 && before.len() >= keep, "truncated segment")?;
@@ -69,7 +78,7 @@ impl Plan {
         }
         Ok(())
     }
-    fn reclaim(&self, chain: &Chain, journal: &journal::Journal) -> Result<()> {
+    pub(super) fn reclaim(&self, chain: &Chain, journal: &journal::Journal) -> Result<()> {
         require(
             !chain.failed && chain.repair.is_empty(),
             "body repair required",
@@ -84,20 +93,26 @@ impl Plan {
                 .open(&path)?;
             let current = file.metadata()?;
             check_file(&current)?;
+            let keep = if chain.ends.contains_key(&change.segment) {
+                chain
+                    .segment_layout(change.segment, &chain.regions(change.segment))?
+                    .1
+            } else {
+                0
+            };
             require(
-                scan::Stamp::from_metadata(&current) == change.before
-                    && chain.ends.get(&change.segment).copied().unwrap_or(0) == change.keep,
+                scan::Stamp::from_metadata(&current) == change.before && keep == change.keep,
                 "changed segment",
             )?;
             if change.keep == 0 {
-                fs::remove_file(path)?;
+                disk_op!(RemoveRetired, fs::remove_file(path))?;
                 #[cfg(test)]
                 journal::interrupt("reclaim_retired");
             } else {
-                file.set_len(change.keep)?;
+                disk_op!(TrimSegment, file.set_len(change.keep))?;
                 #[cfg(test)]
                 journal::interrupt("reclaim_tail");
-                file.sync_all()?;
+                disk_op!(TrimSegmentSync, file.sync_all())?;
                 #[cfg(test)]
                 journal::interrupt("reclaim_sync");
             }
@@ -116,6 +131,10 @@ impl Chain {
         let report = serde_json::json!({
             "retained_bodies": chain.entries.len(),
             "retained_body_bytes": chain.entries.values().map(|e| e.size as u64).sum::<u64>(),
+            "body_store_version": u8::from(chain.versioned),
+            "versioned_segments": plan.v1_segments,
+            "raw_segments": chain.ends.len() - plan.v1_segments,
+            "stored_segment_bytes": plan.stored_bytes,
             "pending_join": chain.pending.is_some(),
             "journal_logical_bytes": journal.len,
             "journal_guarded_bytes": journal.disk,
@@ -135,6 +154,7 @@ impl Chain {
         let journal = collector.journal.take().ok_or("missing journal")?;
         let scratch = journal.packing_bytes()?;
         let tail = journal.tail;
+        chain.discard_replacement()?;
         plan.reclaim(&chain, &journal)?;
         let (old, new) = journal.compact()?;
         Ok(format!(

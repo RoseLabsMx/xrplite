@@ -2,6 +2,7 @@
 import argparse
 import http.client
 import json
+import os
 from pathlib import Path
 import resource
 import signal
@@ -52,6 +53,40 @@ def compact(binary, config, guard):
         raise RuntimeError("incomplete cleanup")
 
 
+def conversion(binary, legacy, config, guard, *, upgrade):
+    """Use the actual previous reader on a stopped disposable store."""
+    def inspect(reader, *, reject=False):
+        result = subprocess.run([reader, "verify-store", str(config)], check=False,
+                                capture_output=True, timeout=90)
+        if reject:
+            if result.returncode != 1 or result.stdout:
+                raise RuntimeError("legacy reader did not reject v1")
+            return None
+        result.check_returncode()
+        return json.loads(result.stdout)
+
+    head = guard.read_bytes()
+    before = inspect(binary)
+    if upgrade:
+        inspect(legacy)
+    op = "migrate-bodies" if upgrade else "rollback-bodies"
+    subprocess.run([binary, op, str(config)], check=True, timeout=180)
+    after = inspect(binary)
+    if guard.read_bytes() != head or after["body_store_version"] != int(upgrade):
+        raise RuntimeError("guard changed or wrong store version")
+    if after["raw_segments" if upgrade else "versioned_segments"]:
+        raise RuntimeError("incomplete conversion")
+    keys = ("retained_bodies", "retained_body_bytes", "pending_join",
+            "journal_logical_bytes", "journal_guarded_bytes")
+    old = inspect(legacy, reject=upgrade)
+    for key in keys:
+        if before[key] != after[key] or (old and old[key] != after[key]):
+            raise RuntimeError("conversion changed guarded state")
+    print(dict(conversion=op, retained=after["retained_bodies"],
+               raw_bytes=after["retained_body_bytes"],
+               stored_bytes=after["stored_segment_bytes"]), flush=True)
+
+
 def run(args, work):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -88,7 +123,8 @@ protocol=http
         fresh = set()
         log = work / f"node-{stage}.log"
         with log.open("xb") as sink:
-            proc = subprocess.Popen([args.binary, "run", str(config)], stderr=sink)
+            binary = args.legacy_binary if stage == 0 and args.legacy_binary else args.binary
+            proc = subprocess.Popen([binary, "run", str(config)], stderr=sink)
             try:
                 while time.monotonic() < end:
                     time.sleep(min(5, max(0, end - time.monotonic())))
@@ -110,7 +146,8 @@ protocol=http
                     if seq:
                         fresh.add(seq)
                     size = sum(f.stat().st_size for f in work.glob("db/ledger-*.bin"))
-                    evidence = (work / "db/observations").stat().st_size
+                    journal = work / "db/observations.v1"
+                    evidence = (journal if journal.exists() else work / "db/observations").stat().st_size
                     if size + evidence + log.stat().st_size > 16 << 30:
                         raise ValueError("trial budget exceeded")
                     print(dict(stage=stage, elapsed=round(time.monotonic()-begin),
@@ -164,6 +201,15 @@ protocol=http
             compact(args.binary, config, guard)
         if proc.returncode != (-signal.SIGKILL if abrupt else 0) or len(fresh) < 2 or tip <= previous:
             raise RuntimeError("insufficient fresh progress or shutdown failure")
+        if args.legacy_binary:
+            conversion(args.binary, args.legacy_binary, config, guard, upgrade=(stage == 0))
+    if args.body_cost:
+        # The node has exited. Read the guarded input offline and write only
+        # to fresh disposable benchmark stores. Never export body contents.
+        subprocess.run([
+            "cargo", "test", "--offline", "--locked", "--release", "--bin", "xrplite",
+            "body_storage_cost", "--", "--ignored", "--nocapture", "--test-threads=1",
+        ], check=True, env=dict(os.environ, XRPLITE_COST_STORE=str(work / "db")))
 
 
 if __name__ == "__main__":
@@ -176,7 +222,13 @@ if __name__ == "__main__":
     parser.add_argument("--compare", action="store_true")
     parser.add_argument("--abrupt",action="store_true",help="kill the disposable child before restart")
     parser.add_argument("--compact", action="store_true", help="repack evidence between runs")
+    parser.add_argument("--legacy-binary", metavar="PATH",
+                        help="start on the previous binary, migrate, restart on v1 and roll back")
+    parser.add_argument("--body-cost", action="store_true",
+                        help="compare body codecs offline on the stopped disposable trial")
     args = parser.parse_args()
+    if args.legacy_binary and not args.restart:
+        parser.error("--legacy-binary requires --restart")
     if (args.abrupt or args.compact) and not args.restart:
         parser.error("--abrupt and --compact require --restart")
     if not (4 <= args.peers <= 50 and (120 if args.restart else 60) <= args.seconds <= 3600):

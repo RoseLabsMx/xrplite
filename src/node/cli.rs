@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use xrplite::{HashMismatch, ParseLedgerHashError, RawLedgerHeader};
 
 const NODE_USAGE: &str = "Usage: xrplite run|check|compact|verify-store [--config] FILE
+       xrplite migrate-bodies|rollback-bodies [--config] FILE
        xrplite version
        xrplite --help";
 const DIAGNOSTICS: &str = "Diagnostics (untrusted observations)

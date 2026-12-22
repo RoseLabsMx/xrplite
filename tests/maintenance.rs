@@ -91,7 +91,15 @@ fn offline_verification_preserves_evidence_and_compaction_is_repeatable() {
     for path in [&guard, &journal, &packing] {
         let lock = File::open(path).unwrap();
         lock.try_lock().unwrap();
-        for op in ["verify-store", "compact"] {
+        for op in [
+            "verify-store",
+            "compact",
+            "migrate-bodies",
+            "rollback-bodies",
+        ] {
+            if path == &packing && op.ends_with("-bodies") {
+                continue;
+            }
             let out = run(op);
             assert!(!out.status.success() && out.stdout.is_empty());
             assert!(String::from_utf8_lossy(&out.stderr).contains("cannot lock"));
@@ -117,7 +125,12 @@ fn offline_verification_preserves_evidence_and_compaction_is_repeatable() {
     halted.extend(b"tail");
     fs::write(&journal, &halted).unwrap();
     fs::write(guard.join("head"), &stopped).unwrap();
-    for op in ["verify-store", "compact"] {
+    for op in [
+        "verify-store",
+        "compact",
+        "migrate-bodies",
+        "rollback-bodies",
+    ] {
         let out = run(op);
         assert!(!out.status.success() && out.stdout.is_empty());
         assert!(String::from_utf8_lossy(&out.stderr).contains("trust conflict"));
@@ -129,7 +142,12 @@ fn offline_verification_preserves_evidence_and_compaction_is_repeatable() {
     // Damage in the guarded prefix must prevent any cleanup.
     data[42] ^= 1;
     fs::write(&journal, &data).unwrap();
-    for op in ["verify-store", "compact"] {
+    for op in [
+        "verify-store",
+        "compact",
+        "migrate-bodies",
+        "rollback-bodies",
+    ] {
         let out = run(op);
         assert!(!out.status.success() && out.stdout.is_empty());
         assert!(String::from_utf8_lossy(&out.stderr).contains("integrity"));
@@ -151,5 +169,30 @@ fn offline_verification_preserves_evidence_and_compaction_is_repeatable() {
     assert_eq!(fs::metadata(&journal).unwrap().ino(), packed.ino());
     assert_eq!(fs::read(&unrelated).unwrap(), b"unknown");
     assert_eq!(fs::read(guard.join("head")).unwrap(), head);
+    assert_eq!(after["body_store_version"], 0);
+    let versioned = db.join("observations.v1");
+    for op in [
+        "migrate-bodies",
+        "migrate-bodies",
+        "rollback-bodies",
+        "rollback-bodies",
+    ] {
+        assert!(run(op).status.success());
+        let v1 = op == "migrate-bodies";
+        assert_eq!(verify()["body_store_version"], u8::from(v1));
+        assert_eq!(versioned.exists(), v1);
+        assert_ne!(journal.exists(), v1);
+        assert_eq!(
+            fs::metadata(if v1 { &versioned } else { &journal })
+                .unwrap()
+                .ino(),
+            packed.ino()
+        );
+        assert_eq!(fs::read(guard.join("head")).unwrap(), head);
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unknown");
+    }
+    fs::copy(&journal, &versioned).unwrap();
+    assert!(!run("verify-store").status.success());
+    assert!(!run("migrate-bodies").status.success());
     fs::remove_dir_all(root).unwrap();
 }

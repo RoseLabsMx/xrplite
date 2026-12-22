@@ -11,11 +11,12 @@ use std::{
     },
 };
 
-struct Region {
-    n: u32,
-    offset: u64,
-    size: usize,
-    digest: [u8; 32],
+#[derive(Clone, Debug)]
+pub(super) struct Region {
+    pub(super) n: u32,
+    pub(super) offset: u64,
+    pub(super) size: usize,
+    pub(super) digest: [u8; 32],
 }
 
 #[derive(PartialEq, Eq)]
@@ -49,7 +50,23 @@ fn open(path: &Path) -> Option<File> {
 // The only successful fast path checks every exact body against the
 // digest from its authenticated journal frame, in physical file order.
 fn check(file: &mut File, regions: &[Region], buffer: &mut Vec<u8>, mut mismatch: impl FnMut(u32)) {
-    let mut cursor = Some(0);
+    let Ok(layout) = segment::Layout::read(file) else {
+        for row in regions {
+            mismatch(row.n);
+        }
+        return;
+    };
+    if layout.versioned() {
+        for e in regions {
+            if layout.load(file, e.n, e.offset, e.size, buffer).is_err()
+                || sha2::Sha256::digest(&*buffer)[..] != e.digest
+            {
+                mismatch(e.n);
+            }
+        }
+        return;
+    }
+    let mut cursor = None;
     for e in regions {
         if buffer.len() < e.size {
             buffer.resize(e.size, 0);
@@ -173,7 +190,7 @@ impl Drop for Worker {
 }
 
 impl Chain {
-    fn regions(&self, segment: u32) -> Vec<Region> {
+    pub(super) fn regions(&self, segment: u32) -> Vec<Region> {
         let base = segment * 256;
         let mut rows: Vec<_> = self
             .entries

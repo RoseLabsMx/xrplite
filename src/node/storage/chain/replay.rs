@@ -14,7 +14,7 @@ impl Profile {
         s: &mut Chain,
         c: &mut Collector,
         mut raw: &[u8],
-    ) -> Result<Option<(u32, u64)>> {
+    ) -> Result<Option<(u32, Vec<scan::Region>)>> {
         let mut retired = None;
         let start = Instant::now();
         let tag = part(&mut raw, 1)?[0];

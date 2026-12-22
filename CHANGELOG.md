@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* Use versioned Zstandard level 1 body segments for new databases. Existing raw stores remain readable and writable. Add [offline migration and rollback](docs/storage.md#upgrading-and-rolling-back) with verified copy-on-write repairs.
+
+* Halt direct publication on a failed segment directory sync. Exercise returned disk errors and short writes alongside process exits. Compare [body storage costs](docs/body-storage.md) on disposable stores.
+
 * Add read-only offline `verify-store` and recover space after interrupted journal packing, segment appends and retirements with [offline compaction](docs/storage.md#maintenance). Fully packed journals skip the rewrite.
 
 * Render known permissions by name in expanded transactions and affected objects. Include `offer_id` when a successful NFT mint creates an offer. See the [Mainnet comparison](docs/testing.md#expanded-ledger-comparison).

@@ -1,7 +1,11 @@
 //! Authenticated local decisions and a single copy of every committed body.
+#[cfg(test)]
+mod body_cost;
 mod maintenance;
+mod replace;
 mod replay;
 mod scan;
+mod segment;
 use crate::*;
 use live::Collector;
 use std::{
@@ -69,6 +73,7 @@ pub struct Chain {
     pub pressure: Pressure,
     pub policy: policy::Policy,
     entries: BTreeMap<u32, Entry>,
+    versioned: bool,
     ends: BTreeMap<u32, u64>,
     pub through: u32,
     pub signing_time: Option<(u32, u32)>,
@@ -131,6 +136,7 @@ impl Chain {
             pressure: Pressure::Normal,
             policy: policy.clone(),
             entries: Default::default(),
+            versioned: false,
             ends: Default::default(),
             through: 0,
             signing_time: None,
@@ -159,15 +165,16 @@ impl Chain {
             let plan = &mut plan;
             let mut worker = scan::Worker::default();
             journal::Journal::open_profiled(&policy, mode, move |raw| {
-                if let Some((segment, end)) = profile.event(chain, collector, raw)?
+                if let Some((segment, regions)) = profile.event(chain, collector, raw)?
                     && mode != journal::Mode::Run
                 {
-                    plan.retired(chain, segment, end)?;
+                    plan.retired(chain, segment, &regions)?;
                 }
                 worker.offer(chain);
                 Ok(())
             })?
         };
+        s.versioned = j.versioned();
         let progress = s.replay_index.take().ok_or("missing replay state")?;
         profile.report(log, &timing, progress.index_time, s.transactions);
         require(c.last_event <= now()?, "clock behind journal")?;
@@ -198,6 +205,21 @@ impl Chain {
             ),
         );
         if mode == journal::Mode::Run {
+            for &group in s.ends.keys() {
+                let base = group * 256;
+                let damaged = s.repair.range(base..=base + 255).next().is_some();
+                if damaged && !s.segment(base).try_exists()? {
+                    continue;
+                }
+                let rows = if damaged {
+                    Vec::new()
+                } else {
+                    s.regions(group)
+                };
+                let (versioned, _) = s.segment_layout(group, &rows)?;
+                require(!versioned || s.versioned, "unexpected segment version")?;
+            }
+            s.discard_replacement()?;
             s.check_disk(log)?;
         } else {
             require(s.repair.is_empty(), "body repair required")?;
@@ -210,7 +232,7 @@ impl Chain {
         Ok((s, c, plan))
     }
     fn sync_root(&self) -> Result<()> {
-        File::open(&self.policy.root)?.sync_all()?;
+        disk_op!(SegmentDir, File::open(&self.policy.root)?.sync_all())?;
         #[cfg(test)]
         journal::interrupt("segments");
         Ok(())
@@ -234,10 +256,20 @@ impl Chain {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.segment(n))?;
-        f.seek(SeekFrom::Start(e.offset))?;
-        let mut raw = vec![0; e.size];
-        f.read_exact(&mut raw)?;
-        let pairs = Body::decode(&raw)?;
+        let layout = segment::Layout::read(&mut f)?;
+        require(
+            !layout.versioned() || self.versioned,
+            "unexpected segment version",
+        )?;
+        Self::read_body(&mut f, &layout, e)
+    }
+    fn read_body(f: &mut File, layout: &segment::Layout, e: &Entry) -> Result<Body> {
+        let mut raw = Vec::new();
+        layout.load(f, e.h.sequence(), e.offset, e.size, &mut raw)?;
+        Self::verify_body(e, &raw)
+    }
+    fn verify_body(e: &Entry, raw: &[u8]) -> Result<Body> {
+        let pairs = Body::decode(raw)?;
         let b = Body::encode(&e.h, &pairs)?;
         require(
             sha2::Sha256::digest(prefixes(&pairs)?.as_flattened())[..] == e.checksum,
@@ -272,42 +304,27 @@ impl Chain {
         )?;
         let b = Body::encode(&e.h, &l.pairs())?;
         require(b.bytes().len() == e.size, "repair size")?;
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.segment(n))?;
-        require(
-            f.metadata()?.is_file() && std::os::unix::fs::MetadataExt::nlink(&f.metadata()?) == 1,
-            "unsafe repair",
-        )?;
-        f.seek(SeekFrom::Start(e.offset))?;
-        let bytes = b.bytes();
-        #[cfg(test)]
-        let bytes = {
-            let (first, rest) = bytes.split_at(bytes.len() / 2);
-            f.write_all(first)?;
-            journal::interrupt("partial_repair");
-            rest
-        };
-        f.write_all(bytes)?;
-        #[cfg(test)]
-        journal::interrupt("body");
-        f.sync_all()?;
-        #[cfg(test)]
-        journal::interrupt("segment");
-        self.sync_root()?;
+        Self::verify_body(e, b.bytes())?;
+        self.replace_segment(n / 256, self.versioned, Some((n, &b)))?;
         self.body(n)?;
         self.repair.remove(&n);
         Ok(())
     }
     fn write_body(&mut self, l: &acquire::Ledger, out: &mut Vec<u8>) -> Result<()> {
-        let n = l.header.sequence();
         let b = Body::encode(&l.header, &l.pairs())?;
+        self.store_encoded(l, b.bytes(), out, &mut BTreeMap::new())
+    }
+    fn store_encoded(
+        &mut self,
+        l: &acquire::Ledger,
+        bytes: &[u8],
+        out: &mut Vec<u8>,
+        staged: &mut BTreeMap<u32, (u64, bool)>,
+    ) -> Result<()> {
+        let n = l.header.sequence();
+        require(!self.entries.contains_key(&n), "duplicate body")?;
         require(
-            self.headroom()? > (512 << 20) + b.bytes().len() as u64,
+            self.headroom()? > (512 << 20) + segment::HEADER as u64 + bytes.len() as u64,
             "disk reserve",
         )?;
         let mut f = OpenOptions::new()
@@ -318,29 +335,44 @@ impl Chain {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.segment(n))?;
-        require(
-            f.metadata()?.is_file() && std::os::unix::fs::MetadataExt::nlink(&f.metadata()?) == 1,
-            "unsafe segment",
-        )?;
-        let offset = self.ends.entry(n / 256).or_default();
-        require(f.metadata()?.len() >= *offset, "truncated segment")?;
-        f.seek(SeekFrom::Start(*offset))?;
-        f.write_all(b.bytes())?;
-        #[cfg(test)]
-        journal::interrupt("body");
-        f.sync_all()?;
+        let meta = f.metadata()?;
+        segment::check_file(&meta)?;
+        let group = n / 256;
+        let offset = self.ends.get(&group).copied().unwrap_or(0);
+        let (end, versioned) = if let Some(&cursor) = staged.get(&group) {
+            cursor
+        } else if offset == 0 {
+            (segment::initialize(&mut f, self.versioned)?, self.versioned)
+        } else {
+            let layout = segment::Layout::read(&mut f)?;
+            require(
+                !layout.versioned() || self.versioned,
+                "unexpected segment version",
+            )?;
+            let end = layout.end(&self.regions(group))?;
+            require(meta.len() >= end, "truncated segment")?;
+            (end, layout.versioned())
+        };
+        let next = segment::write(&mut f, n, end, bytes, versioned, false)?;
+        staged.insert(group, (next, versioned));
+        disk_op!(BodySync, f.sync_all())?;
         #[cfg(test)]
         journal::interrupt("segment");
         out.extend(l.header.wire_bytes());
         out.extend(offset.to_be_bytes());
-        out.extend((u32::try_from(b.bytes().len())? | (1 << 31)).to_be_bytes());
-        out.extend(sha2::Sha256::digest(b.bytes()));
+        out.extend((u32::try_from(bytes.len())? | (1 << 31)).to_be_bytes());
+        out.extend(sha2::Sha256::digest(bytes));
         let ids = prefixes(&l.pairs())?;
         out.extend((ids.len() as u32).to_be_bytes());
         for id in ids {
             out.extend(id);
         }
-        *offset += b.bytes().len() as u64;
+        self.ends.insert(
+            group,
+            offset
+                .checked_add(bytes.len() as u64)
+                .ok_or("invalid location")?,
+        );
         Ok(())
     }
     fn read_entry(&self, data: &mut &[u8]) -> Result<Entry> {
@@ -479,15 +511,21 @@ impl Chain {
         Ok(())
     }
     pub fn commit(&mut self, c: &mut Collector, batch: &[anchor::Candidate]) -> Result<()> {
-        let at = now()?;
+        self.commit_at(c, batch, now()?)
+    }
+    fn commit_at(&mut self, c: &mut Collector, batch: &[anchor::Candidate], at: u32) -> Result<()> {
         require(c.tick(at)? && !self.failed, "admission suspended")?;
         let old = self.ends.clone();
         let mut out = (batch.len() as u32).to_be_bytes().to_vec();
+        // A segment is not durable until the directory sync succeeds too.
+        // Leave coverage closed on any I/O failure in this phase.
+        self.failed = true;
+        let mut staged = BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
         for a in batch {
-            if let Err(e) = self.write_body(&a.body, &mut out) {
-                self.failed = true;
-                return Err(e);
-            }
+            require(seen.insert(a.body.header.sequence()), "duplicate body")?;
+            let b = Body::encode(&a.body.header, &a.body.pairs())?;
+            self.store_encoded(&a.body, b.bytes(), &mut out, &mut staged)?;
             out.extend(a.parent.wire_bytes());
             for nodes in [&a.paths.0, &a.paths.1, &a.chain] {
                 add_path(&mut out, nodes);
@@ -495,6 +533,7 @@ impl Chain {
         }
         self.ends = old;
         self.sync_root()?;
+        self.failed = false;
         require(
             self.entries.len() + batch.len() <= 1_100_000
                 && self.transactions + batch.iter().map(|a| a.body.rows.len()).sum::<usize>()
@@ -608,7 +647,7 @@ impl Chain {
         self.failed = false;
         Ok(())
     }
-    fn retire(&mut self, mut data: &[u8]) -> Result<(u32, u64)> {
+    fn retire(&mut self, mut data: &[u8]) -> Result<(u32, Vec<scan::Region>)> {
         let next = num(&mut data)?;
         let first = *self.entries.first_key_value().ok_or("empty store")?.0;
         require(
@@ -619,19 +658,21 @@ impl Chain {
                 && self.pending.is_none(),
             "unsafe prune",
         )?;
+        let regions = self.regions(first / 256);
         for n in first..next {
             if let Some(e) = self.entries.remove(&n) {
                 self.hashes.remove(e.h.hash().as_bytes());
             }
         }
         self.transactions -= self.index.retire(first / 256);
-        let end = self.ends.remove(&(first / 256)).ok_or("invalid location")?;
+        self.ends.remove(&(first / 256)).ok_or("invalid location")?;
         if let Some(progress) = &mut self.replay_index {
             progress.retire(first / 256);
         }
-        Ok((first / 256, end))
+        Ok((first / 256, regions))
     }
     pub fn prune(&mut self, c: &mut Collector) -> Result<()> {
+        require(!self.failed, "writer fault")?;
         if self.pending.is_some() {
             return Ok(());
         }
@@ -645,7 +686,7 @@ impl Chain {
             c.record(10, now()?, &raw)?;
             #[cfg(test)]
             journal::interrupt("retirement");
-            std::fs::remove_file(self.segment(low))?;
+            disk_op!(Prune, std::fs::remove_file(self.segment(low)))?;
             #[cfg(test)]
             journal::interrupt("retired_unlink");
             self.sync_root()?;
@@ -769,6 +810,7 @@ fn fixture_body(text: &str) -> acquire::Ledger {
 #[test]
 fn interrupted_publication() {
     use std::{env, process::Command};
+    let _trial = journal::CRASH_TRIAL.lock().unwrap();
     let log = log::Log {
         level: log::Level::Warn,
     };
@@ -797,7 +839,9 @@ fn interrupted_publication() {
         panic!("missed interruption");
     }
     for stage in [
+        "segment_header",
         "body",
+        "segment_slot",
         "segment",
         "segments",
         "frame",
@@ -857,7 +901,7 @@ fn corrupted_body_blocks_coverage_until_verified_repair() {
     assert!(s.repair.is_empty());
     assert_eq!(
         s.entries[&n].body_digest[..],
-        sha2::Sha256::digest(std::fs::read(s.segment(n)).unwrap())[..]
+        sha2::Sha256::digest(s.body(n).unwrap().bytes())[..]
     );
     assert!(s.read_entry(&mut &bytes[..161]).is_err());
     let mut legacy = bytes.clone();
@@ -891,7 +935,13 @@ fn corrupted_body_blocks_coverage_until_verified_repair() {
     std::fs::remove_file(alias).unwrap();
     s.restore(&public_body()).unwrap();
     assert_eq!(s.coverage().unwrap(), Some(n..=n));
-    file.set_len(1).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 1);
+    OpenOptions::new()
+        .write(true)
+        .open(s.segment(n))
+        .unwrap()
+        .set_len(1)
+        .unwrap();
     s.verify_retained(log::Log {
         level: log::Level::Warn,
     })
@@ -1069,12 +1119,17 @@ fn durable_body_cost() {
         level: log::Level::Warn,
     };
     let (mut st, mut c) = Chain::open(p.clone(), log).unwrap();
-    let body = public_body();
+    let mut body = public_body();
     assert!(st.can_fill());
     let start = Instant::now();
-    for _ in 0..128 {
-        body.header.check_transactions(&body.pairs()).unwrap();
-        st.write_body(&body, &mut Vec::new()).unwrap();
+    for i in 256..384u32 {
+        let mut h = *body.header.wire_bytes();
+        h[..4].copy_from_slice(&i.to_be_bytes());
+        body.header = Header::try_from(h.as_slice()).unwrap();
+        let mut entry = Vec::new();
+        st.write_body(&body, &mut entry).unwrap();
+        st.insert(st.read_entry(&mut entry.as_slice()).unwrap())
+            .unwrap();
         st.sync_root().unwrap();
         // As in interrupted_publication, sync a real clock event instead of a
         // decision. Journal payloads here are smaller than history decisions.

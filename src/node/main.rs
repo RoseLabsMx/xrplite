@@ -50,12 +50,25 @@ fn run(args: &[String]) -> Result<()> {
         [op, child, bundle] if op == "check-bundle" => {
             return cli::bundle::check(Path::new(child), Path::new(bundle));
         }
-        [op, file] if matches!(op.as_str(), "check" | "run" | "compact" | "verify-store") => {
+        [op, file]
+            if matches!(
+                op.as_str(),
+                "check" | "run" | "compact" | "verify-store" | "migrate-bodies" | "rollback-bodies"
+            ) =>
+        {
             return config::node(op, Path::new(file));
         }
         [op, flag, file]
             if flag == "--config"
-                && matches!(op.as_str(), "check" | "run" | "compact" | "verify-store") =>
+                && matches!(
+                    op.as_str(),
+                    "check"
+                        | "run"
+                        | "compact"
+                        | "verify-store"
+                        | "migrate-bodies"
+                        | "rollback-bodies"
+                ) =>
         {
             return config::node(op, Path::new(file));
         }
@@ -145,6 +158,8 @@ fn main() -> std::process::ExitCode {
             | "check"
             | "compact"
             | "verify-store"
+            | "migrate-bodies"
+            | "rollback-bodies"
             | "version"
             | "-V"
             | "--version"
@@ -167,6 +182,7 @@ fn main() -> std::process::ExitCode {
                 "check" => Some("Configuration check failed"),
                 "compact" => Some("Store compaction failed"),
                 "verify-store" => Some("Store verification failed"),
+                "migrate-bodies" | "rollback-bodies" => Some("Body conversion failed"),
                 "run" => Some("Observer stopped"),
                 _ => None,
             } {

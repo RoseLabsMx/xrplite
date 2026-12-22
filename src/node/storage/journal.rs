@@ -14,6 +14,7 @@ pub(super) enum Mode {
     Run,
     Verify,
     Compact,
+    Convert,
 }
 fn private(dir: &Path, create: bool) -> Result<()> {
     if create {
@@ -101,6 +102,12 @@ pub fn interrupt(stage: &str) {
         std::process::exit(97);
     }
 }
+// A concurrent child launch can briefly hold a duplicate of another
+// test's locked descriptor before exec. Keep the crash trials separate
+// through their immediate reopens. The real locks must still succeed once.
+#[cfg(test)]
+pub(super) static CRASH_TRIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const BLOCK: usize = 4 << 20;
 // An unpacked unit is either one original frame or a bounded group of
 // complete frames. Authenticate the original logical chain in both cases.
@@ -151,14 +158,55 @@ fn pack(out: &mut File, block: &mut Vec<u8>, remaining: &mut u64) -> Result<()> 
         out.write_all(&((packed.len() as u32) | (1 << 31)).to_be_bytes())?;
         out.write_all(&(block.len() as u32).to_be_bytes())?;
         out.write_all(&Sha256::digest(&packed))?;
-        out.write_all(&packed)?;
+        disk_write!(Packed, *out, &packed)?;
     } else {
-        out.write_all(block)?;
+        disk_write!(Packed, *out, block)?;
     }
     block.clear();
     Ok(())
 }
+fn exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl Journal {
+    pub(super) fn versioned(&self) -> bool {
+        self.path.ends_with("observations.v1")
+    }
+
+    // Keep both locks on the same inodes across the change. Move to v1
+    // before publishing any compressed segment, back only after every raw
+    // replacement has reached disk. Never change the protected head.
+    pub(super) fn set_version(&mut self, versioned: bool) -> Result<()> {
+        require(self.mode == Mode::Convert, "read-only journal")?;
+        self.stable()?;
+        if self.versioned() != versioned {
+            let name = if versioned {
+                "observations.v1"
+            } else {
+                "observations"
+            };
+            let next = self.path.with_file_name(name);
+            require(!exists(&next)?, "ambiguous journal")?;
+            disk_op!(VersionRename, fs::rename(&self.path, &next))?;
+            self.path = next;
+            #[cfg(test)]
+            interrupt("version_rename");
+        }
+        // Also repeat a possibly failed directory sync on retry.
+        disk_op!(
+            VersionDir,
+            File::open(self.path.parent().ok_or("root")?)?.sync_all()
+        )?;
+        #[cfg(test)]
+        interrupt("version_dir");
+        self.stable()
+    }
+
     fn packing_file(&self) -> Result<Option<File>> {
         let path = self.path.with_file_name("observations.packing");
         match fs::symlink_metadata(&path) {
@@ -179,10 +227,10 @@ impl Journal {
         self.stable()?;
         require(self.mode != Mode::Verify, "read-only journal")?;
         if self.tail != 0 {
-            self.file.set_len(self.disk)?;
+            disk_op!(TrimJournal, self.file.set_len(self.disk))?;
             #[cfg(test)]
             interrupt("tail");
-            self.file.sync_all()?;
+            disk_op!(TrimJournalSync, self.file.sync_all())?;
             #[cfg(test)]
             interrupt("tail_sync");
             self.tail = 0;
@@ -250,7 +298,7 @@ impl Journal {
             interrupt("packing_discard_dir");
             return Ok((self.disk, self.disk));
         }
-        out.sync_all()?;
+        disk_op!(PackedSync, out.sync_all())?;
         #[cfg(test)]
         interrupt("packed");
         let mut next = Self {
@@ -270,10 +318,10 @@ impl Journal {
         next.stable()?;
         self.stable()?;
         require(next.disk == self.disk - remaining, "packed length")?;
-        fs::rename(tmp, &self.path)?;
+        disk_op!(PackedRename, fs::rename(tmp, &self.path))?;
         #[cfg(test)]
         interrupt("packed_rename");
-        File::open(root)?.sync_all()?;
+        disk_op!(PackedDir, File::open(root)?.sync_all())?;
         #[cfg(test)]
         interrupt("packed_dir");
         Ok((self.disk, next.disk))
@@ -304,7 +352,16 @@ impl Journal {
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
             .open(&p.guard)?;
         guard_dir.try_lock().map_err(|_| "guard lock")?;
-        let path = p.root.join("observations");
+        // The journal name gates the physical segment format. Old binaries
+        // require the legacy path and must fail before touching a v1 store.
+        let legacy = p.root.join("observations");
+        let versioned = p.root.join("observations.v1");
+        let path = if new || exists(&versioned)? {
+            require(!exists(&legacy)?, "ambiguous journal")?;
+            versioned
+        } else {
+            legacy
+        };
         let file = open(&path, new, mode != Mode::Verify)?;
         file.try_lock().map_err(|_| "journal lock")?;
         let mut j = Self {
@@ -489,10 +546,10 @@ impl Journal {
         self.failed = true;
         self.file.seek(SeekFrom::Start(self.disk))?;
         for raw in frames {
-            self.file.write_all(&(raw.len() as u32).to_be_bytes())?;
+            disk_write!(Frame, self.file, &(raw.len() as u32).to_be_bytes())?;
             #[cfg(test)]
             interrupt("frame");
-            self.file.write_all(raw)?;
+            disk_write!(Payload, self.file, raw)?;
             #[cfg(test)]
             interrupt("payload");
             self.len = self
@@ -503,7 +560,7 @@ impl Journal {
             #[cfg(test)]
             interrupt("group_frame");
         }
-        self.file.sync_all()?;
+        disk_op!(JournalSync, self.file.sync_all())?;
         #[cfg(test)]
         interrupt("journal");
         self.disk = self.file.stream_position()?;
@@ -515,16 +572,16 @@ impl Journal {
             fs::remove_file(&tmp)?;
         }
         let mut f = open(&tmp, true, true)?;
-        f.write_all(&head)?;
+        disk_write!(Head, f, &head)?;
         #[cfg(test)]
         interrupt("pending");
-        f.sync_all()?;
+        disk_op!(HeadSync, f.sync_all())?;
         #[cfg(test)]
         interrupt("head");
-        fs::rename(tmp, self.guard.join("head"))?;
+        disk_op!(HeadRename, fs::rename(tmp, self.guard.join("head")))?;
         #[cfg(test)]
         interrupt("rename");
-        File::open(&self.guard)?.sync_all()?;
+        disk_op!(GuardDir, File::open(&self.guard)?.sync_all())?;
         #[cfg(test)]
         interrupt("directory");
         self.failed = false;
@@ -549,7 +606,7 @@ fn guarded_prefix() {
     let mut copy = p.clone();
     copy.root = p.root.with_file_name("copy");
     private(&copy.root, true).unwrap();
-    fs::copy(p.root.join("observations"), copy.root.join("observations")).unwrap();
+    fs::copy(&j.path, copy.root.join("observations.v1")).unwrap();
     assert_eq!(
         Journal::open(&copy, |_| Ok(())).err().unwrap().to_string(),
         "guard lock"
@@ -593,6 +650,7 @@ pub fn space(p: &Path) -> Result<u64> {
 
 #[test]
 fn packing_preserves_guard_and_survives_interruptions() {
+    let _trial = CRASH_TRIAL.lock().unwrap();
     let policy = |root, guard| policy::Policy {
         root,
         guard,
@@ -736,6 +794,7 @@ fn vote_append_profile() {
 
 #[test]
 fn interrupted_vote_group() {
+    let _trial = CRASH_TRIAL.lock().unwrap();
     let policy = |root, guard| policy::Policy {
         root,
         guard,
@@ -872,7 +931,7 @@ fn compaction_reserve_is_measured_after_cleanup_and_bounds_output() {
 
     let mut j = Journal::open(&p, |_| Ok(())).unwrap();
     j.append(&[71; 4096]).unwrap();
-    let file = p.root.join("observations");
+    let file = j.path.clone();
     let tmp = p.root.join("observations.packing");
     let head = fs::read(p.guard.join("head")).unwrap();
     let original = fs::read(&file).unwrap();

@@ -1435,6 +1435,12 @@ fn rpc_keeps_only_a_recent_direct_parent_until_due() {
     s.native.as_mut().unwrap().repair.insert(48);
     denied(&mut s, close - 1);
     s.native.as_mut().unwrap().repair.clear();
+    s.native.as_mut().unwrap().failed = true;
+    denied(&mut s, close);
+    let reply = call(&mut s, "server_info", Params::default(), close).unwrap();
+    assert_eq!(reply["info"]["complete_ledgers"], "empty");
+    assert!(reply["info"].get("validated_ledger").is_none());
+    s.native.as_mut().unwrap().failed = false;
     c.lock().unwrap().refreshed = false;
     denied(&mut s, close - 1);
     c.lock().unwrap().refreshed = true;

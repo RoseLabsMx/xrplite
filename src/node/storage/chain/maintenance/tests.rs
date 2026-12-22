@@ -58,6 +58,7 @@ fn segments(chain: &Chain) {
 
 #[test]
 fn interrupted_retirement_and_cleanup() {
+    let _trial = journal::CRASH_TRIAL.lock().unwrap();
     if let Some(root) = env::var_os("XRPLITE_RETIRE_ROOT") {
         let p = policy(
             root.into(),
@@ -71,7 +72,7 @@ fn interrupted_retirement_and_cleanup() {
             let (segment, end) = chain.retire(&raw).unwrap();
             c.record(10, now().unwrap(), &raw).unwrap();
             let mut plan = Plan::default();
-            plan.retired(&chain, segment, end).unwrap();
+            plan.retired(&chain, segment, &end).unwrap();
             chain.verify_retained(LOG).unwrap();
             plan.retained(&chain).unwrap();
             plan.reclaim(&chain, c.journal.as_ref().unwrap()).unwrap();
@@ -119,7 +120,7 @@ fn interrupted_retirement_and_cleanup() {
         let mut profile = replay::Profile::default();
         let (j, _) = journal::Journal::open_profiled(&p, Mode::Compact, |raw| {
             let (segment, end) = profile.event(&mut s, &mut c, raw)?.unwrap();
-            plan.retired(&s, segment, end)
+            plan.retired(&s, segment, &end)
         })
         .unwrap();
         s.verify_retained(LOG).unwrap();
@@ -185,9 +186,11 @@ fn refuse_unsafe_cleanup() {
     assert!(plan.reclaim(&chain, j).is_err());
     assert_eq!(fs::metadata(&file).unwrap().len(), 48);
     assert_eq!(fs::metadata(&alias).unwrap().len(), 48);
-    assert!(Plan::default().retired(&chain, 1, 16).is_err());
+    let mut regions = chain.regions(1);
+    assert!(Plan::default().retired(&chain, 1, &regions).is_err());
+    regions.last_mut().unwrap().size += 32;
     let mut disputed = Plan::default();
-    disputed.retired(&chain, 1, 48).unwrap();
+    disputed.retired(&chain, 1, &regions).unwrap();
     assert!(disputed.retained(&chain).is_err());
     assert!(disputed.reclaim(&chain, j).is_err());
 }
@@ -216,38 +219,49 @@ fn replay_rejects_overlaps_and_holes_before_planning_cleanup() {
     }
 }
 
+fn repair_seed(chain: &mut Chain) {
+    let l = public_body();
+    let n = l.header.sequence();
+    let body = Body::encode(&l.header, &l.pairs()).unwrap();
+    chain
+        .insert(Entry {
+            ids: prefixes(&l.pairs()).unwrap(),
+            h: l.header,
+            offset: 0,
+            size: body.bytes().len(),
+            support: n,
+            checksum: [0; 32],
+            body_digest: sha2::Sha256::digest(body.bytes()).into(),
+        })
+        .unwrap();
+    chain.through = n;
+    chain.verify_retained(LOG).unwrap();
+}
+
 #[test]
 fn interrupted_repair_rechecks_the_complete_body() {
-    let seed = |chain: &mut Chain| {
-        let l = public_body();
-        let n = l.header.sequence();
-        let body = Body::encode(&l.header, &l.pairs()).unwrap();
-        chain
-            .insert(Entry {
-                ids: prefixes(&l.pairs()).unwrap(),
-                h: l.header,
-                offset: 0,
-                size: body.bytes().len(),
-                support: n,
-                checksum: [0; 32],
-                body_digest: sha2::Sha256::digest(body.bytes()).into(),
-            })
-            .unwrap();
-        chain.through = n;
-        chain.verify_retained(LOG).unwrap();
-    };
+    let _trial = journal::CRASH_TRIAL.lock().unwrap();
     if let Some(root) = env::var_os("XRPLITE_REPAIR_ROOT") {
         let p = policy(
             root.into(),
             env::var_os("XRPLITE_REPAIR_GUARD").unwrap().into(),
         );
         let (mut chain, _c) = Chain::open(p, LOG).unwrap();
-        seed(&mut chain);
+        repair_seed(&mut chain);
         assert!(chain.coverage().is_err());
         chain.restore(&public_body()).unwrap();
         panic!("missed interruption");
     }
-    for stage in ["partial_repair", "body", "segment", "segments"] {
+    for stage in [
+        "replace_create",
+        "segment_header",
+        "partial_repair",
+        "body",
+        "segment_slot",
+        "segment",
+        "replace_rename",
+        "segments",
+    ] {
         let d = support::Paths::new();
         let p = policy(d.0.clone(), d.1.clone());
         drop(Chain::open(p.clone(), LOG).unwrap());
@@ -265,9 +279,10 @@ fn interrupted_repair_rechecks_the_complete_body() {
         assert_eq!(out.status.code(), Some(97), "{stage} {out:?}");
         let (mut chain, _c) = Chain::open(p.clone(), LOG).unwrap();
         assert!(chain.coverage().unwrap().is_none());
-        seed(&mut chain);
-        assert_eq!(chain.coverage().is_err(), stage == "partial_repair");
-        if stage == "partial_repair" {
+        repair_seed(&mut chain);
+        let incomplete = !matches!(stage, "replace_rename" | "segments");
+        assert_eq!(chain.coverage().is_err(), incomplete);
+        if incomplete {
             chain.restore(&public_body()).unwrap();
         }
         assert!(chain.repair.is_empty());
@@ -282,4 +297,47 @@ fn interrupted_repair_rechecks_the_complete_body() {
         );
         assert_eq!(fs::read(p.guard.join("head")).unwrap(), head);
     }
+}
+
+mod failures;
+
+#[test]
+fn versioned_cleanup_uses_physical_limits() {
+    let d = support::Paths::new();
+    let (mut chain, c) = Chain::open(policy(d.0.clone(), d.1.clone()), LOG).unwrap();
+    for n in 255..=259u32 {
+        let mut l = public_body();
+        let mut bytes = *l.header.wire_bytes();
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        bytes[112..116].copy_from_slice(&((n - 255) * 86401).to_be_bytes());
+        l.header = Header::try_from(bytes.as_slice()).unwrap();
+        let mut event = vec![];
+        chain.write_body(&l, &mut event).unwrap();
+        chain
+            .insert(chain.read_entry(&mut event.as_slice()).unwrap())
+            .unwrap();
+    }
+    chain.sync_root().unwrap();
+    chain.through = 259;
+    let physical = fs::metadata(chain.segment(256)).unwrap().len();
+    assert!(physical < chain.ends[&1]);
+    let retired = fs::metadata(chain.segment(255)).unwrap().len();
+    let (group, regions) = chain.retire(&256u32.to_be_bytes()).unwrap();
+    let mut plan = Plan::default();
+    plan.retired(&chain, group, &regions).unwrap();
+    OpenOptions::new()
+        .append(true)
+        .open(chain.segment(256))
+        .unwrap()
+        .write_all(b"uncommitted")
+        .unwrap();
+    plan.retained(&chain).unwrap();
+    assert_eq!(plan.retired_bytes, retired);
+    assert_eq!(plan.stored_bytes, physical);
+    assert_eq!(plan.tail_bytes, 11);
+    plan.reclaim(&chain, c.journal.as_ref().unwrap()).unwrap();
+    assert!(!chain.segment(255).exists());
+    assert_eq!(fs::metadata(chain.segment(256)).unwrap().len(), physical);
+    chain.verify_retained(LOG).unwrap();
+    assert!(chain.repair.is_empty());
 }

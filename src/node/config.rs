@@ -519,6 +519,14 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
         )?;
         return Ok(());
     }
+    if matches!(op, "migrate-bodies" | "rollback-bodies") {
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            chain::Chain::convert_bodies(p, log, op == "migrate-bodies")?
+        )?;
+        return Ok(());
+    }
     if op == "compact" {
         writeln!(io::stdout().lock(), "{}", chain::Chain::compact(p, log)?)?;
         return Ok(());

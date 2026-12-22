@@ -1,12 +1,53 @@
 # Storage and recovery
 
-The first `run` creates a private data directory. It generates an overlay identity, caches publisher lists, records observed evidence in `observations` and stores complete ledger bodies in segment files. The guard holds a separately locked head. No operator-supplied bootstrap, evidence or identity file is needed.
+The first `run` creates a private data directory. It generates an overlay identity, caches publisher lists, records evidence in a guarded journal and stores complete ledger bodies in segment files. The guard holds a separately locked head. No operator-supplied bootstrap, evidence or identity file is needed.
 
 ## Durability
 
 The writer syncs bodies before recording a decision, syncs the journal and replaces the guard head atomically. Recovery checks the policy fingerprint and guarded digest before accepting replay. Every body entry must carry a SHA-256 digest. Journals that predate this field require fresh database and guard paths. The node reconstructs coverage and transaction indexes, checks retained bodies and schedules damaged data for verified repair. It must not expose incomplete coverage.
 
+If a direct write fails to sync the segment or its directory, the writer halts and withholds coverage. Pruning cannot reset that failure. Preserve the database and guard, investigate the volume and follow the [offline checks](#maintenance) before restarting. A failed guard directory sync can leave the replacement head visible. Never select a head manually.
+
 A segment spans 256 ledger sequences. Transaction lookups use eight-byte index prefixes and compare the full ID after reading a candidate. Capacity checks cap entries at 1,100,000 ledgers and 167,772,160 transaction locators. Very large retention windows can exceed those limits.
+
+## Body storage versions
+
+New databases use version 1. An existing raw database opens and continues writing version 0 until an explicit offline upgrade. Both versions use the same policy, evidence, logical body offsets, raw lengths and SHA-256 digests. [Measurements](body-storage.md) cover durable writes, random reads and warm restart separately.
+
+* Version 0 uses `observations` and raw segment files.
+* Version 1 uses `observations.v1`. It reads both raw and versioned segments. New segments use Zstandard level 1 independently per ledger. A body stays raw when compression would not shrink it. An existing raw segment continues to receive raw appends until converted.
+* The journal filename prevents a previous binary from opening a partially migrated database. Exactly one journal must exist. Never rename either file by hand. Include the active file and the guard in backups. Update any backup or monitoring rules that name `observations` explicitly.
+
+Each versioned segment starts with the six bytes `XRPLSG` and a big-endian 16-bit version of 1. Its directory has 256 slots selected by the low byte of the sequence. Each contains a big-endian 64-bit physical offset and 32-bit stored length with the high bit marking Zstandard. The header totals 3,080 bytes. Only entries in the authenticated journal can select slots. Startup checks the physical spans in logical append order. An uncommitted slot cannot publish a body.
+
+A compressed entry must be a single standard frame with an explicit content size matching the bounded journal length. Trailing bytes, unknown versions and invalid spans fail verification. Recovery decompresses before comparing the original body digest. The usual full transaction and locator checks still apply to alternate traversal orders after repair. Reads of a ledger decompress only its body.
+
+### Upgrading and rolling back
+
+Stop the writer and back up the database and guard together. Run these commands with the **new binary** on the stopped store. They use both writer locks and require successful evidence replay and retained-body verification.
+
+```sh
+xrplite verify-store --config FILE
+xrplite migrate-bodies --config FILE
+xrplite verify-store --config FILE
+```
+
+Check for `body_store_version=1` and `raw_segments=0`. Compare the protected guard head, logical journal length, retained count, raw byte total and pending join state before and after. Conversion preserves the guard and the journal contents. Run the following steps before switching back to a previous binary.
+
+```sh
+xrplite rollback-bodies --config FILE
+xrplite verify-store --config FILE
+```
+
+Require `body_store_version=0` and `versioned_segments=0`. The old binary must support the original raw format with guarded body digests. Rollback expands all retained bodies including those admitted after upgrade. It preserves intervening trust events. It also completes guarded retirements and removes uncommitted segment tails before restoring the legacy journal name.
+
+The upgrade first renames and syncs the locked journal. Rollback restores the legacy name only after all raw segment replacements and their directory have been synced. After interruption the current binary can check a mixture of raw and versioned segments. Repeat the desired command to resume or reverse direction. Keep both volumes intact on failure. Resolve any space, lock or integrity errors first. A store with outstanding repairs must finish them before conversion.
+
+### Copy-on-write repair
+
+Repairs and conversion rebuild one segment at a time in a private `ledger.replacing` file. The writer checks each available body, syncs the replacement, reads it back, compares the contents and atomically renames it over the old segment. It syncs the parent directory before clearing the repaired entry. Each replacement needs free space for the entire raw segment plus 3,080 bytes and the 512 MiB reserve. Allow for filesystem overhead, snapshots and the cumulative growth of previously expanded segments on rollback.
+
+A crash before rename leaves the original segment in place. A crash after rename requires normal verification of the visible file. If several bodies are missing, the node can recover them individually. Coverage stays unavailable until all have been verified. A staged file never supplies evidence. Startup, conversion or compaction can discard interrupted scratch files. A repair interrupted before replacement may require another network fetch.
 
 ## Retention
 
@@ -35,7 +76,9 @@ Success prints one JSON object to stdout. Diagnostics go to stderr. A nonzero ex
 | Fields | Meaning |
 |---|---|
 | `journal_logical_bytes`, `journal_guarded_bytes` | Uncompressed frame bytes and file bytes for the authenticated journal prefix |
-| `retained_bodies`, `retained_body_bytes`, `pending_join` | Retained entries including staged bodies, their total length and whether a gap must still be joined |
+| `retained_bodies`, `retained_body_bytes`, `pending_join` | Retained entries including staged bodies, their raw length and whether a gap must still be joined |
+| `body_store_version`, `versioned_segments`, `raw_segments` | Active storage version and counts of retained files in each layout |
+| `stored_segment_bytes` | Physical file lengths through the last committed body, including versioned directories and excluding uncommitted tails |
 | `journal_tail_bytes`, `segment_tail_bytes` | Bytes past the authenticated journal prefix and the final guarded append in each retained segment |
 | `retired_segment_bytes`, `packing_bytes` | Files left by interrupted retirements and the temporary journal left by an interrupted pack |
 | `database_free_bytes`, `guard_free_bytes` | Available space at each location. They may share a filesystem. |
@@ -44,7 +87,7 @@ File lengths exclude filesystem overhead. Snapshots, sparse files and open descr
 
 ### Interrupted maintenance
 
-After successful replay and body checks, `compact` truncates retained segments only beyond their authenticated ends. It completes an interrupted segment removal only for an explicit retirement with the expected file length and no remaining entries. It refuses links, exposed files and unexpected changes to cleanup targets. Normal startup still discards an unguarded journal tail. Only offline compaction cleans up segment leftovers.
+After successful replay and body checks, `compact` truncates retained segments only beyond their authenticated ends. It completes an interrupted segment removal only for an explicit retirement with the expected file length and no remaining entries. It refuses links, exposed files and unexpected changes to cleanup targets. Normal startup still discards an unguarded journal tail. Offline compaction also handles these leftovers independently of conversion.
 
 Compaction discards the journal tail and stale `observations.packing` before checking the packing reserve. It stops writing if the candidate cannot shrink the file, authenticates a smaller candidate against the existing guard and syncs the replacement. The guard and logical event stream stay unchanged. Cleanup can finish even if packing subsequently fails for lack of space. After an interruption, check the store again and repeat compaction when there is enough room.
 
@@ -58,7 +101,7 @@ With `observer_batches=true`, a dedicated observer can drain up to eight adjacen
 
 At info level, Storage reports the time to authenticate the journal, replay decisions and rebuild indexes, along with the retained body count, logical bytes and number of bodies already checked during replay. It reports remaining scan progress about every 15 seconds and ends with remaining scan time, repair count and total recovery time. Publisher refresh and network catch-up follow recovery. Measure time to a fresh validated response separately.
 
-Both journal passes use buffered reads and restore the logical cursor before discarding an unguarded suffix. At most two readers scan distinct segments in file offset order, reuse bounded buffers and compare every retained body with its guarded digest. A mismatch still requires full body and index verification or repair. Coverage stays unavailable during recovery. No new database format or migration is required.
+Both journal passes use buffered reads and restore the logical cursor before discarding an unguarded suffix. At most two readers scan distinct segments in file offset order using bounded buffers and compare every decoded body with its guarded digest. A mismatch still requires full body and index verification or repair. Coverage stays unavailable during recovery. This scan works with both body storage versions.
 
 Run `cargo test --release --offline --locked --bin xrplite startup_scan_cost -- --ignored --nocapture` to compare scan orders on identical synced 512 MiB synthetic files. This measures warm reads and digest checks. A cold restart also depends on storage throughput, journal length and accumulated signature work.
 

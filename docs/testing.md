@@ -30,7 +30,35 @@ cargo test --release --offline --locked --bin xrplite history_pipeline_cost -- -
 
 The CLI test constructs a guarded prefix independently, adds a torn suffix and checks exclusive locks, a durable trust halt, corruption, byte preservation and repeated maintenance. Storage tests exit child processes around journal writes, guard replacement, segment retirement, cleanup, packing and repair. Synthetic in-memory entries isolate the retirement and repair paths. They cannot authorize coverage on restart. A separate test injects the available space at the reserve boundary. Process exits do not simulate device power loss or filesystem faults.
 
+The [returned error tests](../src/node/storage/chain/maintenance/tests/failures.rs) exercise the writer while it is still alive. The test build can inject one error on the calling thread. Short writes put a real prefix on disk and then continue successfully or return `ENOSPC`. Other cases simulate zero progress, disk exhaustion and `EIO` before a filesystem operation. The release binary has no fault controls. Repeat all storage tests on fresh stores with the following loop.
+
+```sh
+for pass in 1 2 3
+do
+  cargo test --offline --locked --release --bin xrplite storage:: -- --test-threads=1 || exit 1
+done
+```
+
+* Direct writes, history fills and retirement must leave coverage closed on a persistence failure. The direct segment directory sync regression previously left the writer active. A failed repair must remain unavailable through repeated failures and verify before resuming.
+* A failed observation write quarantines the collector. Check all prior guarded records byte for byte. A failed grouped append before head replacement must leave the entire group outside the guard. A directory sync failure after replacement can leave a visible new head. In that case a guarded trust halt must still stop normal startup.
+* Retry interrupted packing and segment cleanup under both locks. Check the same guard, the complete ordered event stream and all retained bodies. Simulated errors do not model controller caches, partially persisted renames, kernel writeback failures or a genuinely exhausted volume.
+
 The compaction test syncs 128 copies of one public text fixture as opaque frames in a disposable journal. It measures writes, verified readback, first packing and repeat packing separately, checking guard equality and replayed bytes. In one macOS release comparison the 23,812,804-byte file packed to 10,721,875 bytes in both versions. The repeated pass took 72.1 ms before and 12.5 ms after skipping the redundant rewrite. The separate packed reads took 32.4 and 26.9 ms. These are warm samples with unusually repetitive input. File sizes measure logical file lengths. Measure actual read and write traffic separately on the deployment volume.
+
+See the [body storage comparison](body-storage.md) for independent durable write, random read and warm restart measurements with raw bodies, LZ4 and Zstandard.
+
+### Body migration and rollback
+
+The offline storage suite includes [format tests](../src/node/storage/chain/segment.rs), [interrupted conversions](../src/node/storage/chain/replace/tests.rs), multi-body loss, reordered repair, malformed frames, link refusal and a torn slot after a guarded append. The CLI fixture checks old journal framing, both locks, corruption and durable trust halts. The conversion tests supply an in-memory index derived from independent raw files. No synthetic anchor is admitted.
+
+For an opt-in comparison, build a previous raw-format binary supporting `verify-store` in a separate checkout. Use only a trusted local build. This trial starts the previous binary on a disposable directory, forces an exit, compacts, migrates, checks that the old binary refuses version 1, starts the new binary and rolls the final database back to raw. It verifies the result with both readers and compares the guard and logical totals across each conversion.
+
+```sh
+cargo build --offline --locked --release
+.venv/bin/python -B tools/observer_soak.py --online --restart --abrupt --compact --legacy-binary "$PREVIOUS_XRPLITE" --seconds 180
+```
+
+On 2026-12-22 a trial using `a17a028` as the previous binary migrated 96 Mainnet bodies, reducing segment length from 10,952,693 to 4,585,691 bytes. The new node resumed tracking. After clean shutdown and rollback, the previous reader verified 217 retained bodies occupying 21,398,445 raw bytes. Both conversions kept the guard and journal totals unchanged. This covers process interruption and interoperability on macOS. Device power loss and a full retention migration require separate testing.
 
 ## Independent references
 
@@ -103,7 +131,7 @@ Reproduce the scheduler comparison offline with `cargo test --offline --locked -
 
 A live throughput result requires measurement. The target is 10 optional history commits/s, preferably 15, only when safe for peers. A 750 ms gap and three lanes alone cap ideal sustained background fetches at four bodies/s. The shared 85 ms interval permits about 11.76 GetLedger starts/s. Each nonempty body on this path needs at least two requests, often more. Even eliminating batch gaps would leave less than 5.89 nonempty bodies/s before retries. Do not raise limits, multiply nodes, rotate identities or shift the load to public RPC to chase the target. A candidate for future trials is an operator-approved bulk source with explicit capacity and the same complete, ordered, authenticated body checks.
 
-To isolate local persistence cost, run `cargo test --offline --locked --release --bin xrplite durable_body_cost -- --ignored --nocapture` on a disposable test filesystem. Set TMPDIR to a private scratch directory on the volume of interest. The test verifies and writes the same 83-transaction fixture 128 times with body, directory, journal and guard syncs. It uses a smaller clock event in place of a decision and leaves coverage empty. It omits peer and live work. Keep it separate from throughput trials.
+To isolate local persistence cost, run `cargo test --offline --locked --release --bin xrplite durable_body_cost -- --ignored --nocapture` on a disposable test filesystem. Set TMPDIR to a private scratch directory on the volume of interest. The test verifies and writes the same 83-transaction fixture at 128 synthetic sequences with body, directory, journal and guard syncs. It uses a smaller clock event in place of a decision and leaves coverage empty. It omits peer and live work. Keep it separate from throughput trials.
 
 ### Existing Linux host
 
