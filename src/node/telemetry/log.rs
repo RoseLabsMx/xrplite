@@ -136,9 +136,23 @@ pub fn reason(e: &(dyn std::error::Error + 'static)) -> &'static str {
         "guard lock" => {
             "cannot lock the guard directory. Check for another writer and filesystem lock support"
         }
-        "guard checksum" | "journal integrity" | "changed journal" | "guard changed" => {
-            "journal integrity check failed"
+        "journal lock" => {
+            "cannot lock journal file. Check for another writer and filesystem lock support"
         }
+        "guard checksum"
+        | "journal integrity"
+        | "changed journal"
+        | "guard changed"
+        | "journal changed during replay"
+        | "missing replay data"
+        | "short journal"
+        | "journal length"
+        | "unknown event"
+        | "replay time"
+        | "truncated decision"
+        | "short frame"
+        | "frame size"
+        | "short body" => "journal integrity check failed",
         "durable trust halt" | "replay halted" => "stored trust conflict requires investigation",
         "peer cooldown" => "waiting to retry peers",
         "resolver busy" => "resolver busy",
@@ -172,11 +186,11 @@ pub fn reason(e: &(dyn std::error::Error + 'static)) -> &'static str {
         "missing journal body digest" => {
             "unsupported journal format. Use fresh database and guard paths to resync"
         }
-        "missing existing journal" => "compaction needs an existing database",
-        "repair required before compaction" => {
-            "restart the node to repair damaged bodies before compaction"
+        "missing existing journal" => "offline maintenance needs an existing database",
+        "body repair required" => {
+            "retained bodies require verified repair. Restart the node with the same database and guard"
         }
-        "journal file" | "private directory required" => {
+        "journal file" | "private directory required" | "unsafe segment" | "unsafe repair" => {
             "check database and guard permissions and file ownership"
         }
         "packed length" | "packed checksum" | "packed payload" => {
@@ -260,6 +274,9 @@ pub fn reason(e: &(dyn std::error::Error + 'static)) -> &'static str {
         "early_body requires early_header" => "early_body requires early_header",
         "invalid node settings" => "check [node] options and limits in the configuration",
         "invalid location" | "truncated segment" => "ledger segment is incomplete or damaged",
+        "changed segment" | "unsafe prune" => {
+            "unexpected ledger segment. Preserve the database and guard for inspection"
+        }
         "history budget" => "history fetch budget exhausted",
         "wrong chain" => "ledger ancestry does not match Mainnet",
         "divergent chain" => "parent hash or close time does not match",

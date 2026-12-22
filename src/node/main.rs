@@ -50,11 +50,12 @@ fn run(args: &[String]) -> Result<()> {
         [op, child, bundle] if op == "check-bundle" => {
             return cli::bundle::check(Path::new(child), Path::new(bundle));
         }
-        [op, file] if matches!(op.as_str(), "check" | "run" | "compact") => {
+        [op, file] if matches!(op.as_str(), "check" | "run" | "compact" | "verify-store") => {
             return config::node(op, Path::new(file));
         }
         [op, flag, file]
-            if flag == "--config" && matches!(op.as_str(), "check" | "run" | "compact") =>
+            if flag == "--config"
+                && matches!(op.as_str(), "check" | "run" | "compact" | "verify-store") =>
         {
             return config::node(op, Path::new(file));
         }
@@ -143,6 +144,7 @@ fn main() -> std::process::ExitCode {
         "run"
             | "check"
             | "compact"
+            | "verify-store"
             | "version"
             | "-V"
             | "--version"
@@ -163,7 +165,8 @@ fn main() -> std::process::ExitCode {
         Err(e) => {
             if let Some(action) = match op {
                 "check" => Some("Configuration check failed"),
-                "compact" => Some("Journal compaction failed"),
+                "compact" => Some("Store compaction failed"),
+                "verify-store" => Some("Store verification failed"),
                 "run" => Some("Observer stopped"),
                 _ => None,
             } {

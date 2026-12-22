@@ -17,6 +17,21 @@ python -B tools/check_signatures.py
 
 The Rust suite includes malformed wire data, conflict and revocation handling, public transaction sets, RPC examples, interrupted publication, journal packing and corrupt body repair. Run the larger index test separately with `cargo test --release --locked retention_index_window -- --ignored`. See [fixture provenance](../tests/fixtures/README.md).
 
+### Recovery and space checks
+
+Run the offline CLI test, the storage interruption matrix and the two local cost measurements separately.
+
+```sh
+cargo test --release --offline --locked --test maintenance
+cargo test --release --offline --locked --bin xrplite storage::
+cargo test --release --offline --locked --bin xrplite compaction_cost -- --ignored --nocapture
+cargo test --release --offline --locked --bin xrplite history_pipeline_cost -- --ignored --nocapture
+```
+
+The CLI test constructs a guarded prefix independently, adds a torn suffix and checks exclusive locks, a durable trust halt, corruption, byte preservation and repeated maintenance. Storage tests exit child processes around journal writes, guard replacement, segment retirement, cleanup, packing and repair. Synthetic in-memory entries isolate the retirement and repair paths. They cannot authorize coverage on restart. A separate test injects the available space at the reserve boundary. Process exits do not simulate device power loss or filesystem faults.
+
+The compaction test syncs 128 copies of one public text fixture as opaque frames in a disposable journal. It measures writes, verified readback, first packing and repeat packing separately, checking guard equality and replayed bytes. In one macOS release comparison the 23,812,804-byte file packed to 10,721,875 bytes in both versions. The repeated pass took 72.1 ms before and 12.5 ms after skipping the redundant rewrite. The separate packed reads took 32.4 and 26.9 ms. These are warm samples with unusually repetitive input. File sizes measure logical file lengths. Measure actual read and write traffic separately on the deployment volume.
+
 ## Independent references
 
 Use a clean copy of [xrpld 3.5.0](https://github.com/XRPLF/xrpld/tree/fc46e966d221aea0b78d9d3088c5c0be4151b79f) and set `XRPLD_SRC` to its root. The generator checks the inputs in `tools/protocol.sha256`. The quorum comparison compiles a bounded C++20 reference harness outside the node.
@@ -65,6 +80,12 @@ trial=$(mktemp -d)
 python -B tools/tip_probe.py --online --seconds 180 > "$trial/tip.jsonl"
 python -B tools/tip_report.py "$trial/tip.jsonl"
 ```
+
+For an isolated recovery run use `python -B tools/observer_soak.py --online --restart --abrupt --compact --seconds 180`. This kills only the first disposable child. The runner uses [offline verification](storage.md#maintenance) before and after compaction, compares the guard, logical journal length, retained count and bytes and pending join status, checks for leftover tails and requires fresh progress after restart.
+
+On 2026-12-22 one such run stopped at 101 retained bodies and 982 events. The guarded journal shrank from 561,290 to 276,185 bytes with the same guard and 9,447,655 retained body bytes. Both offline scans found zero repairs. The last observed tip advanced from 109156940 before restart to 109156964. This short trial did not exercise power loss, sustained retention or disk exhaustion.
+
+The separate strict `--compare` trial stopped at ledger 109156914 on binary API v2 field `2.0.ctid`. The public s1 response omitted the field on all 97 rows. An independent read reproduced the reference projection digest, header, transaction IDs and root. Each metadata blob began with field 201C and a unique big-endian TransactionIndex. Adding only the [documented Mainnet CTID](rpc-api.md#ledger-reads) for each position reproduced the original XRPLite projection digest. Keep the strict comparison failure visible. Do not count that trial as a successful restart or RPC parity result.
 
 The tip probe pairs one-second loopback polls with public ledger notifications. Reported age uses local UTC minus the complete ledger's close time. A negative value signals a future timestamp. Positive sequence lag means the local node trails the last notification. Notifications older than 12 seconds are excluded. An optional `--rpc-samples FILE` accepts sanitized JSON lines with receipt time `utc`, validated index `seq` and uppercase `hash` from an authorized reference. The report pairs observations within 750 ms and rejects conflicting hashes.
 

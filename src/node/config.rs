@@ -511,17 +511,19 @@ pub fn node(op: &str, file: &Path) -> Result<()> {
     }
     let log = cfg.log;
 
-    if op == "compact" {
-        require(
-            p.root.join("observations").is_file(),
-            "missing existing journal",
+    if op == "verify-store" {
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            chain::Chain::verify_store(p, log)?
         )?;
-        let (st, mut c) = chain::Chain::open(p, log)?;
-        require(st.repair.is_empty(), "repair required before compaction")?;
-        let (old, new) = c.journal.take().ok_or("missing journal")?.compact()?;
-        println!("Verified observations packed from {old} to {new} bytes");
         return Ok(());
     }
+    if op == "compact" {
+        writeln!(io::stdout().lock(), "{}", chain::Chain::compact(p, log)?)?;
+        return Ok(());
+    }
+    require(op == "run", "unexpected arguments")?;
     let (chain, mut c) = chain::Chain::open(p.clone(), log)?;
     c.tuning = cfg.tuning;
     let live = Arc::new(Mutex::new(c));

@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::process::ExitCode;
 use xrplite::{HashMismatch, ParseLedgerHashError, RawLedgerHeader};
 
-const NODE_USAGE: &str = "Usage: xrplite run|check|compact [--config] FILE
+const NODE_USAGE: &str = "Usage: xrplite run|check|compact|verify-store [--config] FILE
        xrplite version
        xrplite --help";
 const DIAGNOSTICS: &str = "Diagnostics (untrusted observations)

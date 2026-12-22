@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Add read-only offline `verify-store` and recover space after interrupted journal packing, segment appends and retirements with [offline compaction](docs/storage.md#maintenance). Fully packed journals skip the rewrite.
+
 * Render known permissions by name in expanded transactions and affected objects. Include `offer_id` when a successful NFT mint creates an offer. See the [Mainnet comparison](docs/testing.md#expanded-ledger-comparison).
 
 * Separate peer status and relayed validation hints in health RPC and logs. Report observations below the Mainnet fingerprint separately and expire hints after 60 seconds.

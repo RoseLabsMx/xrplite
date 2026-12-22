@@ -19,21 +19,22 @@ struct Region {
 }
 
 #[derive(PartialEq, Eq)]
-struct Stamp(u64, u64, u64, i64, i64, i64, i64);
+pub(super) struct Stamp(u64, u64, u64, i64, i64, i64, i64);
 impl Stamp {
     fn read(f: &File) -> Option<Self> {
         let m = f.metadata().ok()?;
-        m.is_file().then(|| {
-            Self(
-                m.dev(),
-                m.ino(),
-                m.len(),
-                m.mtime(),
-                m.mtime_nsec(),
-                m.ctime(),
-                m.ctime_nsec(),
-            )
-        })
+        m.is_file().then(|| Self::from_metadata(&m))
+    }
+    pub(super) fn from_metadata(m: &std::fs::Metadata) -> Self {
+        Self(
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
     }
 }
 
@@ -362,7 +363,7 @@ mod tests {
         s.replay_index = Some(Progress::default());
         s.replay_index.as_mut().unwrap().ready.insert(1);
         let chain = &mut s;
-        let error = journal::Journal::open_profiled(&policy, move |_| {
+        let error = journal::Journal::open_profiled(&policy, journal::Mode::Run, move |_| {
             worker.offer(chain);
             Err("stop replay".into())
         });
@@ -461,7 +462,7 @@ mod tests {
                 ids.sort_unstable();
                 s.insert(Entry {
                     h: Header::try_from(&header[..]).unwrap(),
-                    offset: u64::from(255 - n % 256) * SIZE as u64,
+                    offset: u64::from((n | 255).min(COUNT - 1) - n) * SIZE as u64,
                     size: SIZE,
                     support: n,
                     ids,

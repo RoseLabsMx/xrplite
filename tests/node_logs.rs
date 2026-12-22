@@ -68,6 +68,8 @@ fn only_autonomous_service() {
     );
     fs::write(&file, include_str!("../deploy/local.cfg")).unwrap();
     assert!(check("check"));
+    assert!(!check("verify-store"));
+    assert!(!check("compact"));
     assert!(!work.join("db").exists());
     let cfg = include_str!("../deploy/xrplite.cfg").replace("/var/lib/xrplite/mainnet", "db");
     fs::write(&file, &cfg).unwrap();

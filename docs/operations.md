@@ -1,6 +1,6 @@
 # Operations
 
-Use `xrplite check --config FILE` before starting. `xrplite run --config FILE` creates a store or reopens it. Send SIGINT or SIGTERM for a clean stop. Use [storage maintenance](storage.md#maintenance) for compaction.
+Use `xrplite check --config FILE` to validate configuration. `xrplite run --config FILE` creates a store or reopens it. Send SIGINT or SIGTERM for a clean stop. With the node stopped, `xrplite verify-store --config FILE` checks an existing store without modifying it. See [storage maintenance](storage.md#maintenance) for recovery and compaction.
 
 ## Readiness
 

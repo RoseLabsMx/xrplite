@@ -9,7 +9,13 @@ pub(super) struct Profile {
 }
 
 impl Profile {
-    pub(super) fn event(&mut self, s: &mut Chain, c: &mut Collector, mut raw: &[u8]) -> Result<()> {
+    pub(super) fn event(
+        &mut self,
+        s: &mut Chain,
+        c: &mut Collector,
+        mut raw: &[u8],
+    ) -> Result<Option<(u32, u64)>> {
+        let mut retired = None;
         let start = Instant::now();
         let tag = part(&mut raw, 1)?[0];
         let at = num(&mut raw)?;
@@ -27,7 +33,7 @@ impl Profile {
             6 => c.refreshed = false,
             7 => s.apply(c, at, raw)?,
             9 => s.prepend(raw)?,
-            10 => s.retire(raw)?,
+            10 => retired = Some(s.retire(raw)?),
             8 => return Err("durable trust halt".into()),
             _ => return Err("unknown event".into()),
         }
@@ -35,7 +41,7 @@ impl Profile {
         require(!c.blocked, "replay halted")?;
         self.counts[tag as usize] += 1;
         self.times[tag as usize] += start.elapsed();
-        Ok(())
+        Ok(retired)
     }
 
     pub(super) fn report(

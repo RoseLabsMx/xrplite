@@ -1,4 +1,5 @@
 //! Authenticated local decisions and a single copy of every committed body.
+mod maintenance;
 mod replay;
 mod scan;
 use crate::*;
@@ -111,6 +112,14 @@ fn add_path(out: &mut Vec<u8>, path: &[Vec<u8>]) {
 }
 impl Chain {
     pub fn open(policy: policy::Policy, log: log::Log) -> Result<(Self, Collector)> {
+        let (chain, collector, _) = Self::recover(policy, log, journal::Mode::Run)?;
+        Ok((chain, collector))
+    }
+    fn recover(
+        policy: policy::Policy,
+        log: log::Log,
+        mode: journal::Mode,
+    ) -> Result<(Self, Collector, maintenance::Plan)> {
         let pins = policy::PINS
             .iter()
             .map(|k| k.parse())
@@ -144,11 +153,17 @@ impl Chain {
             format_args!("Authenticating and replaying guarded journal"),
         );
         let mut profile = replay::Profile::default();
+        let mut plan = maintenance::Plan::default();
         let (j, timing) = {
             let (chain, collector, profile) = (&mut s, &mut c, &mut profile);
+            let plan = &mut plan;
             let mut worker = scan::Worker::default();
-            journal::Journal::open_profiled(&policy, move |raw| {
-                profile.event(chain, collector, raw)?;
+            journal::Journal::open_profiled(&policy, mode, move |raw| {
+                if let Some((segment, end)) = profile.event(chain, collector, raw)?
+                    && mode != journal::Mode::Run
+                {
+                    plan.retired(chain, segment, end)?;
+                }
                 worker.offer(chain);
                 Ok(())
             })?
@@ -182,11 +197,17 @@ impl Chain {
                 start.elapsed().as_millis()
             ),
         );
-        s.check_disk(log)?;
+        if mode == journal::Mode::Run {
+            s.check_disk(log)?;
+        } else {
+            require(s.repair.is_empty(), "body repair required")?;
+            plan.retained(&s)?;
+            j.stable()?;
+        }
         c.log = log;
         c.journal = Some(j);
         c.refreshed = false;
-        Ok((s, c))
+        Ok((s, c, plan))
     }
     fn sync_root(&self) -> Result<()> {
         File::open(&self.policy.root)?.sync_all()?;
@@ -263,7 +284,15 @@ impl Chain {
             "unsafe repair",
         )?;
         f.seek(SeekFrom::Start(e.offset))?;
-        f.write_all(b.bytes())?;
+        let bytes = b.bytes();
+        #[cfg(test)]
+        let bytes = {
+            let (first, rest) = bytes.split_at(bytes.len() / 2);
+            f.write_all(first)?;
+            journal::interrupt("partial_repair");
+            rest
+        };
+        f.write_all(bytes)?;
         #[cfg(test)]
         journal::interrupt("body");
         f.sync_all()?;
@@ -348,7 +377,20 @@ impl Chain {
                 && !self.entries.contains_key(&n),
             "duplicate or full store",
         )?;
-        self.ends.insert(n / 256, e.offset + e.size as u64);
+        if self.replay_index.is_some() {
+            // Each guarded append starts at the previous physical end, even
+            // when history is acquired in descending sequence order.
+            require(
+                e.offset == self.ends.get(&(n / 256)).copied().unwrap_or(0),
+                "invalid location",
+            )?;
+        }
+        self.ends.insert(
+            n / 256,
+            e.offset
+                .checked_add(e.size as u64)
+                .ok_or("invalid location")?,
+        );
         self.transactions += e.ids.len();
         e.checksum = sha2::Sha256::digest(e.ids.as_flattened()).into();
         let full = self.index.insert(n, std::mem::take(&mut e.ids));
@@ -566,7 +608,7 @@ impl Chain {
         self.failed = false;
         Ok(())
     }
-    fn retire(&mut self, mut data: &[u8]) -> Result<()> {
+    fn retire(&mut self, mut data: &[u8]) -> Result<(u32, u64)> {
         let next = num(&mut data)?;
         let first = *self.entries.first_key_value().ok_or("empty store")?.0;
         require(
@@ -583,11 +625,11 @@ impl Chain {
             }
         }
         self.transactions -= self.index.retire(first / 256);
-        self.ends.remove(&(first / 256));
+        let end = self.ends.remove(&(first / 256)).ok_or("invalid location")?;
         if let Some(progress) = &mut self.replay_index {
             progress.retire(first / 256);
         }
-        Ok(())
+        Ok((first / 256, end))
     }
     pub fn prune(&mut self, c: &mut Collector) -> Result<()> {
         if self.pending.is_some() {
@@ -601,7 +643,11 @@ impl Chain {
             self.failed = true;
             self.retire(&raw)?;
             c.record(10, now()?, &raw)?;
+            #[cfg(test)]
+            journal::interrupt("retirement");
             std::fs::remove_file(self.segment(low))?;
+            #[cfg(test)]
+            journal::interrupt("retired_unlink");
             self.sync_root()?;
             self.failed = false;
         }

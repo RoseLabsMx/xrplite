@@ -22,10 +22,31 @@ The node protects two successors and a predecessor beyond the time cutoff. It re
 
 1. Stop the node gracefully and confirm the writer has exited.
 2. Back up both locations together and protect the overlay key. Preserve the independently trusted guard when recovering from data rollback.
-3. Run `xrplite compact --config FILE` against an existing healthy store to repack the journal. Leave free space greater than the original journal size plus 512 MiB. Compaction preserves the logical digest and checks the packed data before replacement.
-4. Restart with the same configuration. Confirm coverage, refresh age and repair status.
+3. Run `xrplite verify-store --config FILE` to check the existing store without writing to it. Save the JSON summary. Both offline commands require exclusive access to the journal and guard. They use the normal policy, clock, replay, index and retained-body checks without starting RPC, opening network sessions or creating an identity.
+4. To reclaim space, run `xrplite compact --config FILE`. Budget more than `journal_guarded_bytes` plus 512 MiB of free database space for packing. Allow additional space for filesystem overhead. A fully packed journal needs no replacement.
+5. Repeat `verify-store`. Check that the logical journal length, retained body count and bytes, pending join status and protected guard head agree with the pre-maintenance values. Restart with the same configuration. Confirm coverage, refresh age and repair status.
 
 Do not edit the guard, delete it to bypass an error, or share a store between processes. For a policy change or incompatible format, use fresh paths and reacquire data. Keep old volumes until the replacement has been checked. There is no supported import from retired storage formats.
+
+### Interpreting the verification report
+
+Success prints one JSON object to stdout. Diagnostics go to stderr. A nonzero exit means verification could not establish a healthy store. Preserve both locations and investigate lock, policy, clock, integrity or permission errors. If the only issue is damaged retained bodies, the normal node can fetch and verify repairs. Run the check again after repair and clean shutdown. An empty store or a pending join can pass offline verification. Live readiness still requires fresh evidence and complete coverage.
+
+| Fields | Meaning |
+|---|---|
+| `journal_logical_bytes`, `journal_guarded_bytes` | Uncompressed frame bytes and file bytes for the authenticated journal prefix |
+| `retained_bodies`, `retained_body_bytes`, `pending_join` | Retained entries including staged bodies, their total length and whether a gap must still be joined |
+| `journal_tail_bytes`, `segment_tail_bytes` | Bytes past the authenticated journal prefix and the final guarded append in each retained segment |
+| `retired_segment_bytes`, `packing_bytes` | Files left by interrupted retirements and the temporary journal left by an interrupted pack |
+| `database_free_bytes`, `guard_free_bytes` | Available space at each location. They may share a filesystem. |
+
+File lengths exclude filesystem overhead. Snapshots, sparse files and open descriptors can affect actual space recovered. Keep unrelated files out of the database. A file with no guarded entry or retirement, such as the first interrupted write in a brand new segment, is left alone and excluded from these counts.
+
+### Interrupted maintenance
+
+After successful replay and body checks, `compact` truncates retained segments only beyond their authenticated ends. It completes an interrupted segment removal only for an explicit retirement with the expected file length and no remaining entries. It refuses links, exposed files and unexpected changes to cleanup targets. Normal startup still discards an unguarded journal tail. Only offline compaction cleans up segment leftovers.
+
+Compaction discards the journal tail and stale `observations.packing` before checking the packing reserve. It stops writing if the candidate cannot shrink the file, authenticates a smaller candidate against the existing guard and syncs the replacement. The guard and logical event stream stay unchanged. Cleanup can finish even if packing subsequently fails for lack of space. After an interruption, check the store again and repeat compaction when there is enough room.
 
 ## Grouped validation persistence
 

@@ -9,8 +9,14 @@ use std::{
     path::PathBuf,
 };
 const LIMIT: usize = 16 << 20;
-pub fn private(dir: &Path) -> Result<()> {
-    if !dir.try_exists()? {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Run,
+    Verify,
+    Compact,
+}
+fn private(dir: &Path, create: bool) -> Result<()> {
+    if create {
         fs::DirBuilder::new().mode(0o700).create(dir)?;
         File::open(dir.parent().ok_or("root")?)?.sync_all()?;
     }
@@ -20,11 +26,11 @@ pub fn private(dir: &Path) -> Result<()> {
         "private directory required",
     )
 }
-fn open(path: &Path, new: bool) -> Result<File> {
+fn open(path: &Path, new: bool, writable: bool) -> Result<File> {
     let f = OpenOptions::new()
         .create_new(new)
         .read(true)
-        .write(true)
+        .write(writable)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
@@ -35,7 +41,24 @@ fn open(path: &Path, new: bool) -> Result<File> {
     )?;
     Ok(f)
 }
+fn remove_locked(path: &Path, file: File) -> Result<()> {
+    let held = file.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    require(
+        held.nlink() == 1
+            && held.mode() & 0o077 == 0
+            && held.dev() == current.dev()
+            && held.ino() == current.ino(),
+        "changed journal",
+    )?;
+    fs::remove_file(path)?;
+    Ok(())
+}
 type Hash = [u8; 32];
+struct Authenticated {
+    blocks: Vec<(usize, Hash)>,
+    packed_only: bool,
+}
 #[derive(Default)]
 pub(super) struct Timing {
     pub authenticate: Duration,
@@ -49,8 +72,10 @@ pub struct Journal {
     path: PathBuf,
     guard: PathBuf,
     guard_dir: File,
-    disk: u64,
-    len: u64,
+    mode: Mode,
+    pub(super) disk: u64,
+    pub(super) tail: u64,
+    pub(super) len: u64,
     digest: Hash,
     failed: bool,
 }
@@ -79,7 +104,7 @@ pub fn interrupt(stage: &str) {
 const BLOCK: usize = 4 << 20;
 // An unpacked unit is either one original frame or a bounded group of
 // complete frames. Authenticate the original logical chain in both cases.
-fn packet(file: &mut impl Read, left: u64) -> Result<Vec<u8>> {
+fn packet(file: &mut impl Read, left: u64) -> Result<(Vec<u8>, bool)> {
     let mut bytes = [0; 4];
     file.read_exact(&mut bytes)?;
     let word = u32::from_be_bytes(bytes);
@@ -92,7 +117,7 @@ fn packet(file: &mut impl Read, left: u64) -> Result<Vec<u8>> {
         let mut buf = vec![0; size + 4];
         buf[..4].copy_from_slice(&bytes);
         file.read_exact(&mut buf[4..])?;
-        return Ok(buf);
+        return Ok((buf, false));
     }
     file.read_exact(&mut bytes)?;
     let len = u32::from_be_bytes(bytes) as usize;
@@ -110,10 +135,18 @@ fn packet(file: &mut impl Read, left: u64) -> Result<Vec<u8>> {
         lz4_flex::block::decompress_into(&packed, &mut raw)? == len,
         "packed payload",
     )?;
-    Ok(raw)
+    Ok((raw, true))
 }
-fn pack(out: &mut File, block: &mut Vec<u8>) -> Result<()> {
+// Stop writing as soon as the replacement cannot be smaller, even if a
+// previously packed journal expands when its last block is regrouped.
+fn pack(out: &mut File, block: &mut Vec<u8>, remaining: &mut u64) -> Result<()> {
     let packed = lz4_flex::block::compress(block);
+    let size = (packed.len() + 40).min(block.len());
+    *remaining = remaining.saturating_sub(size as u64);
+    if *remaining == 0 {
+        block.clear();
+        return Ok(());
+    }
     if packed.len() + 40 < block.len() {
         out.write_all(&((packed.len() as u32) | (1 << 31)).to_be_bytes())?;
         out.write_all(&(block.len() as u32).to_be_bytes())?;
@@ -126,31 +159,96 @@ fn pack(out: &mut File, block: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 impl Journal {
-    pub fn compact(mut self) -> Result<(u64, u64)> {
+    fn packing_file(&self) -> Result<Option<File>> {
+        let path = self.path.with_file_name("observations.packing");
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => require(result?.is_file(), "journal file")?,
+        }
+        let file = open(&path, false, false)?;
+        file.try_lock().map_err(|_| "journal lock")?;
+        Ok(Some(file))
+    }
+    pub(super) fn packing_bytes(&self) -> Result<u64> {
+        match self.packing_file()? {
+            Some(f) => Ok(f.metadata()?.len()),
+            None => Ok(0),
+        }
+    }
+    fn discard_tail(&mut self) -> Result<()> {
         self.stable()?;
+        require(self.mode != Mode::Verify, "read-only journal")?;
+        if self.tail != 0 {
+            self.file.set_len(self.disk)?;
+            #[cfg(test)]
+            interrupt("tail");
+            self.file.sync_all()?;
+            #[cfg(test)]
+            interrupt("tail_sync");
+            self.tail = 0;
+        }
+        Ok(())
+    }
+    pub(super) fn compact(self) -> Result<(u64, u64)> {
+        self.compact_with_space(space)
+    }
+    fn compact_with_space(
+        mut self,
+        available: impl FnOnce(&Path) -> Result<u64>,
+    ) -> Result<(u64, u64)> {
+        self.stable()?;
+        require(self.mode != Mode::Verify, "read-only journal")?;
         let root = self.path.parent().ok_or("root")?.to_owned();
+        let tmp = root.join("observations.packing");
+        let scratch = self.packing_file()?;
+        let auth = self.authenticate()?;
+        self.discard_tail()?;
+        if let Some(file) = scratch {
+            remove_locked(&tmp, file)?;
+            #[cfg(test)]
+            interrupt("scratch");
+            File::open(&root)?.sync_all()?;
+            #[cfg(test)]
+            interrupt("scratch_dir");
+        }
+        if auth.packed_only {
+            return Ok((self.disk, self.disk));
+        }
         require(
-            space(&root)? > self.len.saturating_add(512 << 20),
+            available(&root)? > self.disk.saturating_add(512 << 20),
             "disk reserve",
         )?;
-        let tmp = root.join("observations.packing");
-        if tmp.try_exists()? {
-            fs::remove_file(&tmp)?;
-        }
-        let mut out = open(&tmp, true)?;
+        let mut out = open(&tmp, true, true)?;
         out.try_lock()?;
-        let blocks = self.authenticate()?;
+        #[cfg(test)]
+        interrupt("packing_create");
+        let mut remaining = self.disk;
         let mut buffer = Vec::new();
-        self.replay(&blocks, |raw| {
+        self.replay(&auth.blocks, |raw| {
+            if remaining == 0 {
+                return Ok(());
+            }
             buffer.extend((raw.len() as u32).to_be_bytes());
             buffer.extend(raw);
             if buffer.len() >= BLOCK {
-                pack(&mut out, &mut buffer)?;
+                pack(&mut out, &mut buffer, &mut remaining)?;
+                #[cfg(test)]
+                interrupt("packing_block");
             }
             Ok(())
         })?;
         if !buffer.is_empty() {
-            pack(&mut out, &mut buffer)?;
+            pack(&mut out, &mut buffer, &mut remaining)?;
+        }
+        if remaining == 0 {
+            self.stable()?;
+            remove_locked(&tmp, out)?;
+            #[cfg(test)]
+            interrupt("packing_discard");
+            File::open(root)?.sync_all()?;
+            #[cfg(test)]
+            interrupt("packing_discard_dir");
+            return Ok((self.disk, self.disk));
         }
         out.sync_all()?;
         #[cfg(test)]
@@ -160,6 +258,8 @@ impl Journal {
             path: tmp.clone(),
             guard: self.guard.clone(),
             guard_dir: self.guard_dir.try_clone()?,
+            mode: self.mode,
+            tail: 0,
             disk: 0,
             len: self.len,
             digest: self.digest,
@@ -169,10 +269,7 @@ impl Journal {
         next.disk = next.file.stream_position()?;
         next.stable()?;
         self.stable()?;
-        if next.disk >= self.disk {
-            fs::remove_file(tmp)?;
-            return Ok((self.disk, self.disk));
-        }
+        require(next.disk == self.disk - remaining, "packed length")?;
         fs::rename(tmp, &self.path)?;
         #[cfg(test)]
         interrupt("packed_rename");
@@ -183,21 +280,23 @@ impl Journal {
     }
     #[cfg(test)]
     pub fn open(p: &policy::Policy, replay: impl FnMut(&[u8]) -> Result<()>) -> Result<Self> {
-        Self::open_profiled(p, replay).map(|(journal, _)| journal)
+        Self::open_profiled(p, Mode::Run, replay).map(|(journal, _)| journal)
     }
     pub(super) fn open_profiled(
         p: &policy::Policy,
+        mode: Mode,
         mut replay: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<(Self, Timing)> {
         let mut timing = Timing::default();
         p.validate()?;
         let new = !p.root.try_exists()?;
+        require(!new || mode == Mode::Run, "missing existing journal")?;
         require(
             new == !p.guard.try_exists()?,
             "missing guard or mismatched store",
         )?;
-        private(&p.root)?;
-        private(&p.guard)?;
+        private(&p.root, new)?;
+        private(&p.guard, new)?;
         // The guard may be mounted independently and shared by two copies of
         // a store. Lock the directory since the head is replaced on append.
         let guard_dir = OpenOptions::new()
@@ -206,9 +305,11 @@ impl Journal {
             .open(&p.guard)?;
         guard_dir.try_lock().map_err(|_| "guard lock")?;
         let path = p.root.join("observations");
-        let file = open(&path, new)?;
-        file.try_lock()?;
+        let file = open(&path, new, mode != Mode::Verify)?;
+        file.try_lock().map_err(|_| "journal lock")?;
         let mut j = Self {
+            mode,
+            tail: 0,
             file,
             path,
             guard: p.guard.clone(),
@@ -235,14 +336,14 @@ impl Journal {
             j.digest = head[8..40].try_into()?;
             require(j.len >= 68, "short journal")?;
             let start = Instant::now();
-            let blocks = j.authenticate()?;
+            let auth = j.authenticate()?;
             timing.authenticate = start.elapsed();
-            timing.blocks = blocks.len();
+            timing.blocks = auth.blocks.len();
             let start = Instant::now();
             let mut first = true;
             // The replay visitor owns any read-ahead worker. Drop it (and
             // join the worker) before either lock can be released on error.
-            j.replay(&blocks, move |raw| {
+            j.replay(&auth.blocks, move |raw| {
                 if first {
                     first = false;
                     require(raw.len() == 64 && raw[..32] == genesis, "foreign policy")
@@ -252,15 +353,24 @@ impl Journal {
             })?;
             timing.replay = start.elapsed();
             j.disk = j.file.stream_position()?;
-            j.file.set_len(j.disk)?;
+            j.tail = j
+                .file
+                .metadata()?
+                .len()
+                .checked_sub(j.disk)
+                .ok_or("changed journal")?;
+            if mode == Mode::Run && j.tail > 0 {
+                j.discard_tail()?;
+            }
         }
         j.stable()?;
         timing.disk = j.disk;
         timing.logical = j.len;
         Ok((j, timing))
     }
-    fn authenticate(&mut self) -> Result<Vec<(usize, Hash)>> {
+    fn authenticate(&mut self) -> Result<Authenticated> {
         let mut blocks = Vec::new();
+        let mut packed_only = true;
         let mut size = 0;
 
         self.file.rewind()?;
@@ -268,7 +378,8 @@ impl Journal {
         let mut left = self.len;
         let mut digest = [0; 32];
         while left > 0 {
-            let packet = packet(&mut reader, left)?;
+            let (packet, packed) = packet(&mut reader, left)?;
+            packed_only &= packed;
             let mut data = packet.as_slice();
             while !data.is_empty() {
                 digest = chain(digest, frame(&mut data)?);
@@ -285,7 +396,10 @@ impl Journal {
         let end = reader.stream_position()?;
         self.file.seek(SeekFrom::Start(end))?;
         require(digest == self.digest, "journal integrity")?;
-        Ok(blocks)
+        Ok(Authenticated {
+            blocks,
+            packed_only,
+        })
     }
     fn replay(
         &mut self,
@@ -299,7 +413,7 @@ impl Journal {
             // Recheck whole record-aligned blocks in memory before decoding.
             let mut block = Vec::with_capacity(size);
             while block.len() < size {
-                block.extend(packet(&mut reader, (size - block.len()) as u64)?);
+                block.extend(packet(&mut reader, (size - block.len()) as u64)?.0);
             }
             let mut data = block.as_slice();
             while !data.is_empty() {
@@ -329,7 +443,12 @@ impl Journal {
         let a = self.file.metadata()?;
         let b = fs::symlink_metadata(&self.path)?;
         require(
-            !self.failed && a.ino() == b.ino() && a.dev() == b.dev() && a.len() == self.disk,
+            !self.failed
+                && a.ino() == b.ino()
+                && a.dev() == b.dev()
+                && a.nlink() == 1
+                && a.mode() & 0o077 == 0
+                && self.disk.checked_add(self.tail) == Some(a.len()),
             "changed journal",
         )?;
         if self.len != 0 {
@@ -351,7 +470,8 @@ impl Journal {
     // the entire prefix, including every individual event in this group.
     pub fn append_group(&mut self, frames: &[&[u8]]) -> Result<()> {
         require(
-            !self.failed
+            self.mode == Mode::Run
+                && !self.failed
                 && (1..=64).contains(&frames.len())
                 && frames.iter().all(|raw| {
                     (1..=LIMIT).contains(&raw.len())
@@ -394,7 +514,7 @@ impl Journal {
         if tmp.try_exists()? {
             fs::remove_file(&tmp)?;
         }
-        let mut f = open(&tmp, true)?;
+        let mut f = open(&tmp, true, true)?;
         f.write_all(&head)?;
         #[cfg(test)]
         interrupt("pending");
@@ -428,7 +548,7 @@ fn guarded_prefix() {
     // A cloned journal has a different inode but must not share this guard.
     let mut copy = p.clone();
     copy.root = p.root.with_file_name("copy");
-    private(&copy.root).unwrap();
+    private(&copy.root, true).unwrap();
     fs::copy(p.root.join("observations"), copy.root.join("observations")).unwrap();
     assert_eq!(
         Journal::open(&copy, |_| Ok(())).err().unwrap().to_string(),
@@ -436,7 +556,7 @@ fn guarded_prefix() {
     );
     let old = p.guard.with_file_name("original");
     fs::rename(&p.guard, &old).unwrap();
-    private(&p.guard).unwrap();
+    private(&p.guard, true).unwrap();
     fs::copy(old.join("head"), p.guard.join("head")).unwrap();
     assert!(j.stable().is_err());
     fs::rename(&p.guard, p.guard.with_file_name("substitute")).unwrap();
@@ -453,11 +573,11 @@ fn guarded_prefix() {
     .unwrap();
     assert_eq!(n, 1);
     assert_eq!(j.file.metadata().unwrap().len(), j.len);
-    let blocks = j.authenticate().unwrap();
+    let auth = j.authenticate().unwrap();
     j.file.seek(SeekFrom::End(-1)).unwrap();
     j.file.write_all(b"Z").unwrap();
     assert!(
-        j.replay(&blocks, |_| panic!("changed bytes reached decoder"))
+        j.replay(&auth.blocks, |_| panic!("changed bytes reached decoder"))
             .is_err()
     );
     j.file.rewind().unwrap();
@@ -487,15 +607,41 @@ fn packing_preserves_guard_and_survives_interruptions() {
             root.into(),
             std::env::var_os("XRPLITE_PACK_GUARD").unwrap().into(),
         );
-        Journal::open(&p, |_| Ok(())).unwrap().compact().unwrap();
+        Journal::open_profiled(&p, Mode::Compact, |_| Ok(()))
+            .unwrap()
+            .0
+            .compact()
+            .unwrap();
         panic!("interruption missed");
     }
-    for stage in ["packed", "packed_rename", "packed_dir"] {
+    for stage in [
+        "tail",
+        "tail_sync",
+        "scratch",
+        "scratch_dir",
+        "packing_create",
+        "packing_block",
+        "packed",
+        "packed_rename",
+        "packed_dir",
+        "packing_discard",
+        "packing_discard_dir",
+    ] {
         let d = crate::support::Paths::new();
         let p = policy(d.0.clone(), d.1.clone());
         let mut j = Journal::open(&p, |_| Ok(())).unwrap();
-        j.append(&vec![73; BLOCK + 12]).unwrap();
-        j.append(b"failed vote").unwrap();
+        let compressible = !stage.starts_with("packing_discard");
+        if compressible {
+            j.append(&vec![73; BLOCK + 12]).unwrap();
+            j.append(b"failed vote").unwrap();
+        }
+        j.file.write_all(b"incomplete").unwrap();
+        j.file.sync_all().unwrap();
+        let tmp = p.root.join("observations.packing");
+        open(&tmp, true, true)
+            .unwrap()
+            .write_all(b"abandoned")
+            .unwrap();
         let head = fs::read(p.guard.join("head")).unwrap();
         drop(j);
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -508,11 +654,18 @@ fn packing_preserves_guard_and_survives_interruptions() {
             .env("XRPLITE_TEST_INTERRUPT", stage)
             .output()
             .unwrap();
-        assert_eq!(status.status.code(), Some(97));
+        assert_eq!(status.status.code(), Some(97), "{stage}: {status:?}");
+        assert_eq!(head, fs::read(p.guard.join("head")).unwrap());
         let j = Journal::open(&p, |_| Ok(())).unwrap();
         let (_, size) = j.compact().unwrap();
+        assert!(!tmp.exists());
         assert!(size < 1 << 20);
         assert_eq!(head, fs::read(p.guard.join("head")).unwrap());
+        if !compressible {
+            assert_eq!(size, 68);
+            Journal::open(&p, |_| panic!("unexpected event")).unwrap();
+            continue;
+        }
         let mut j = Journal::open(&p, |_| Ok(())).unwrap();
         j.append(b"after").unwrap();
         drop(j);
@@ -647,4 +800,103 @@ fn interrupted_vote_group() {
         }
         assert_eq!(reopened.digest, expected);
     }
+}
+
+#[test]
+#[ignore = "disposable journal with repeated public samples, no trust decisions"]
+fn compaction_cost() {
+    let d = crate::support::Paths::new();
+    let p = policy::Policy {
+        root: d.0.clone(),
+        guard: d.1.clone(),
+        count: 360000,
+        days: 15,
+        freshness: 900,
+        floor: 21,
+        rounds: 2,
+    };
+    let sample = include_bytes!("../../../tests/fixtures/109037289.txt");
+    let mut j = Journal::open(&p, |_| Ok(())).unwrap();
+    let start = Instant::now();
+    for _ in 0..128 {
+        j.append(sample).unwrap();
+    }
+    eprintln!("128 synced writes {:?}", start.elapsed());
+    drop(j);
+    let head = fs::read(p.guard.join("head")).unwrap();
+    for i in 0..3 {
+        let start = Instant::now();
+        let mut count = 0;
+        let journal = Journal::open(&p, |r| {
+            assert_eq!(r, sample);
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 128);
+        eprintln!(
+            "Verified read {i} of {} file bytes {:?}",
+            journal.disk,
+            start.elapsed()
+        );
+        if i < 2 {
+            let start = Instant::now();
+            let (old, new) = journal.compact().unwrap();
+            eprintln!("Pack {i} from {old} to {new} bytes {:?}", start.elapsed());
+            assert_eq!(head, fs::read(p.guard.join("head")).unwrap());
+        }
+    }
+}
+
+#[test]
+fn compaction_reserve_is_measured_after_cleanup_and_bounds_output() {
+    let d = crate::support::Paths::new();
+    let p = policy::Policy {
+        root: d.0.clone(),
+        guard: d.1.clone(),
+        count: 360000,
+        days: 15,
+        freshness: 900,
+        floor: 21,
+        rounds: 2,
+    };
+    let mut j = Journal::open(&p, |_| Ok(())).unwrap();
+    j.append(&vec![42; BLOCK]).unwrap();
+    j.compact().unwrap();
+    let j = Journal::open(&p, |_| Ok(())).unwrap();
+    let size = j.disk;
+    assert_eq!(
+        j.compact_with_space(|_| panic!("already packed")).unwrap(),
+        (size, size)
+    );
+
+    let mut j = Journal::open(&p, |_| Ok(())).unwrap();
+    j.append(&[71; 4096]).unwrap();
+    let file = p.root.join("observations");
+    let tmp = p.root.join("observations.packing");
+    let head = fs::read(p.guard.join("head")).unwrap();
+    let original = fs::read(&file).unwrap();
+    let required = j.disk + (512 << 20);
+    assert!(required < j.len + (512 << 20));
+    open(&tmp, true, true)
+        .unwrap()
+        .write_all(&[1; 4096])
+        .unwrap();
+    let result = j.compact_with_space(|_| {
+        assert!(!tmp.exists());
+        Ok(required)
+    });
+    assert_eq!(result.unwrap_err().to_string(), "disk reserve");
+    assert_eq!(fs::read(&file).unwrap(), original);
+    let j = Journal::open(&p, |_| Ok(())).unwrap();
+    let (old, new) = j.compact_with_space(|_| Ok(required + 1)).unwrap();
+    assert!(new < old);
+    assert_eq!(head, fs::read(p.guard.join("head")).unwrap());
+
+    // An incompressible unit exactly at the remaining limit is never written.
+    let mut f = open(&tmp, true, true).unwrap();
+    let mut budget = 3;
+    pack(&mut f, &mut vec![1, 2, 3], &mut budget).unwrap();
+    assert_eq!(budget, 0);
+    assert_eq!(f.metadata().unwrap().len(), 0);
 }

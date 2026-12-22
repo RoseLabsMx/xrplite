@@ -1,6 +1,7 @@
 """Bounded autonomous Mainnet trial in a disposable private directory."""
 import argparse
 import http.client
+import json
 from pathlib import Path
 import resource
 import signal
@@ -27,6 +28,28 @@ def sample(port):
                 (line.split() for line in body.decode().splitlines())}
     finally:
         connection.close()
+
+
+def compact(binary, config, guard):
+    def inspect():
+        result = subprocess.run([binary, "verify-store", str(config)], check=True,
+                                stdout=subprocess.PIPE, timeout=90)
+        return json.loads(result.stdout)
+
+    head = guard.read_bytes()
+    before = inspect()
+    subprocess.run([binary, "compact", str(config)], check=True, timeout=90)
+    after = inspect()
+    if guard.read_bytes() != head:
+        raise RuntimeError("maintenance changed guard")
+    for key in ("retained_bodies", "retained_body_bytes", "pending_join", "journal_logical_bytes"):
+        if before[key] != after[key]:
+            raise RuntimeError("maintenance changed guarded state")
+    if after["journal_guarded_bytes"] > before["journal_guarded_bytes"]:
+        raise RuntimeError("journal expanded")
+    if any(after[key] for key in ("journal_tail_bytes", "packing_bytes",
+                                  "segment_tail_bytes", "retired_segment_bytes")):
+        raise RuntimeError("incomplete cleanup")
 
 
 def run(args, work):
@@ -138,10 +161,7 @@ protocol=http
         elif (identity.st_ino, identity.st_dev) != (key.stat().st_ino, key.stat().st_dev):
             raise RuntimeError("overlay identity replaced on restart")
         if stage == 0 and args.compact:
-            head = guard.read_bytes()
-            subprocess.run([args.binary, "compact", str(config)], check=True, timeout=90)
-            if guard.read_bytes() != head:
-                raise RuntimeError("compaction changed guard")
+            compact(args.binary, config, guard)
         if proc.returncode != (-signal.SIGKILL if abrupt else 0) or len(fresh) < 2 or tip <= previous:
             raise RuntimeError("insufficient fresh progress or shutdown failure")
 
