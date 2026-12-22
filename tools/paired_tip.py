@@ -280,7 +280,25 @@ def listen(endpoint, stop, sink, clock_offsets=None):
             delay = min(delay*2, 60)
 
 
-def streams_report(streams, pairs, relative_timings=False, measures=(), clock_offsets=None):
+def latency_windows(a, b, closes, offsets, start, count):
+    """Partition by first reference receipt. Match across all window edges."""
+    windows = []
+    for i in range(count):
+        left = start + i*300
+        refs = [(n, t) for n, t in b.items() if left <= t < left+300]
+        delays = [1000*(a[n]-t) for n, t in refs if n in a]
+        floors = [1000*max(0, closes[n]-(t+offsets[t])) for n, t in refs]
+        residual = [1000*(a[n]-t)-floor for (n, t), floor in zip(refs, floors) if n in a]
+        windows.append(dict(
+            reference_closes=len(refs), unmatched=len(refs)-len(delays),
+            raw_ms=stats(delays), clock_floor_ms=stats(floors), after_eligible_ms=stats(residual),
+            at_least_750ms=sum(d >= 750 for d in delays),
+            clock_at_least_750ms=sum(f >= 750 for f in floors)))
+    return windows
+
+
+def streams_report(streams, pairs, relative_timings=False, measures=(), clock_offsets=None,
+                   windows=None):
     seen, closes = {}, {}
     arrivals, health = [], []
     for _, a, b in pairs:
@@ -324,6 +342,11 @@ def streams_report(streams, pairs, relative_timings=False, measures=(), clock_of
     result = dict(lite=health[0], reference=health[1], delay_s=distribution,
                   reference_closes=len(b), unmatched_reference=len(b)-len(delays),
                   unmatched_lite=len(a)-len(delays))
+    if windows:
+        if any(not events or events[0][1] != "snapshot" or events[0][0] > windows[0]
+               for events in streams):
+            raise ValueError("missing stream subscription before first measurement window")
+        result["five_minutes"] = latency_windows(a, b, closes, clock_offsets, *windows)
     if relative_timings:
         # Emit no absolute timestamps, endpoint information or ledger identifiers.
         # Map monotonic receipts to the observer's XRPL clock. This estimate
@@ -392,13 +415,19 @@ def diagnostics(report):
                 limitations=issues)
 
 
-def observe(lite, reference, seconds, sockets=(), relative_timings=False):
+def observe(lite, reference, seconds, sockets=(), relative_timings=False, five_minutes=False):
     stop = Event()
     queues = [Queue(maxsize=8192) for _ in sockets]
-    clock_offsets = {} if relative_timings else None
+    clock_offsets = {} if relative_timings or five_minutes else None
     for i, (endpoint, sink) in enumerate(zip(sockets, queues)):
         Thread(target=listen, args=(endpoint, stop, sink, clock_offsets if i == 1 else None),
                daemon=True).start()
+    windows = None
+    if five_minutes:
+        # Collect both sides of the first and last boundary. polls() starts
+        # at tick zero, so 316 polls include ten seconds of trailing time.
+        windows = (time.monotonic()+5, seconds//300)
+        seconds += 16
     try:
         pairs, measures = polls(lite, reference, seconds)
     finally:
@@ -409,7 +438,7 @@ def observe(lite, reference, seconds, sockets=(), relative_timings=False):
     if sockets:
         require(not any(q.full() for q in queues))
         events = [[q.get_nowait() for _ in range(q.qsize())] for q in queues]
-        result["streams"] = streams_report(events, pairs, relative_timings, measures, clock_offsets)
+        result["streams"] = streams_report(events, pairs, relative_timings, measures, clock_offsets, windows)
     result["diagnostics"] = diagnostics(result)
     return result
 

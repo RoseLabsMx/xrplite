@@ -140,6 +140,20 @@ First confirm the node tracks after warmup, with matching identities and no stre
 
 The `qualification` object applies the M27 thresholds. Require the same tip on at least 95% of scheduled polls. Require 99.9% fresh availability, 99.9% at most one ledger behind and 99.9% matching stream events. Signed WebSocket receipt delay on matching closes must have median at most 200 ms, p95 at most 750 ms and p99 at most 2 s. The comparison includes transport from the reference to the observer. An independent process on another host is useful for diagnosis but cannot establish a colocated production result. Exact age agreement is not a gate.
 
+### Five-minute low-latency diagnostics
+
+Use the server sample with 20 peer slots, disposable storage and loopback listeners. Add `--history` for normal backfill. Use `--seconds 300` for one window or `--seconds 900` for three consecutive windows on one warmed process.
+
+```sh
+python -B tools/qualify_tip.py --online --reference-host "$REFERENCE_HOST" \
+  --reference "$REFERENCE_HTTP" --reference-ws "$REFERENCE_WS" \
+  --low-latency --history --seconds 900 --relative-timings
+```
+
+The observer includes five seconds before the windows and ten seconds afterwards in the overall report. Each `streams.five_minutes` row groups first reference receipts in a half-open 300-second interval and matches across boundaries. Inspect both streams for single subscriptions, gaps and errors. Require complete matches in each window. For a strict sub-750 ms p95, fewer than or equal to 5% of arrivals may take 750 ms or longer. Check `at_least_750ms` before rounding. The clock columns compare against a strict UTC close boundary and never change `raw_ms`. These short diagnostics keep the existing qualification failures for short and experimental runs.
+
+### Sustained history comparison
+
 To repeat the same comparison load with optional history active, add `--history`. Use one instance at a time. The two disposable runs use separate stores and can select different peers. Keep the binary and observer environment fixed. Save only aggregate output.
 
 ```sh

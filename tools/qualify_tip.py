@@ -111,10 +111,18 @@ def experimental_config(text, experiment, seconds, history):
     return text
 
 
-def trial(reference, ws, seconds, history=False, relative_timings=False, experiment=None):
+def trial(reference, ws, seconds, history=False, relative_timings=False, experiment=None,
+          low_latency=False):
+    if low_latency and (experiment or seconds not in (300, 900)):
+        raise ValueError("low latency diagnostics require 300 or 900 seconds without experiments")
     with tempfile.TemporaryDirectory(prefix="xrplite-tip-") as temp:
         config = Path(temp) / "local.cfg"
-        text = Path("deploy/local.cfg").read_text().replace("ip=0.0.0.0", "ip=" + LOCAL)
+        sample = "deploy/xrplite.cfg" if low_latency else "deploy/local.cfg"
+        text = Path(sample).read_text().replace("ip=0.0.0.0", "ip=" + LOCAL)
+        if low_latency:
+            if text.splitlines().count("/var/lib/xrplite/mainnet") != 1:
+                raise ValueError("unexpected server database path")
+            text = text.replace("/var/lib/xrplite/mainnet", "db")
         with closing(socket.socket()) as a, closing(socket.socket()) as b:
             a.bind((LOCAL, 0))
             b.bind((LOCAL, 0))
@@ -124,8 +132,10 @@ def trial(reference, ws, seconds, history=False, relative_timings=False, experim
             text = text.replace("optional_history=true", "optional_history=false")
         if text.count("ip=" + LOCAL) != 2 or text.splitlines().count("low_latency=false") != 1:
             raise ValueError("unexpected sample configuration")
+        if low_latency:
+            text = text.replace("low_latency=false", "low_latency=true")
         config.write_text(experimental_config(text, experiment, seconds, history))
-        trace = relative_timings and seconds == 180
+        trace = low_latency or (relative_timings and seconds == 180)
         events = deque(maxlen=512)
         proc = subprocess.Popen(["target/release/xrplite", "run", str(config)],
                                 stdout=subprocess.DEVNULL,
@@ -149,7 +159,7 @@ def trial(reference, ws, seconds, history=False, relative_timings=False, experim
             else:
                 raise RuntimeError("local warmup incomplete, last state " + state)
             start = time.monotonic()
-            result = observe(lite, reference, seconds, (stream, ws), relative_timings)
+            result = observe(lite, reference, seconds, (stream, ws), relative_timings, low_latency)
             end = time.monotonic()
             result["qualification"] = assessment(result, history)
         finally:
@@ -178,11 +188,14 @@ if __name__ == "__main__":
     parser.add_argument("--reference-host", required=True, type=ipaddress.IPv4Address)
     parser.add_argument("--reference", type=int, required=True)
     parser.add_argument("--reference-ws", type=int, required=True)
-    parser.add_argument("--seconds", type=int, choices=(60, 180, 600, 3600), default=600)
+    parser.add_argument("--seconds", type=int, choices=(60, 180, 300, 600, 900, 3600), default=600)
+    parser.add_argument("--low-latency", action="store_true", help="One or three five-minute server profile diagnostics")
     parser.add_argument("--experiment", choices=EXPERIMENTS, help="Cumulative 180s live-only experiment")
     parser.add_argument("--history", action="store_true", help="Enable optional backfill on the disposable node")
     parser.add_argument("--relative-timings", action="store_true")
     args = parser.parse_args()
+    if args.low_latency != (args.seconds in (300, 900)):
+        parser.error("use --low-latency together with --seconds 300 or 900")
     if args.experiment and (args.seconds != 180 or args.history):
         parser.error("experiments require --seconds 180 without --history")
     host = str(args.reference_host)
@@ -190,5 +203,6 @@ if __name__ == "__main__":
             for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))) or not (
             0 < args.reference <= 65535 and 0 < args.reference_ws <= 65535 and args.reference != args.reference_ws):
         parser.error("expected authorized private or loopback host with distinct ports")
-    result = trial((host, args.reference), (host, args.reference_ws), args.seconds, args.history, args.relative_timings, args.experiment)
+    result = trial((host, args.reference), (host, args.reference_ws), args.seconds, args.history,
+                   args.relative_timings, args.experiment, args.low_latency)
     print(json.dumps(result))

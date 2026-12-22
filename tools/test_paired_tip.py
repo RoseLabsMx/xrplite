@@ -98,6 +98,27 @@ class Streams(unittest.TestCase):
     def event(at, n, kind="close"):
         return (at, kind, n, f"{n:064X}", n*4)
 
+    def test_five_minute_boundaries(self):
+        from paired_tip import streams_report
+        e = self.event
+        # Keep a late reply across the split, an early one on the other
+        # side, a missing close, and a reply received during drain.
+        a = [e(0, 9, "snapshot"), e(5, 10), e(305.5, 11), e(305.75, 12), e(905.5, 14)]
+        b = [e(0, 9, "snapshot"), e(4, 10), e(304, 11), e(306, 12), e(605, 13), e(904, 14), e(905, 15)]
+        offsets = {t: close-t-1 for t, _, _, _, close in b}
+        with self.assertRaises(ValueError):
+            streams_report((a[1:], b), [], clock_offsets=offsets, windows=(5, 3))
+        first, second, third = streams_report(
+            (a, b), [], clock_offsets=offsets, windows=(5, 3))["five_minutes"]
+        self.assertEqual(first["raw_ms"]["p95"], 1500)
+        self.assertEqual(first["after_eligible_ms"]["p95"], 500)
+        self.assertEqual(second["raw_ms"]["median"], -250)
+        self.assertEqual(third["reference_closes"], 2)
+        self.assertEqual(third["unmatched"], 1)
+        self.assertEqual(third["at_least_750ms"], 1)
+        self.assertEqual(third["clock_at_least_750ms"], 2)
+        self.assertEqual(third["raw_ms"]["n"], 1)
+
     def test_snapshot_reconnect_and_skips(self):
         from paired_tip import streams_report
         e = self.event
