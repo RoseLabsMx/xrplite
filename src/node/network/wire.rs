@@ -224,13 +224,25 @@ impl std::fmt::Display for Stats {
     }
 }
 impl Stats {
+    // A rolling accounting window is not a new connection. Preserve only
+    // live scheduling hints on that socket, with their original receipt times.
+    fn reset_window(&mut self, live: bool) {
+        *self = Self {
+            slot: self.slot,
+            traffic: self.traffic.take(),
+            live: self.live.take(),
+            status_seq: self.status_seq.filter(|_| live),
+            accepted: self.accepted.filter(|_| live),
+            ..Self::default()
+        };
+    }
     // Only the initial direct request may wait longer for a peer still
     // reporting the parent. Freeze the deadline before reading any frames.
     fn announcement_budget(&self, n: u32, direct: bool, now: Instant) -> Duration {
         if direct
             && self.status_seq.is_some_and(|(seq, at)| {
                 seq.checked_add(1) == Some(n)
-                    && now.saturating_duration_since(at) < Duration::from_secs(5)
+                    && now.saturating_duration_since(at) < Duration::from_secs(8)
             })
         {
             Duration::from_millis(300)
@@ -703,12 +715,7 @@ impl Session {
     }
     fn reset_window(&mut self) {
         self.window = Instant::now() + Duration::from_secs(60);
-        self.stats = Stats {
-            slot: self.stats.slot,
-            traffic: self.stats.traffic.take(),
-            live: self.stats.live.take(),
-            ..Stats::default()
-        };
+        self.stats.reset_window(self.work == Some(Work::Live));
         self.left = 96 * 1024 * 1024;
     }
     pub fn request_due(&self) -> Instant {
@@ -943,6 +950,25 @@ impl Session {
 mod tests {
     use super::*;
     #[test]
+    fn live_rollover_preserves_hint_time_and_resets_accounting() {
+        let at = Instant::now();
+        let mut stats = Stats {
+            frames: 9000,
+            accepted: Some((41, [7; 32], at)),
+            status_seq: Some((41, at)),
+            ..Stats::default()
+        };
+        stats.reset_window(true);
+        assert_eq!(stats.frames, 0);
+        assert_eq!(stats.accepted, Some((41, [7; 32], at)));
+        assert_eq!(
+            stats.announcement_budget(42, true, at + Duration::from_secs(6)),
+            Duration::from_millis(300)
+        );
+        stats.reset_window(false);
+        assert!(stats.accepted.is_none() && stats.status_seq.is_none());
+    }
+    #[test]
     fn only_recent_parent_status_extends_the_first_direct_wait() {
         let mut stats = Stats::default();
         let at = Instant::now();
@@ -958,7 +984,7 @@ mod tests {
             assert_eq!(stats.announcement_budget(n, true, at), short);
         }
         assert_eq!(
-            stats.announcement_budget(42, true, at + Duration::from_secs(5)),
+            stats.announcement_budget(42, true, at + Duration::from_secs(8)),
             short
         );
         stats.status_seq = Some((u32::MAX, at));
